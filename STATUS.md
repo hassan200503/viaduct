@@ -49,6 +49,26 @@ separate and visible on the repository.
 - `linux/arm64` cross-compilation of the Agent binary exercised via the build
   script and CI job definition.
 
+### Local real-binary smoke test (public internet, not campus)
+
+Using the built `windows-amd64` artifact and `viaduct init` on one machine
+(relay, agent and client as separate processes, custom ports):
+
+- Dashboard showed `connected`, `paired` and `session_active` end to end.
+- `curl --socks5-hostname 127.0.0.1:11080 https://example.com` returned the
+  real page ("Example Domain", 577 bytes) with remote DNS.
+- `https://api.ipify.org` through the tunnel returned the machine's public
+  egress IP, as expected.
+- An 8 MiB HTTPS download through the tunnel completed byte-count-identical
+  to a direct download (8,415,594 bytes); that endpoint throttled both direct
+  and tunneled transfers to the same ≈278 KB/s in this environment.
+- Client dashboard counters exactly matched Agent `/stats`
+  (`bytes_down`/`bytes_in` = 8,415,594), and both channel counters returned to
+  zero after the transfer.
+
+This exercises the shipped binary, config files and real TLS/DNS against the
+public internet, but not campus Wi-Fi, the Pi, or the VPS.
+
 ## What only the owner can prove
 
 - The Agent runs on the real Raspberry Pi and survives reboots via systemd.
