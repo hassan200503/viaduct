@@ -1,0 +1,93 @@
+package proto
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+// Hello opens authentication. Nonce is base64url.
+type Hello struct {
+	Version int    `json:"version"`
+	Role    string `json:"role"`
+	Nonce   string `json:"nonce"`
+}
+
+// AuthChallenge carries the relay's fresh challenge (base64url).
+type AuthChallenge struct {
+	Challenge string `json:"challenge"`
+}
+
+// AuthResponse carries the HMAC proof (base64url).
+type AuthResponse struct {
+	Proof string `json:"proof"`
+}
+
+// AuthOK confirms authentication.
+type AuthOK struct {
+	Version          int `json:"version"`
+	HeartbeatSeconds int `json:"heartbeat_seconds"`
+}
+
+// AuthErr rejects authentication with a stable machine-readable code.
+type AuthErr struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// PeerReady tells both peers that pairing is active. Session setup is initiated
+// by the client with SessionInit.
+type PeerReady struct {
+	Role string `json:"role"`
+}
+
+// PeerLost tells a peer that the opposite role disconnected.
+type PeerLost struct {
+	Role string `json:"role"`
+}
+
+// SessionInit is sent by the client, unencrypted but over the authenticated
+// TLS tunnel. It carries only a random session identifier.
+type SessionInit struct {
+	Version   int    `json:"version"`
+	SessionID string `json:"session_id"`
+}
+
+// SessionAck is sent by the agent once a SESSION_INIT has installed the new
+// end-to-end session. The client switches keys only after this acknowledgment,
+// which orders stale frames from the previous pairing before the new session.
+type SessionAck struct {
+	Version   int    `json:"version"`
+	SessionID string `json:"session_id"`
+}
+
+// OpenRequest asks the agent to dial a TCP target.
+type OpenRequest struct {
+	Network string `json:"network"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+}
+
+// OpenReply reports a dial result.
+type OpenReply struct {
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// Marshal encodes a control message as JSON.
+func Marshal(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		// All message types are simple structs; this is unreachable in
+		// practice and must not be silently ignored by callers.
+		panic(fmt.Sprintf("proto: marshal control message: %v", err))
+	}
+	return b
+}
+
+// Unmarshal decodes a control message, rejecting trailing garbage.
+func Unmarshal(payload []byte, v any) error {
+	if err := json.Unmarshal(payload, v); err != nil {
+		return fmt.Errorf("proto: decode control message: %w", err)
+	}
+	return nil
+}

@@ -1,0 +1,184 @@
+// Package link implements the authenticated TLS connection used by the agent
+// and client roles. It performs the token challenge-response and exposes frame
+// reads and writes with deadlines.
+package link
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/hassan200503/viaduct/internal/auth"
+	"github.com/hassan200503/viaduct/internal/proto"
+)
+
+const (
+	dialTimeout      = 10 * time.Second
+	authTimeout      = 10 * time.Second
+	writeTimeout     = 30 * time.Second
+	defaultHeartbeat = 20 * time.Second
+	minHeartbeat     = 5 * time.Second
+	maxHeartbeat     = 60 * time.Second
+)
+
+// AuthInfo is the relay's response to a successful authentication.
+type AuthInfo struct {
+	Heartbeat time.Duration
+}
+
+// Conn is an authenticated, framed TLS connection to the relay.
+type Conn struct {
+	conn      *tls.Conn
+	role      string
+	sendMu    sync.Mutex
+	heartbeat time.Duration
+}
+
+// Dial connects to the relay, verifies its certificate with tlsCfg, and
+// authenticates with the supplied role token.
+func Dial(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []byte) (*Conn, AuthInfo, error) {
+	if len(token) != auth.TokenLen {
+		return nil, AuthInfo{}, fmt.Errorf("link: token must be %d bytes", auth.TokenLen)
+	}
+	if role != "agent" && role != "client" {
+		return nil, AuthInfo{}, fmt.Errorf("link: invalid role %q", role)
+	}
+	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 15 * time.Second}
+	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, AuthInfo{}, fmt.Errorf("link: dial relay: %w", err)
+	}
+	tc := tls.Client(raw, tlsCfg)
+	hctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	if err := tc.HandshakeContext(hctx); err != nil {
+		raw.Close()
+		return nil, AuthInfo{}, fmt.Errorf("link: TLS handshake: %w", err)
+	}
+	if err := tc.SetDeadline(time.Now().Add(authTimeout)); err != nil {
+		tc.Close()
+		return nil, AuthInfo{}, err
+	}
+	info, err := authenticate(tc, role, token)
+	if err != nil {
+		tc.Close()
+		return nil, AuthInfo{}, err
+	}
+	if err := tc.SetDeadline(time.Time{}); err != nil {
+		tc.Close()
+		return nil, AuthInfo{}, err
+	}
+	return &Conn{conn: tc, role: role, heartbeat: info.Heartbeat}, info, nil
+}
+
+func authenticate(tc *tls.Conn, role string, token []byte) (AuthInfo, error) {
+	nonce, err := auth.NewNonce()
+	if err != nil {
+		return AuthInfo{}, err
+	}
+	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce)}
+	if err := proto.WriteFrame(tc, proto.Frame{
+		Version: proto.Version, Type: proto.THello, Payload: proto.Marshal(hello),
+	}); err != nil {
+		return AuthInfo{}, fmt.Errorf("link: send hello: %w", err)
+	}
+
+	f, err := proto.ReadFrame(tc)
+	if err != nil {
+		return AuthInfo{}, fmt.Errorf("link: read auth challenge: %w", err)
+	}
+	if f.Type != proto.TAuthChallenge || f.Channel != proto.ChannelControl {
+		return AuthInfo{}, errors.New("link: relay did not send an auth challenge")
+	}
+	if len(f.Payload) > proto.MaxControlLen {
+		return AuthInfo{}, errors.New("link: auth challenge too large")
+	}
+	var ch proto.AuthChallenge
+	if err := proto.Unmarshal(f.Payload, &ch); err != nil {
+		return AuthInfo{}, err
+	}
+	challenge, err := auth.DecodeEnvelope(ch.Challenge, auth.ChallengeLen)
+	if err != nil {
+		return AuthInfo{}, fmt.Errorf("link: bad auth challenge: %w", err)
+	}
+
+	proof := auth.Proof(token, role, challenge, nonce)
+	resp := proto.AuthResponse{Proof: auth.Encode(proof)}
+	if err := proto.WriteFrame(tc, proto.Frame{
+		Version: proto.Version, Type: proto.TAuthResponse, Payload: proto.Marshal(resp),
+	}); err != nil {
+		return AuthInfo{}, fmt.Errorf("link: send auth response: %w", err)
+	}
+
+	f, err = proto.ReadFrame(tc)
+	if err != nil {
+		return AuthInfo{}, fmt.Errorf("link: read auth result: %w", err)
+	}
+	if len(f.Payload) > proto.MaxControlLen {
+		return AuthInfo{}, errors.New("link: auth result too large")
+	}
+	switch f.Type {
+	case proto.TAuthOK:
+		var ok proto.AuthOK
+		if err := proto.Unmarshal(f.Payload, &ok); err != nil {
+			return AuthInfo{}, err
+		}
+		if ok.Version != int(proto.Version) {
+			return AuthInfo{}, fmt.Errorf("link: relay protocol version %d", ok.Version)
+		}
+		hb := time.Duration(ok.HeartbeatSeconds) * time.Second
+		if hb < minHeartbeat || hb > maxHeartbeat {
+			hb = defaultHeartbeat
+		}
+		return AuthInfo{Heartbeat: hb}, nil
+	case proto.TAuthErr:
+		var ae proto.AuthErr
+		if err := proto.Unmarshal(f.Payload, &ae); err != nil {
+			return AuthInfo{}, errors.New("link: relay rejected authentication")
+		}
+		if ae.Code == "" {
+			ae.Code = "unknown"
+		}
+		return AuthInfo{}, fmt.Errorf("link: relay rejected authentication (%s)", ae.Code)
+	default:
+		return AuthInfo{}, errors.New("link: unexpected auth reply")
+	}
+}
+
+// Heartbeat is the interval the relay advertised.
+func (c *Conn) Heartbeat() time.Duration { return c.heartbeat }
+
+// RemoteAddr returns the relay address.
+func (c *Conn) RemoteAddr() string { return c.conn.RemoteAddr().String() }
+
+// Read reads one frame, bounding the wait to three heartbeats.
+func (c *Conn) Read() (proto.Frame, error) {
+	if err := c.conn.SetReadDeadline(time.Now().Add(3 * c.heartbeat)); err != nil {
+		return proto.Frame{}, err
+	}
+	return proto.ReadFrame(c.conn)
+}
+
+// Send writes one frame. It is safe for concurrent use.
+func (c *Conn) Send(f proto.Frame) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+	return proto.WriteFrame(c.conn, f)
+}
+
+// SendJSON writes a control frame with a JSON payload.
+func (c *Conn) SendJSON(typ proto.Type, channel uint32, v any) error {
+	return c.Send(proto.Frame{
+		Version: proto.Version, Type: typ, Channel: channel, Payload: proto.Marshal(v),
+	})
+}
+
+// Close closes the underlying TLS connection.
+func (c *Conn) Close() error { return c.conn.Close() }

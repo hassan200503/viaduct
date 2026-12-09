@@ -1,0 +1,133 @@
+# Viaduct
+
+**A private, end-to-end encrypted span between a campus network and home.**
+
+Viaduct is a single-owner tunneling system in three roles:
+
+- **Relay** — a small public VPS that pairs one Agent with one Client.
+- **Agent** — a Raspberry Pi (or any Linux box) physically on the university
+  Wi-Fi. It is the only node that opens internet connections.
+- **Client** — the home laptop. It exposes a local SOCKS5 proxy and a live
+  dashboard.
+
+One Go binary, three subcommands, no third-party runtime dependencies. Traffic
+is protected by mutual TLS on every hop **and** by a second AES-256-GCM layer
+between Agent and Client, so the Relay only ever sees ciphertext.
+
+> **Legal / policy note.** University networks commonly have acceptable-use
+> policies covering always-on devices, traffic relaying and VPN-like use.
+> Before deploying the Agent on campus hardware, confirm with Tom Mboya
+> University ICT (`ict@tmu.ac.ke`) that this specific use is permitted. This
+> project does not claim legal clearance. Build and test in simulation first.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    B["Browser"] -->|"SOCKS5 127.0.0.1:1080"| C["Client"]
+    C -->|"dashboard 127.0.0.1:8787"| D["Dashboard"]
+    C <==>|"mTLS + token"| R["Relay (VPS)"]
+    A["Agent (campus Wi-Fi)"] <==>|"mTLS + token"| R
+    C -. "AES-256-GCM end-to-end" .-> A
+    A --> T["Internet targets"]
+```
+
+Detailed design: [`docs/architecture.md`](docs/architecture.md). Phase 0
+decisions: [`docs/research.md`](docs/research.md).
+
+## Status
+
+This repository is under active development by an autonomous build. See
+[`STATUS.md`](STATUS.md) for exactly what is proven by automation and what still
+requires the owner's physical hardware. **Nothing here is a claim that the
+system works on the real campus network yet.** The procedure that proves the
+rest is [`RUNBOOK.md`](RUNBOOK.md).
+
+## Quick start (simulation)
+
+Prerequisites: Go 1.24+ (or use the CI toolchain), and Docker for the
+containerised tests.
+
+```sh
+git clone https://github.com/hassan200503/viaduct.git
+cd viaduct
+
+# 1. Build the single binary
+go build -o viaduct ./cmd/viaduct
+
+# 2. Generate a private CA, certificates, tokens and the E2E key.
+#    Replace the host with your relay's DNS name (or use an IP).
+./viaduct init --out ./secrets --relay-host relay.example.com \
+  --relay-addr relay.example.com:7443 \
+  --relay-ip 203.0.113.10
+
+# 3. On the VPS (copy only relay.json, ca.pem, relay.pem, relay-key.pem)
+./viaduct relay -config ./secrets/relay.json
+
+# 4. On the Pi (copy only agent.json, ca.pem, agent.pem, agent-key.pem)
+./viaduct agent -config ./secrets/agent.json
+
+# 5. On the home laptop (copy only client.json, ca.pem, client.pem, client-key.pem)
+./viaduct client -config ./secrets/client.json
+```
+
+Then open <http://127.0.0.1:8787> and point a browser or app at:
+
+- **SOCKS5 host:** `127.0.0.1`
+- **SOCKS5 port:** `1080`
+
+The local SOCKS5 proxy supports TCP `CONNECT` with IPv4, IPv6 and domain-name
+targets. For domain targets the name is resolved by the Agent on the campus
+side, not by the home machine. Use "SOCKS5 with remote DNS" (e.g. Firefox
+"Proxy DNS when using SOCKS v5" or `curl --socks5-hostname`) where available.
+
+**Do not expose the dashboard or SOCKS listener to the network.** Both bind to
+loopback by default.
+
+## Tests
+
+```sh
+go test ./...                    # unit + native integration
+go test -race ./...              # race detector (Linux/macOS)
+QVIADUCT_SOAK_SECONDS=60 go test ./integration -run TestSoak -v
+docker compose -f deploy/docker-compose.test.yml up --build --abort-on-container-exit
+```
+
+The GitHub Actions workflow runs lint, unit tests, native integration, Docker
+integration, `tc netem` impairment, a short soak, and cross-compiles the Agent
+for ARM.
+
+## Security model in one paragraph
+
+The Relay has a TLS listener with a private CA and requires client
+certificates. After TLS, each peer proves knowledge of a per-role token with an
+HMAC over a fresh 32-byte challenge. Agent and Client then establish a separate
+session key derived from a pre-shared E2E key and a random session ID, and wrap
+every target request and data frame in AES-256-GCM with strict sequence
+numbers. The Relay forwards ciphertext only. Certificates, tokens and keys are
+generated locally by `viaduct init`, written with restrictive permissions, and
+excluded from git. See [`docs/architecture.md`](docs/architecture.md) for the
+protocol and failure-mode table.
+
+## Limitations
+
+- TCP only. SOCKS5 `UDP ASSOCIATE` and `BIND` are rejected; no UDP DNS inside
+  the tunnel (domain names are resolved by the Agent).
+- Single user, single Relay, single Agent, single Client.
+- In-flight streams are not resumed across a Relay/Agent restart. The tunnel
+  reconnects and new streams work; old ones fail cleanly.
+- Slow streams can apply head-of-line backpressure to other channels because
+  TCP multiplexing is not aware of stream priorities.
+- The Relay can observe metadata (timing, sizes, channel counts) and can deny
+  service. It cannot decrypt payloads.
+- No traffic obfuscation, DPI evasion or censorship circumvention.
+- The dashboard is bound to loopback. Do not expose it.
+- Windows service installation is not provided; Linux/systemd is the supported
+  deployment path for the Agent.
+- Real campus Wi-Fi, the Raspberry Pi, the VPS and a 24-hour run have **not**
+  been validated by this build. Use [`RUNBOOK.md`](RUNBOOK.md).
+
+## Legal
+
+MIT licensed. Use only on networks and hardware you are authorised to use.
+See the policy note above and the full note in [`RUNBOOK.md`](RUNBOOK.md).

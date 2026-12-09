@@ -1,0 +1,529 @@
+package agent
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/hassan200503/viaduct/internal/proto"
+	"github.com/hassan200503/viaduct/internal/secure"
+)
+
+const (
+	dialTimeout  = 10 * time.Second
+	writeTimeout = 30 * time.Second
+	maxChannels  = 1024
+)
+
+var errSessionChanged = errors.New("agent: session changed")
+
+// linkConn is the subset of link.Conn used by the tunnel, kept as an interface
+// so the frame handling can be tested in isolation.
+type linkConn interface {
+	Read() (proto.Frame, error)
+	Send(proto.Frame) error
+	Close() error
+}
+
+type tunnel struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	a      *Agent
+	conn   linkConn
+	hb     time.Duration
+
+	writeMu sync.Mutex
+	session atomic.Pointer[secure.Session]
+
+	chMu     sync.Mutex
+	channels map[uint32]*channel
+
+	stopOnce sync.Once
+	done     chan struct{}
+}
+
+func newTunnel(parent context.Context, a *Agent, conn linkConn, hb time.Duration) *tunnel {
+	ctx, cancel := context.WithCancel(parent)
+	t := &tunnel{
+		ctx:      ctx,
+		cancel:   cancel,
+		a:        a,
+		conn:     conn,
+		hb:       hb,
+		channels: make(map[uint32]*channel),
+		done:     make(chan struct{}),
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			t.stop()
+		case <-t.done:
+		}
+	}()
+	return t
+}
+
+func (t *tunnel) run() error {
+	defer t.stop()
+	defer t.failAll("tunnel closed")
+	go t.pingLoop()
+	go t.statsLoop()
+	for {
+		f, err := t.conn.Read()
+		if err != nil {
+			if t.ctx.Err() != nil {
+				return t.ctx.Err()
+			}
+			return fmt.Errorf("agent: read tunnel: %w", err)
+		}
+		if err := t.handle(f); err != nil {
+			return err
+		}
+	}
+}
+
+func (t *tunnel) stop() {
+	t.stopOnce.Do(func() {
+		close(t.done)
+		t.cancel()
+		_ = t.conn.Close()
+	})
+}
+
+func (t *tunnel) pingLoop() {
+	ticker := time.NewTicker(t.hb)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-ticker.C:
+			if err := t.sendPlain(proto.TPing, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (t *tunnel) statsLoop() {
+	ticker := time.NewTicker(statsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-ticker.C:
+			if err := t.sendJSON(proto.TAgentStats, t.a.snapshot()); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (t *tunnel) handle(f proto.Frame) error {
+	switch f.Type {
+	case proto.TPing:
+		if f.Channel != proto.ChannelControl {
+			return errors.New("agent: PING on data channel")
+		}
+		return t.sendPlain(proto.TPong, nil)
+	case proto.TPong:
+		if f.Channel != proto.ChannelControl {
+			return errors.New("agent: PONG on data channel")
+		}
+		return nil
+	case proto.TPeerReady:
+		return t.onPeerReady(f)
+	case proto.TPeerLost:
+		return t.onPeerLost(f)
+	case proto.TSessionInit:
+		return t.onSessionInit(f)
+	case proto.TStatus:
+		return nil
+	case proto.THello, proto.TAuthChallenge, proto.TAuthResponse, proto.TAuthOK, proto.TAuthErr,
+		proto.TSessionAck, proto.TAgentStats, proto.TShutdown:
+		return fmt.Errorf("agent: unexpected control frame %s", f.Type)
+	}
+
+	switch f.Type {
+	case proto.TOpen, proto.TData, proto.TClose:
+	case proto.TOpenOK, proto.TOpenErr:
+		return fmt.Errorf("agent: %s is agent-to-client only", f.Type)
+	default:
+		return fmt.Errorf("agent: unexpected frame type %s", f.Type)
+	}
+	if !f.IsEncrypted() {
+		return fmt.Errorf("agent: unencrypted %s frame", f.Type)
+	}
+	sess := t.session.Load()
+	if sess == nil {
+		// A stale frame from the previous pairing can arrive around a
+		// reconnect. Without a session there is nothing safe to do.
+		return nil
+	}
+	pt, err := sess.OpenFrame(f)
+	if err != nil {
+		return fmt.Errorf("agent: decrypt %s: %w", f.Type, err)
+	}
+	switch f.Type {
+	case proto.TOpen:
+		return t.onOpen(f.Channel, pt)
+	case proto.TData:
+		return t.onData(f.Channel, pt)
+	default:
+		return t.onClose(f.Channel, pt)
+	}
+}
+
+func (t *tunnel) onPeerReady(f proto.Frame) error {
+	if f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxControlLen {
+		return errors.New("agent: invalid PEER_READY")
+	}
+	t.failAll("pairing reset")
+	t.a.sessionActive.Store(false)
+	t.a.log.Info("pairing ready; waiting for session")
+	return nil
+}
+
+func (t *tunnel) onPeerLost(f proto.Frame) error {
+	if f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxControlLen {
+		return errors.New("agent: invalid PEER_LOST")
+	}
+	t.failAll("client lost")
+	t.session.Store(nil)
+	t.a.sessionActive.Store(false)
+	t.a.log.Info("client lost")
+	return nil
+}
+
+func (t *tunnel) onSessionInit(f proto.Frame) error {
+	if f.IsEncrypted() || f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxControlLen {
+		return errors.New("agent: invalid SESSION_INIT")
+	}
+	var init proto.SessionInit
+	if err := proto.Unmarshal(f.Payload, &init); err != nil {
+		return err
+	}
+	if init.Version != int(proto.Version) {
+		return fmt.Errorf("agent: session version %d", init.Version)
+	}
+	id, err := base64.RawURLEncoding.DecodeString(init.SessionID)
+	if err != nil || len(id) != secure.SessionIDLen {
+		return errors.New("agent: malformed session id")
+	}
+	sess, err := secure.NewSession(t.a.e2eKey, id, "agent")
+	if err != nil {
+		return err
+	}
+	t.failAll("new session")
+	t.writeMu.Lock()
+	t.session.Store(sess)
+	ack := proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID}
+	err = t.writeJSONLocked(proto.TSessionAck, ack)
+	t.writeMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("agent: send SESSION_ACK: %w", err)
+	}
+	t.a.sessionActive.Store(true)
+	t.a.log.Info("end-to-end session established")
+	return nil
+}
+
+func (t *tunnel) onOpen(ch uint32, pt []byte) error {
+	if ch == proto.ChannelControl || len(pt) > proto.MaxControlLen {
+		return errors.New("agent: invalid OPEN")
+	}
+	var req proto.OpenRequest
+	if err := proto.Unmarshal(pt, &req); err != nil {
+		return err
+	}
+	if req.Network != "tcp" {
+		return t.openError(ch, "unsupported_network", "only tcp is supported")
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" || req.Port < 1 || req.Port > 65535 {
+		return t.openError(ch, "bad_request", "invalid host or port")
+	}
+	sess := t.session.Load()
+	if sess == nil {
+		return t.openError(ch, "no_session", "no active session")
+	}
+	t.chMu.Lock()
+	if _, exists := t.channels[ch]; exists {
+		t.chMu.Unlock()
+		return t.openError(ch, "duplicate_channel", "channel already in use")
+	}
+	if len(t.channels) >= maxChannels {
+		t.chMu.Unlock()
+		return t.openError(ch, "too_many_channels", "channel limit reached")
+	}
+	c := &channel{id: ch, t: t, session: sess}
+	t.channels[ch] = c
+	t.a.activeChans.Add(1)
+	t.chMu.Unlock()
+
+	go t.dialChannel(c, host, req.Port)
+	return nil
+}
+
+func (t *tunnel) dialChannel(c *channel, host string, port int) {
+	d := &net.Dialer{Timeout: dialTimeout, KeepAlive: 15 * time.Second}
+	conn, err := d.DialContext(t.ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		_ = t.sendEncrypted(proto.TOpenErr, c.id, proto.Marshal(proto.OpenReply{
+			Code: "dial_failed", Message: truncate(err.Error(), 300),
+		}), c.session)
+		c.close()
+		return
+	}
+	if !c.setConn(conn) {
+		return
+	}
+	if err := t.sendEncrypted(proto.TOpenOK, c.id, proto.Marshal(proto.OpenReply{}), c.session); err != nil {
+		c.close()
+		return
+	}
+	go t.readTarget(c)
+}
+
+func (t *tunnel) readTarget(c *channel) {
+	buf := make([]byte, proto.MaxDataLen)
+	for {
+		n, err := c.read(buf)
+		if n > 0 {
+			if sendErr := t.sendEncrypted(proto.TData, c.id, buf[:n], c.session); sendErr != nil {
+				c.close()
+				return
+			}
+			t.a.bytesIn.Add(uint64(n))
+		}
+		if err != nil {
+			_ = t.sendEncrypted(proto.TClose, c.id, nil, c.session)
+			if errors.Is(err, io.EOF) {
+				if c.markReadDone() {
+					c.close()
+				}
+				return
+			}
+			c.close()
+			return
+		}
+	}
+}
+
+func (t *tunnel) onData(ch uint32, pt []byte) error {
+	if ch == proto.ChannelControl || len(pt) > proto.MaxDataLen {
+		return errors.New("agent: invalid DATA")
+	}
+	c := t.channel(ch)
+	if c == nil {
+		return nil
+	}
+	if err := c.write(pt); err != nil {
+		_ = t.sendEncrypted(proto.TClose, ch, nil, c.session)
+		c.close()
+		return nil
+	}
+	t.a.bytesOut.Add(uint64(len(pt)))
+	return nil
+}
+
+func (t *tunnel) onClose(ch uint32, pt []byte) error {
+	if ch == proto.ChannelControl || len(pt) != 0 {
+		return errors.New("agent: invalid CLOSE")
+	}
+	c := t.channel(ch)
+	if c == nil {
+		return nil
+	}
+	c.markWriteClosed()
+	if c.isReadDone() {
+		c.close()
+	}
+	return nil
+}
+
+func (t *tunnel) openError(ch uint32, code, message string) error {
+	sess := t.session.Load()
+	if sess == nil {
+		return nil
+	}
+	_ = t.sendEncrypted(proto.TOpenErr, ch, proto.Marshal(proto.OpenReply{Code: code, Message: message}), sess)
+	return nil
+}
+
+func (t *tunnel) sendEncrypted(typ proto.Type, ch uint32, pt []byte, want *secure.Session) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	sess := t.session.Load()
+	if sess == nil {
+		return errSessionChanged
+	}
+	if want != nil && sess != want {
+		return errSessionChanged
+	}
+	f, err := sess.SealFrame(typ, ch, pt)
+	if err != nil {
+		return err
+	}
+	return t.conn.Send(f)
+}
+
+func (t *tunnel) sendJSON(typ proto.Type, v any) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	return t.writeJSONLocked(typ, v)
+}
+
+func (t *tunnel) writeJSONLocked(typ proto.Type, v any) error {
+	return t.conn.Send(proto.Frame{
+		Version: proto.Version, Type: typ, Payload: proto.Marshal(v),
+	})
+}
+
+func (t *tunnel) sendPlain(typ proto.Type, payload []byte) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	return t.conn.Send(proto.Frame{Version: proto.Version, Type: typ, Payload: payload})
+}
+
+func (t *tunnel) channel(id uint32) *channel {
+	t.chMu.Lock()
+	defer t.chMu.Unlock()
+	return t.channels[id]
+}
+
+func (t *tunnel) removeChannel(c *channel) {
+	t.chMu.Lock()
+	if t.channels[c.id] == c {
+		delete(t.channels, c.id)
+		t.a.activeChans.Add(-1)
+	}
+	t.chMu.Unlock()
+}
+
+func (t *tunnel) failAll(reason string) {
+	t.chMu.Lock()
+	chans := make([]*channel, 0, len(t.channels))
+	for _, c := range t.channels {
+		chans = append(chans, c)
+	}
+	t.channels = make(map[uint32]*channel)
+	t.a.activeChans.Store(0)
+	t.chMu.Unlock()
+	for _, c := range chans {
+		c.close()
+	}
+	if len(chans) > 0 {
+		t.a.log.Debug("failed channels", "count", len(chans), "reason", reason)
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// channel is one proxied TCP stream. Its mutex guards conn and the half-close
+// flags; socket I/O happens outside the mutex.
+type channel struct {
+	id      uint32
+	t       *tunnel
+	session *secure.Session
+
+	mu        sync.Mutex
+	conn      net.Conn
+	closed    bool
+	writeDone bool
+	readDone  bool
+}
+
+func (c *channel) setConn(conn net.Conn) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	c.conn = conn
+	c.mu.Unlock()
+	return true
+}
+
+func (c *channel) read(buf []byte) (int, error) {
+	c.mu.Lock()
+	conn := c.conn
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || conn == nil {
+		return 0, net.ErrClosed
+	}
+	return conn.Read(buf)
+}
+
+func (c *channel) write(b []byte) error {
+	c.mu.Lock()
+	conn := c.conn
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || conn == nil {
+		return net.ErrClosed
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	_, err := conn.Write(b)
+	return err
+}
+
+// markWriteClosed records that the client finished sending and half-closes the
+// target's write side.
+func (c *channel) markWriteClosed() {
+	c.mu.Lock()
+	c.writeDone = true
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+	}
+}
+
+// markReadDone records that the target finished sending. It reports whether
+// both directions are now finished.
+func (c *channel) markReadDone() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDone = true
+	return c.writeDone
+}
+
+func (c *channel) isReadDone() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readDone
+}
+
+func (c *channel) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	c.t.removeChannel(c)
+}

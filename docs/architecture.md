@@ -1,0 +1,183 @@
+# Phase 1 — Architecture
+
+## 1. Components
+
+```mermaid
+flowchart LR
+    subgraph Home["Home network (~2 km)"]
+        B["Owner's browser<br/>apps → SOCKS5"]
+        C["viaduct client<br/>SOCKS5 + dashboard + E2E"]
+        B -->|SOCKS5 127.0.0.1:1080| C
+        D["Dashboard<br/>127.0.0.1:8787"]
+        C -->|serves| D
+    end
+
+    subgraph VPS["Public VPS"]
+        R["viaduct relay<br/>mTLS listener + health"]
+    end
+
+    subgraph Campus["University Wi-Fi"]
+        A["viaduct agent<br/>outbound TCP + E2E"]
+        T["Internet targets<br/>TCP 80/443/…"]
+        A -->|TCP| T
+    end
+
+    C <==>|"TLS 1.2+ mTLS<br/>token auth"| R
+    A <==>|"TLS 1.2+ mTLS<br/>token auth"| R
+    C -. "AES-256-GCM end-to-end<br/>through the relay" .-> A
+```
+
+The Relay pairs exactly one Agent with exactly one Client. The Agent is the
+only node that opens connections to internet targets. The Client exposes a
+SOCKS5 proxy to the home device. The dashboard is served locally by the Client.
+
+## 2. Wire protocol (v1)
+
+### 2.1 Framing
+
+All messages are frames over the TLS connection:
+
+| Field | Size | Notes |
+| --- | --- | --- |
+| length | 4 bytes, big-endian | payload length, excluding this 12-byte header |
+| version | 1 byte | `1` in this release |
+| type | 1 byte | see below |
+| flags | 2 bytes, big-endian | bit 0 = AEAD-encrypted inner frame |
+| channel | 4 bytes, big-endian | `0` for control; `1..2^32-1` for streams |
+| payload | `length` bytes | encrypted payload starts with a 12-byte nonce |
+
+Maximum frame length is 1 MiB. Data frames carry at most 32 KiB of plaintext.
+Unknown versions are rejected; unknown frame types from a peer close the
+session (fail closed). Read and write deadlines are always set.
+
+### 2.2 Message types
+
+| Type | Value | Direction | Purpose |
+| --- | --- | --- | --- |
+| `HELLO` | 1 | peer → relay | protocol version, role, 16-byte nonce |
+| `AUTH_CHALLENGE` | 2 | relay → peer | 32-byte random challenge |
+| `AUTH_RESPONSE` | 3 | peer → relay | HMAC-SHA256 token proof |
+| `AUTH_OK` | 4 | relay → peer | authenticated |
+| `AUTH_ERR` | 5 | relay → peer | authentication failed, then close |
+| `PEER_READY` | 6 | relay → both | both roles present; start session |
+| `PEER_LOST` | 7 | relay → peer | the other role disconnected |
+| `STATUS` | 8 | relay → client | relay/agent status JSON (dashboard) |
+| `PING` | 9 | both | keepalive |
+| `PONG` | 10 | both | keepalive reply |
+| `SESSION_INIT` | 11 | client → agent | random 16-byte session ID (plaintext metadata) |
+| `OPEN` | 12 | client → agent | encrypted target request |
+| `OPEN_OK` | 13 | agent → client | encrypted target connected |
+| `OPEN_ERR` | 14 | agent → client | encrypted failure + code/message |
+| `DATA` | 15 | both | encrypted stream bytes |
+| `CLOSE` | 16 | both | sender finished writing this channel |
+| `AGENT_STATS` | 17 | agent → relay | counters for the dashboard (no payload data) |
+| `SHUTDOWN` | 18 | reserved | not used in v1 |
+
+### 2.3 Authentication handshake
+
+1. Peer opens TLS with a client certificate signed by the project CA and
+   verifies the Relay certificate against the same CA and expected server name.
+   TLS 1.2 is the minimum; TLS 1.3 is preferred. The certificate CN must match
+   the claimed role (`agent` or `client`).
+2. Peer sends `HELLO{version, role, nonce}`.
+3. Relay replies with `AUTH_CHALLENGE{challenge}` — 32 fresh random bytes.
+4. Peer replies with
+   `AUTH_RESPONSE{HMAC-SHA256(token, "viaduct-auth-v1\n" + role + "\n" + challenge + "\n" + nonce)}`.
+5. Relay compares in constant time and sends `AUTH_OK` or `AUTH_ERR`.
+6. A role slot is claimed only after successful authentication. A second
+   connection for an occupied role is rejected with `role_busy`; it does not
+   displace the live peer. Keepalive detection frees stale slots within 60 s.
+
+Replay is prevented by the fresh relay challenge and peer nonce; a recorded
+response is useless on a new connection. Tokens and the E2E key are generated
+by `viaduct init` and never committed.
+
+### 2.4 End-to-end session and channels
+
+After both peers are authenticated the Relay sends `PEER_READY` to each. The
+Client generates a random 16-byte session ID and sends `SESSION_INIT` (plaintext
+metadata; the Relay may see the random ID but cannot use it without the key).
+Both endpoints derive:
+
+```
+key_c2a = HKDF-SHA256(ikm = e2e_key, salt = session_id, info = "viaduct-e2e-v1 c2a", 32)
+key_a2c = HKDF-SHA256(ikm = e2e_key, salt = session_id, info = "viaduct-e2e-v1 a2c", 32)
+```
+
+Both directions use AES-256-GCM with independent sequence numbers. The 12-byte
+nonce is 4 zero bytes followed by the 8-byte counter, transmitted explicitly.
+The AAD is the 12-byte frame header plus the session ID; tampering with type,
+channel or length breaks authentication. Receivers expect the exact next
+sequence number; duplicates, reordering or gaps close the session. New session
+IDs on every pairing prevent nonce reuse across reconnects.
+
+Channels:
+
+1. A SOCKS5 `CONNECT` at the Client allocates a channel and sends an encrypted
+   `OPEN{network:"tcp", host, port}`.
+2. The Agent validates the request, dials the target with a 10 s timeout
+   (resolving names on the campus side) and replies `OPEN_OK` or `OPEN_ERR`.
+3. Both directions exchange encrypted `DATA` frames (≤32 KiB plaintext).
+4. `CLOSE` means "the sender has finished writing". The receiver half-closes
+   the corresponding TCP write side and continues reading until its own EOF,
+   then sends its own `CLOSE`. This preserves request/response half-close
+   semantics.
+5. When the tunnel or pairing is lost, every open channel is failed promptly;
+   nothing is left hanging. Existing streams are not resumable in v1. After
+   reconnect and a new `SESSION_INIT`, new channels work normally.
+
+### 2.5 Metadata and status
+
+The Relay never decrypts inner frames. It counts forwarded bytes and observes
+frame type/channel/volume. The Agent sends periodic `AGENT_STATS` (active
+channels, byte counters, uptime, runtime heap/goroutines). The Relay combines
+that with its own state and sends `STATUS` JSON to the Client every 2 s. The
+Client merges its local state with the latest Relay status for the dashboard.
+The Relay's health/status HTTP listener binds to loopback by default.
+
+## 3. State and failure modes
+
+| Component / event | What happens | Recovery | State that survives |
+| --- | --- | --- | --- |
+| Relay process crash | Both peers lose TLS; in-flight channels fail | Agent and Client retry with exponential backoff + jitter (1 s → 30 s cap, infinite); Relay restarts from config/certs | Config, CA and certs on disk; nothing in memory needs to survive |
+| Relay restart | Same as above; pairing is lost | Peers reconnect; Relay waits for both; `PEER_READY` starts a fresh session | — |
+| Agent crash / Wi-Fi drop | Client receives `PEER_LOST` or times out; channels fail cleanly; dashboard turns degraded/red | Agent reconnects; Client keeps its Relay connection; new session starts when Agent returns | Agent config/certs; systemd restarts the unit |
+| Client crash / home network change | Relay drops the Client; Agent remains connected | Client reconnects; if its IP changed, the outbound TLS connection is re-established; no inbound port needed | Client config/certs |
+| Duplicate peer for a role | New connection gets `AUTH_ERR role_busy`; live peer is untouched | The duplicate retries with backoff after the live peer times out or exits | — |
+| Bad token / replayed auth | `AUTH_ERR`, connection closed after a short delay; no role slot claimed | Peer retries; operator fixes the token | — |
+| Lost TLS certificate validity | TLS handshake fails; peer retries and logs | Rotate certs with `viaduct init` (existing output directory) and restart | — |
+| Stalled TCP target | The Agent dial times out; Client receives `OPEN_ERR`; SOCKS request fails cleanly | New request can retry | — |
+| Slow channel | Per-connection write deadlines (30 s) bound the damage; slow streams can briefly apply head-of-line backpressure to the multiplexed tunnel | The stream errors and closes; the tunnel stays up | — |
+| Dashboard HTTP crash | Not applicable: it is in the Client process; a Client crash restarts via the supervisor | Restart Client | — |
+
+## 4. Security properties and explicit trust boundaries
+
+- **Confidentiality/integrity of proxied traffic:** end-to-end AES-256-GCM
+  between Agent and Client. The Relay sees ciphertext, frame timing, sizes and
+  channel IDs — not hosts, ports or content.
+- **Node authentication:** private-CA mTLS plus per-role tokens with a fresh
+  challenge. A stolen certificate alone is insufficient; a stolen token alone
+  is insufficient.
+- **Replay:** fresh challenge per connection; fresh session ID and keys per
+  pairing; strict sequence numbers inside a session.
+- **Fail closed:** unknown protocol version/type, AEAD failure, sequence
+  mismatch and TLS errors terminate the connection rather than downgrading.
+- **Trusted but honest Relay assumption:** the owner operates the Relay. It is
+  trusted for availability and metadata, not for plaintext. A compromised
+  Relay can deny service, drop/reorder frames (which fails closed), or lie in
+  `STATUS`; it cannot read or forge proxied payloads without the E2E key.
+- **Endpoint trust:** a compromised home laptop or Pi can read traffic at the
+  endpoint. This system does not defend against a compromised endpoint.
+- **No traffic obfuscation:** TLS is visible as TLS. This is not a censorship
+  circumvention or DPI-evasion product.
+
+## 5. Non-goals (v1)
+
+- Not a general-purpose VPN or a replacement for WireGuard/Tailscale.
+- Not multi-user or multi-tenant: exactly one Relay, one Agent, one Client.
+- TCP only. SOCKS5 `UDP ASSOCIATE` and `BIND` are rejected.
+- No resumable streams across reconnects; no transparent IP forwarding.
+- No web admin for the Relay; no remote dashboard exposure by default.
+- No Windows service installer in v1 (documented start/stop scripts instead).
+- No automatic certificate rotation; `viaduct init` regenerates/rotates.
+- No claim of legal permission for campus use; see the README legal note.

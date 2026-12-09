@@ -1,0 +1,55 @@
+// Package status defines the JSON status exchanged between roles and shown in
+// the dashboard.
+package status
+
+import (
+	"runtime"
+	"time"
+)
+
+// RuntimeStats is a small, cheap process health snapshot.
+type RuntimeStats struct {
+	Goroutines int    `json:"goroutines"`
+	HeapBytes  uint64 `json:"heap_bytes"`
+	SysBytes   uint64 `json:"sys_bytes"`
+}
+
+// ReadRuntime returns the current process runtime statistics.
+func ReadRuntime() RuntimeStats {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return RuntimeStats{
+		Goroutines: runtime.NumGoroutine(),
+		HeapBytes:  m.HeapAlloc,
+		SysBytes:   m.Sys,
+	}
+}
+
+// AgentStats is sent by the agent to the relay (and merged into STATUS).
+type AgentStats struct {
+	Connected      bool         `json:"connected"`
+	SessionActive  bool         `json:"session_active"`
+	ActiveChannels int          `json:"active_channels"`
+	BytesIn        uint64       `json:"bytes_in"`
+	BytesOut       uint64       `json:"bytes_out"`
+	UptimeSeconds  int64        `json:"uptime_seconds"`
+	Version        string       `json:"version"`
+	Runtime        RuntimeStats `json:"runtime"`
+	At             time.Time    `json:"at"`
+}
+
+// RelayStatus is the relay's view of the world. It is safe to expose on the
+// relay's loopback health listener and is also sent to the client.
+type RelayStatus struct {
+	Version            string      `json:"version"`
+	UptimeSeconds      int64       `json:"uptime_seconds"`
+	AgentConnected     bool        `json:"agent_connected"`
+	ClientConnected    bool        `json:"client_connected"`
+	Paired             bool        `json:"paired"`
+	AgentSince         *time.Time  `json:"agent_since,omitempty"`
+	ClientSince        *time.Time  `json:"client_since,omitempty"`
+	BytesAgentToClient uint64      `json:"bytes_agent_to_client"`
+	BytesClientToAgent uint64      `json:"bytes_client_to_agent"`
+	Agent              *AgentStats `json:"agent,omitempty"`
+	GeneratedAt        time.Time   `json:"generated_at"`
+}

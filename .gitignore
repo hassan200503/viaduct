@@ -1,0 +1,30 @@
+# Build output
+/viaduct
+/viaduct-origin
+/dist/
+*.exe
+*.test
+*.out
+*.prof
+
+# Runtime secrets and generated configuration (never commit)
+/secrets/
+/run/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Go workspace
+/vendor/
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local run artifacts (binaries, generated configs, certs, logs)
+/run/
