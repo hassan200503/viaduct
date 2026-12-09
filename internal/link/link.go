@@ -91,6 +91,16 @@ func authenticate(tc *tls.Conn, role string, token []byte) (AuthInfo, error) {
 	if err != nil {
 		return AuthInfo{}, fmt.Errorf("link: read auth challenge: %w", err)
 	}
+	if f.Type == proto.TAuthErr {
+		var ae proto.AuthErr
+		if err := proto.Unmarshal(f.Payload, &ae); err != nil {
+			return AuthInfo{}, errors.New("link: relay rejected authentication")
+		}
+		if ae.Code == "" {
+			ae.Code = "unknown"
+		}
+		return AuthInfo{}, fmt.Errorf("link: relay rejected authentication (%s)", ae.Code)
+	}
 	if f.Type != proto.TAuthChallenge || f.Channel != proto.ChannelControl {
 		return AuthInfo{}, errors.New("link: relay did not send an auth challenge")
 	}

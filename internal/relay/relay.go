@@ -292,11 +292,6 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		s.log.Warn("certificate role mismatch", "remote", remote, "claim", hello.Role, "cn", cn)
 		return nil, errRejected
 	}
-	if !s.roleFree(hello.Role) {
-		s.sendAuthError(tc, "role_busy", "role already connected")
-		return nil, errRejected
-	}
-
 	challenge, err := auth.NewChallenge()
 	if err != nil {
 		s.sendAuthError(tc, "internal", "temporary failure")
@@ -345,10 +340,15 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	p := &peer{server: s, role: hello.Role, conn: tc, remote: remote, since: time.Now().UTC()}
-	other, ok := s.register(p)
-	if !ok {
-		s.sendAuthError(tc, "role_busy", "role already connected")
-		return nil, errRejected
+	other, replaced := s.register(p)
+	if replaced != nil {
+		// Newest valid connection owns the role. This is what makes recovery
+		// from half-open TCP (Wi-Fi switch, NAT rebinding, sleeping laptop)
+		// automatic: the reconnecting peer evicts the stale socket instead of
+		// waiting for the relay's read timeout to notice it.
+		s.log.Warn("replacing previous peer for role", "role", p.role,
+			"old_remote", replaced.remote, "new_remote", remote)
+		replaced.close()
 	}
 	if err := p.sendJSON(proto.TAuthOK, proto.AuthOK{
 		Version: int(proto.Version), HeartbeatSeconds: heartbeat,
@@ -373,34 +373,24 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	return p, nil
 }
 
-func (s *Server) roleFree(role string) bool {
+// register installs p as the live peer for its role and returns the opposite
+// role's peer. If a previous peer held the same role, it is returned as
+// replaced so the caller can evict it. The newest valid connection always
+// wins; that is the recovery path for half-open sockets.
+func (s *Server) register(p *peer) (other *peer, replaced *peer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if role == "agent" {
-		return s.agent == nil
-	}
-	return s.client == nil
-}
-
-func (s *Server) register(p *peer) (*peer, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var other *peer
 	if p.role == "agent" {
-		if s.agent != nil {
-			return nil, false
-		}
+		replaced = s.agent
 		s.agent = p
 		s.agentStats = nil
 		other = s.client
 	} else {
-		if s.client != nil {
-			return nil, false
-		}
+		replaced = s.client
 		s.client = p
 		other = s.agent
 	}
-	return other, true
+	return other, replaced
 }
 
 func (s *Server) drop(p *peer) {
@@ -554,7 +544,9 @@ func (s *Server) sendAuthError(tc *tls.Conn, code, message string) {
 		Version: proto.Version, Type: proto.TAuthErr,
 		Payload: proto.Marshal(proto.AuthErr{Code: code, Message: message}),
 	})
-	_ = tc.Close()
+	// Half-close lets the peer read the rejection instead of losing it to a
+	// reset. The deferred Close in serveConn releases the socket.
+	_ = tc.CloseWrite()
 	s.log.Debug("authentication rejected", "code", code)
 }
 

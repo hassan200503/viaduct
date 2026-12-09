@@ -436,13 +436,11 @@ func (t *tunnel) pumpLocal(c *channel) {
 		}
 		if err != nil {
 			t.sendClose(c)
-			if errors.Is(err, io.EOF) {
-				if c.localClosed() {
-					c.close()
-				}
-				return
+			if errors.Is(err, io.EOF) && c.localFinished() {
+				c.close()
+			} else if !errors.Is(err, io.EOF) {
+				c.close()
 			}
-			c.close()
 			return
 		}
 	}
@@ -561,26 +559,29 @@ func (c *channel) writeLocal(b []byte) error {
 	return nil
 }
 
-// localClosed records that the local application finished sending.
-func (c *channel) localClosed() bool {
+// localFinished records that the local application finished sending and
+// reports whether the channel should close now (remote already finished).
+func (c *channel) localFinished() bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.localDone = true
-	return c.remoteDone
+	done := c.remoteDone
+	c.mu.Unlock()
+	return done
 }
 
 // remoteClosed records that the agent finished sending and half-closes the
-// local write side. It reports whether both directions are now finished.
+// local write side. It reports whether the channel should close now (local
+// application already finished).
 func (c *channel) remoteClosed() bool {
 	c.mu.Lock()
 	c.remoteDone = true
 	conn := c.conn
-	local := c.localDone
+	done := c.localDone
 	c.mu.Unlock()
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.CloseWrite()
 	}
-	return local
+	return done
 }
 
 func (c *channel) removeOnly() {

@@ -84,9 +84,12 @@ session (fail closed). Read and write deadlines are always set.
 4. Peer replies with
    `AUTH_RESPONSE{HMAC-SHA256(token, "viaduct-auth-v1\n" + role + "\n" + challenge + "\n" + nonce)}`.
 5. Relay compares in constant time and sends `AUTH_OK` or `AUTH_ERR`.
-6. A role slot is claimed only after successful authentication. A second
-   connection for an occupied role is rejected with `role_busy`; it does not
-   displace the live peer. Keepalive detection frees stale slots within 60 s.
+6. A role slot is claimed only after successful authentication. A newer
+   connection with a valid token and certificate replaces the previous peer for
+   the same role (the stale connection is closed and the paired peer is told
+   `PEER_LOST`); this is the automatic recovery path for half-open TCP after a
+   Wi-Fi switch, NAT rebinding or a sleeping laptop. Keepalive detection frees
+   slots within 60 s when no replacement arrives.
 
 Replay is prevented by the fresh relay challenge and peer nonce; a recorded
 response is useless on a new connection. Tokens and the E2E key are generated
@@ -143,7 +146,7 @@ The Relay's health/status HTTP listener binds to loopback by default.
 | Relay restart | Same as above; pairing is lost | Peers reconnect; Relay waits for both; `PEER_READY` starts a fresh session | — |
 | Agent crash / Wi-Fi drop | Client receives `PEER_LOST` or times out; channels fail cleanly; dashboard turns degraded/red | Agent reconnects; Client keeps its Relay connection; new session starts when Agent returns | Agent config/certs; systemd restarts the unit |
 | Client crash / home network change | Relay drops the Client; Agent remains connected | Client reconnects; if its IP changed, the outbound TLS connection is re-established; no inbound port needed | Client config/certs |
-| Duplicate peer for a role | New connection gets `AUTH_ERR role_busy`; live peer is untouched | The duplicate retries with backoff after the live peer times out or exits | — |
+| Duplicate peer for a role | New authenticated connection takes over the role, the stale socket is closed and the paired peer gets `PEER_LOST`; a fresh session is negotiated with the survivor | The survivor keeps its relay connection and waits for `PEER_READY` | — |
 | Bad token / replayed auth | `AUTH_ERR`, connection closed after a short delay; no role slot claimed | Peer retries; operator fixes the token | — |
 | Lost TLS certificate validity | TLS handshake fails; peer retries and logs | Rotate certs with `viaduct init` (existing output directory) and restart | — |
 | Stalled TCP target | The Agent dial times out; Client receives `OPEN_ERR`; SOCKS request fails cleanly | New request can retry | — |

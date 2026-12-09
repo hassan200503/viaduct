@@ -344,8 +344,7 @@ func (t *tunnel) onClose(ch uint32, pt []byte) error {
 	if c == nil {
 		return nil
 	}
-	c.markWriteClosed()
-	if c.isReadDone() {
+	if c.markWriteClosed() {
 		c.close()
 	}
 	return nil
@@ -484,33 +483,29 @@ func (c *channel) write(b []byte) error {
 	return err
 }
 
-// markWriteClosed records that the client finished sending and half-closes the
-// target's write side.
-func (c *channel) markWriteClosed() {
+// markWriteClosed records that the client finished sending, half-closes the
+// target's write side, and reports whether the channel should close now.
+func (c *channel) markWriteClosed() bool {
 	c.mu.Lock()
 	c.writeDone = true
 	conn := c.conn
+	done := c.readDone
 	c.mu.Unlock()
 	if conn != nil {
 		if tcp, ok := conn.(*net.TCPConn); ok {
 			_ = tcp.CloseWrite()
 		}
 	}
+	return done
 }
 
 // markReadDone records that the target finished sending. It reports whether
-// both directions are now finished.
+// the channel should close now (client already finished sending).
 func (c *channel) markReadDone() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.readDone = true
 	return c.writeDone
-}
-
-func (c *channel) isReadDone() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.readDone
 }
 
 func (c *channel) close() {
