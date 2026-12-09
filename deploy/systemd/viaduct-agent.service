@@ -1,0 +1,32 @@
+[Unit]
+Description=Viaduct agent (campus egress node)
+Documentation=https://github.com/hassan200503/viaduct/blob/main/RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Dedicated unprivileged user; create with:
+#   sudo useradd --system --home /var/lib/viaduct --shell /usr/sbin/nologin viaduct
+User=viaduct
+Group=viaduct
+WorkingDirectory=/var/lib/viaduct
+ExecStart=/usr/local/bin/viaduct agent -config /etc/viaduct/agent.json
+Restart=always
+RestartSec=5
+
+# Hardening: the agent needs only outgoing network and its config.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadOnlyPaths=/etc/viaduct
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

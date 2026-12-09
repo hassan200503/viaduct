@@ -88,14 +88,23 @@ loopback by default.
 
 ```sh
 go test ./...                    # unit + native integration
-go test -race ./...              # race detector (Linux/macOS)
-QVIADUCT_SOAK_SECONDS=60 go test ./integration -run TestSoak -v
-docker compose -f deploy/docker-compose.test.yml up --build --abort-on-container-exit
+go test -race ./...              # race detector
+VIADUCT_SOAK_SECONDS=60 go test ./integration -run TestSoak -v
+
+# Full four-node Docker topology with fresh PKI (exit code comes from `test`)
+docker compose -f deploy/docker-compose.test.yml --profile e2e up --build -d
+cid=$(docker ps -aq -f "label=com.docker.compose.service=test")
+docker wait "$cid" && docker inspect --format '{{.State.ExitCode}}' "$cid"
+docker compose -f deploy/docker-compose.test.yml --profile e2e down -v
+
+# Same topology behind tc netem (45ms ±10ms one-way, 1% loss on both sides)
+docker compose -f deploy/docker-compose.test.yml \
+  -f deploy/docker-compose.impaired.yml --profile e2e up --build -d
 ```
 
-The GitHub Actions workflow runs lint, unit tests, native integration, Docker
-integration, `tc netem` impairment, a short soak, and cross-compiles the Agent
-for ARM.
+The GitHub Actions workflow runs gofmt/vet/build, the race-enabled unit and
+integration suite, the clean and impaired Docker topologies, and cross-compiles
+the binaries for `linux/amd64`, `linux/arm64` and `windows/amd64`.
 
 ## Security model in one paragraph
 

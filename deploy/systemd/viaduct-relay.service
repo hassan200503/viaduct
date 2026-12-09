@@ -1,0 +1,29 @@
+[Unit]
+Description=Viaduct relay (public VPS entry node)
+Documentation=https://github.com/hassan200503/viaduct/blob/main/RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=viaduct
+Group=viaduct
+WorkingDirectory=/var/lib/viaduct
+ExecStart=/usr/local/bin/viaduct relay -config /etc/viaduct/relay.json
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadOnlyPaths=/etc/viaduct
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

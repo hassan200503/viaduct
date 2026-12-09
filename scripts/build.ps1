@@ -1,0 +1,35 @@
+# Cross-compile Viaduct binaries for deployment targets.
+# Usage: ./scripts/build.sh [version]
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+$out = Join-Path $root "dist"
+$version = if ($args.Count -gt 0) { $args[0] } else { git -C $root describe --always --dirty 2>$null; if (-not $?) { "dev" } }
+$commit = (git -C $root rev-parse --short=12 HEAD 2>$null)
+if (-not $commit) { $commit = "unknown" }
+$date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+$targets = @(
+  @{ os = "linux";   arch = "amd64" },
+  @{ os = "linux";   arch = "arm64" },
+  @{ os = "windows"; arch = "amd64" }
+)
+
+Push-Location $root
+try {
+  foreach ($t in $targets) {
+    $env:GOOS = $t.os
+    $env:GOARCH = $t.arch
+    $env:CGO_ENABLED = "0"
+    $ext = if ($t.os -eq "windows") { ".exe" } else { "" }
+    $name = "viaduct-$($t.os)-$($t.arch)$ext"
+    $ldflags = "-s -w -X github.com/hassan200503/viaduct/internal/version.Version=$version -X github.com/hassan200503/viaduct/internal/version.Commit=$commit -X github.com/hassan200503/viaduct/internal/version.BuildDate=$date"
+    go build -trimpath -ldflags $ldflags -o (Join-Path $out $name) ./cmd/viaduct
+    go build -trimpath -o (Join-Path $out "viaduct-origin-$($t.os)-$($t.arch)$ext") ./cmd/viaduct-origin
+    Write-Output "built $name"
+  }
+} finally {
+  Pop-Location
+}

@@ -1,0 +1,115 @@
+# Full four-node Viaduct topology for integration verification.
+#
+#   docker compose -f deploy/docker-compose.test.yml up --build --abort-on-container-exit \
+#     --exit-code-from test
+#
+# The init service generates fresh certificates, tokens and role configs into a
+# shared volume; relay, agent and client then start from those files. The test
+# container speaks real SOCKS5 to the client and exits non-zero on any failure,
+# which stops the whole stack.
+name: viaduct-test
+
+services:
+  init:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    environment:
+      VIADUCT_ROLE: init
+      RELAY_HOST: relay
+    volumes:
+      - conf:/config
+    restart: "no"
+
+  relay:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    environment:
+      VIADUCT_ROLE: relay
+      RELAY_HOST: relay
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - conf:/config
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+
+  origin:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    environment:
+      VIADUCT_ROLE: origin
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    environment:
+      VIADUCT_ROLE: agent
+      RELAY_HOST: relay
+    depends_on:
+      relay:
+        condition: service_healthy
+    volumes:
+      - conf:/config
+    cap_add:
+      - NET_ADMIN
+    restart: unless-stopped
+
+  client:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    environment:
+      VIADUCT_ROLE: client
+      RELAY_HOST: relay
+    depends_on:
+      relay:
+        condition: service_healthy
+    volumes:
+      - conf:/config
+    cap_add:
+      - NET_ADMIN
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+
+  test:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    profiles: ["e2e"]
+    environment:
+      VIADUCT_ROLE: test
+      DASHBOARD_URL: http://client:8787
+      SOCKS_ADDR: socks5h://client:1080
+      ORIGIN_URL: http://origin:9000
+    depends_on:
+      client:
+        condition: service_healthy
+      agent:
+        condition: service_started
+      origin:
+        condition: service_healthy
+    volumes:
+      - conf:/config
+    restart: "no"
+
+volumes:
+  conf:

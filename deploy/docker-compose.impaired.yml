@@ -1,0 +1,23 @@
+# Impairment overlay for the Docker e2e topology: adds one-way latency,
+# jitter and loss on both the agent (campus side) and client (home side)
+# interfaces with tc netem, emulating a long Wi-Fi hop.
+#
+#   docker compose -f deploy/docker-compose.test.yml \
+#     -f deploy/docker-compose.impaired.yml --profile e2e up --build -d
+#   docker compose -f deploy/docker-compose.test.yml \
+#     -f deploy/docker-compose.impaired.yml --profile e2e wait test
+#
+# Values are one-way; the tunnel sees roughly twice the delay for a round trip.
+# Override with VIADUCT_NETEM="60ms|15ms|2%" in the shell environment.
+name: viaduct-test
+
+services:
+  agent:
+    environment:
+      VIADUCT_NETEM: "${VIADUCT_NETEM:-45ms|10ms|1%}"
+  client:
+    environment:
+      VIADUCT_NETEM: "${VIADUCT_NETEM:-45ms|10ms|1%}"
+
+volumes:
+  conf:
