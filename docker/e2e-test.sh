@@ -33,19 +33,19 @@ if [ "$health" = "origin ok" ]; then pass "origin /healthz through SOCKS5"; else
 echo "== 8 MiB download integrity =="
 # The origin serves a 32 KiB chunk of repeating a..z, restarted per chunk.
 expect=$(awk 'BEGIN{s="abcdefghijklmnopqrstuvwxyz"; for(c=0;c<256;c++) for(i=0;i<32768;i++) printf "%s", substr(s,(i%26)+1,1)}' | sha256sum | cut -d' ' -f1)
-got=$(curl -fsS --max-time 120 --socks5-hostname "${SOCKS#socks5h://}" "$ORIGIN/bytes?n=8388608" | sha256sum | cut -d' ' -f1)
+got=$(curl -fsS --max-time 300 --socks5-hostname "${SOCKS#socks5h://}" "$ORIGIN/bytes?n=8388608" | sha256sum | cut -d' ' -f1)
 if [ "$expect" = "$got" ]; then pass "8 MiB payload byte-exact ($got)"; else fail "payload mismatch"; fi
 
 echo "== 4 MiB upload echo integrity =="
 tmp=$(mktemp)
 head -c 4194304 /dev/urandom > "$tmp"
 sum_in=$(sha256sum "$tmp" | cut -d' ' -f1)
-sum_out=$(curl -fsS --max-time 120 --socks5-hostname "${SOCKS#socks5h://}" -H 'Content-Type: application/octet-stream' --data-binary @"$tmp" "$ORIGIN/echo" | sha256sum | cut -d' ' -f1)
+sum_out=$(curl -fsS --max-time 300 --socks5-hostname "${SOCKS#socks5h://}" -H 'Content-Type: application/octet-stream' --data-binary @"$tmp" "$ORIGIN/echo" | sha256sum | cut -d' ' -f1)
 rm -f "$tmp"
 if [ "$sum_in" = "$sum_out" ]; then pass "upload echo byte-exact"; else fail "upload echo mismatch"; fi
 
 echo "== 24 concurrent channels =="
-seq 1 24 | xargs -P 24 -I{} sh -c 'curl -fsS --max-time 60 --socks5-hostname '"${SOCKS#socks5h://}"' "'"$ORIGIN"'/bytes?n=262144" -o /dev/null' \
+seq 1 24 | xargs -P 24 -I{} sh -c 'curl -fsS --max-time 120 --socks5-hostname '"${SOCKS#socks5h://}"' "'"$ORIGIN"'/bytes?n=262144" -o /dev/null' \
     && pass "24 parallel transfers" || fail "parallel transfers failed"
 
 echo "== relay health/status =="
@@ -60,11 +60,11 @@ if printf '%s' "$dash" | grep -q '"history"'; then pass "dashboard exposes throu
 
 echo "== throughput sample =="
 start=$(date +%s%N)
-curl -fsS --max-time 120 --socks5-hostname "${SOCKS#socks5h://}" "$ORIGIN/bytes?n=16777216" -o /dev/null
+curl -fsS --max-time 300 --socks5-hostname "${SOCKS#socks5h://}" "$ORIGIN/bytes?n=8388608" -o /dev/null
 end=$(date +%s%N)
 elapsed_ms=$(( (end - start) / 1000000 ))
-mibps=$(awk "BEGIN{printf \"%.2f\", 16 / ($elapsed_ms / 1000.0)}")
-echo "info  16 MiB in ${elapsed_ms} ms (${mibps} MiB/s)"
+mibps=$(awk "BEGIN{printf \"%.2f\", 8 / ($elapsed_ms / 1000.0)}")
+echo "info  8 MiB in ${elapsed_ms} ms (${mibps} MiB/s)"
 
 if [ "$fail" -ne 0 ]; then
     echo "== result: FAILED =="

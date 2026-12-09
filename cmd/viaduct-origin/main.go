@@ -86,12 +86,14 @@ func main() {
 		fmt.Fprint(w, "slow ok\n")
 	})
 
+	// Generous transfer timeouts: the origin is deliberately used behind
+	// heavily impaired links where a multi-megabyte body can take minutes.
 	srv := &http.Server{
 		Addr:              *listen,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      15 * time.Minute,
 		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
