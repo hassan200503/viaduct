@@ -96,12 +96,36 @@ func FuzzReadFrame(f *testing.F) {
 		{},
 		{0, 0, 0, 0, 1, 9, 0, 0, 0, 0, 0, 0},
 		{0, 0, 0, 1, 1, 15, 0, 1, 0, 0, 0, 1, 0},
+		{0, 0, 0, 4, 1, 15, 1, 0, 0, 0, 0, 7, 1, 2, 3, 4},
 	}
 	for _, s := range seeds {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		// Must never panic on arbitrary input.
-		_, _ = ReadFrame(bytes.NewReader(data))
+		fr, err := ReadFrame(bytes.NewReader(data))
+		if err != nil {
+			return
+		}
+		if fr.Version != Version {
+			t.Fatalf("accepted version %d", fr.Version)
+		}
+		if len(fr.Payload) > MaxFrameLen {
+			t.Fatalf("accepted payload of %d bytes", len(fr.Payload))
+		}
+		var buf bytes.Buffer
+		if err := WriteFrame(&buf, fr); err != nil {
+			t.Fatalf("re-encode: %v", err)
+		}
+		if got, want := buf.Len(), HeaderLen+len(fr.Payload); got != want {
+			t.Fatalf("encoded %d bytes, want %d", got, want)
+		}
+		rt, err := ReadFrame(&buf)
+		if err != nil {
+			t.Fatalf("decode re-encoded frame: %v", err)
+		}
+		if rt.Type != fr.Type || rt.Flags != fr.Flags || rt.Channel != fr.Channel ||
+			!bytes.Equal(rt.Payload, fr.Payload) {
+			t.Fatalf("round trip changed frame: %+v -> %+v", fr, rt)
+		}
 	})
 }

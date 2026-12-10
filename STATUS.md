@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-09
+Updated: 2026-12-10
 
 ## Current state
 
@@ -16,6 +16,8 @@ Updated: 2026-12-09
 | Docker + netem harness | green locally | clean and impaired topologies both pass end-to-end |
 | CI on default branch | configured | `.github/workflows/ci.yml` (test, cross-compile, docker e2e) |
 | Real hardware validation | **not performed** | `RUNBOOK.md` is the procedure |
+| Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
+| 24 h virtual soak | **in progress** | `run/soak/20261210-232003/` (ends 2026-12-11T20:20:04Z) |
 
 ## What automation proves (local runs, 2026-12-09)
 
@@ -69,7 +71,35 @@ Using the built `windows-amd64` artifact and `viaduct init` on one machine
 This exercises the shipped binary, config files and real TLS/DNS against the
 public internet, but not campus Wi-Fi, the Pi, or the VPS.
 
+## Virtual-hardware validation (2026-12-10)
+
+With no hardware, VPS or campus access available, the deployment path is
+validated on a single machine: WSL2 (Ubuntu, systemd) runs the real
+`linux/arm64` agent binary under qemu-user binfmt with the shipped systemd
+unit, a userspace WAN emulator imposes 45 ms ± 10 ms latency, 1% loss and a
+4 MiB/s cap, and a deterministic local origin makes every transfer
+SHA-256-verifiable. See `docs/virtual-hardware.md` for the design and limits.
+
+- One-command reproduction:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1`
+- Verified by the harness: agent provenance (real ARM64 ELF, shipped unit
+  byte-identical), Windows→WSL reachability, pairing, 8 MiB byte-exact under
+  impairment, remote DNS at egress, 4 MiB echo, 24 parallel channels,
+  headless-browser rendering, and SIGKILL / WAN outage / relay restart /
+  client restart / full WSL reboot recovery.
+- Honest count of the latest report: **13 passed + 1 skipped** — the public
+  HTTPS assertion is not exercisable because the WSL VM has no public egress.
+  The harness previously counted that skip as a pass; the skip semantics are
+  now fixed and the next report will state the passed/skipped/failed counts
+  truthfully.
+- 24 h virtual soak: **in progress** (`run/soak/20261210-232003/`, started
+  2026-12-10T20:20:04Z; 256 KiB SHA-256-checked probe every 60 s). Results and
+  the memory trend will be recorded here when the run completes.
+
 ## What only the owner can prove
+
+The virtual-hardware harness replaces the *execution* of several deployment
+steps on emulated hardware; it does not replace the *physical* proof below.
 
 - The Agent runs on the real Raspberry Pi and survives reboots via systemd.
 - Campus Wi-Fi actually permits the outbound TLS connection and sustained
@@ -81,6 +111,9 @@ public internet, but not campus Wi-Fi, the Pi, or the VPS.
 ## Current confidence
 
 Simulation confidence is high for protocol correctness, security properties
-and recovery behaviour. Real-world confidence remains **unproven** until the
-RUNBOOK protocol is executed on the actual VPS, Pi, campus Wi-Fi and home
-network. This file will be updated with those measurements when they exist.
+and recovery behaviour. The virtual-hardware harness extends that to the
+deployment path (real ARM64 agent binary, shipped systemd unit, impairment,
+recovery) on emulated hardware. Real-world confidence remains **unproven**
+until the RUNBOOK protocol is executed on the actual VPS, Pi, campus Wi-Fi and
+home network. This file will be updated with those measurements when they
+exist.

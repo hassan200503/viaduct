@@ -1,0 +1,784 @@
+# Viaduct - Engineering Handoff and Completion Template
+
+> Handoff version: 1.0
+> Date: 2026-12-10 (local, UTC+03:00)
+> Repository: `C:\Users\kkc36\viaduct`
+> Module: `github.com/hassan200503/viaduct`
+> Current build: `21e7bc7-dirty` (uncommitted tree)
+> Current verdict: **13/14 virtual-hardware checks PASS + 1 SKIP** (public HTTPS
+> not exercisable without WSL egress; skip-counted-as-pass harness bug fixed
+> 2026-12-10, report rerun pending), full Go suite PASS, 12x5 seeded fault
+> schedules PASS, **24 h soak RUNNING**.
+
+---
+
+## 0. If you are the incoming agent, read this first
+
+You are inheriting a working system, not a blank repository. A 24-hour
+endurance run may be in progress on this machine. Before anything else:
+
+1. Read this entire document.
+2. Check whether the soak is running:
+   `Get-Content run\soak\20261210-232003\soak.pid; Get-Content run\soak\20261210-232003\soak.log -Tail 10`
+3. If it is running, **do not** run `scripts\virtual-hardware.ps1`, do not
+   rebuild, do not restart WSL, and do not stop the client or the systemd
+   units. Those actions destroy the soak window.
+4. Work read-only (monitor, analyze, write documentation) until the soak ends
+   or the owner explicitly authorizes a reset.
+
+Treat this document as the contract. Where it conflicts with assumption,
+this document wins. Where reality conflicts with this document, reality wins:
+re-verify, correct the document, and never fabricate a result.
+
+### Copy-paste directive for the next agent
+
+```text
+You are the principal engineer taking over Viaduct at C:\Users\kkc36\viaduct.
+Read HANDOFF.md in full before acting. Your mission: finish and defend the
+hardware-free validation of Viaduct under the constraints no money, no
+hardware, no VPS, no campus access. Preserve the real Linux/arm64 agent path
+(qemu-user binfmt + systemd), never replace it with a mock, and never claim a
+result you did not reproduce. A 24-hour soak may be running: do not disturb
+the stack until it completes. Your definition of done is in HANDOFF.md section
+3: green virtual-hardware evidence, green Go tests, a clean 24h soak with
+byte-exact probes, honest documentation of limits, and no overclaiming.
+Operate with extreme rigor, verify every assertion, and keep all evidence
+reproducible by one command.
+```
+
+---
+
+## 1. Mission
+
+Viaduct is a personal, censorship-resistant tunnel:
+
+```text
+browser / curl
+   -> SOCKS5 (Windows client)
+   -> mTLS relay
+   -> end-to-end encrypted session
+   -> agent (Linux/arm64, systemd-managed, on the egress side)
+   -> target (the "internet", represented here by a deterministic origin)
+```
+
+The owner has **no money, no hardware, no VPS, no Raspberry Pi, and no campus
+network access**. The objective is to prove the deployment works anyway, using
+emulation and algorithmic verification, and to leave a reproducible evidence
+trail that a skeptical reviewer can rerun.
+
+The goal is not a demo. The goal is operational proof:
+
+- The agent is the real `linux/arm64` binary, not a stub.
+- It runs under the shipped systemd unit and survives kill, outage, and reboot.
+- Traffic survives latency, jitter, loss, and a bandwidth cap intact.
+- A real browser renders through SOCKS5.
+- The link stays healthy for 24 hours with byte-exact probes.
+- The project's automated tests cover the failure modes that emulation cannot
+  reproduce deterministically.
+
+---
+
+## 2. Prime directives
+
+1. **No spending, no hardware, no external dependency.** No VPS, no Pi, no
+   campus Wi-Fi, no paid CI, no cloud account, no new physical device.
+2. **Truth over green checkmarks.** A skipped assertion is a skip, not a pass.
+   Evidence must state what was and was not proven.
+3. **The real artifact stays real.** The agent under test must remain the
+   cross-compiled `linux/arm64` binary executed via qemu-user binfmt and
+   supervised by `deploy/systemd/viaduct-agent.service`. Do not swap in an
+   amd64 binary and call it ARM64.
+4. **One-command reproducibility.** `scripts\virtual-hardware.ps1` must remain
+   the single entry point that rebuilds, provisions, exercises, and writes the
+   evidence report.
+5. **Preserve working state.** Do not restart or rebuild while endurance
+   evidence is being collected.
+6. **Maximum reasoning, minimum moving parts.** Prefer the standard library,
+   built-in Windows tools, WSL, and shell probes. Every added dependency is a
+   new failure mode.
+7. **Security hygiene.** Generated keys, tokens, and client configs live under
+   `run/`. Never commit them, print them, or paste them into evidence.
+8. **No commits unless the owner asks.** Make changes, verify, and report; only
+   commit on explicit instruction.
+
+---
+
+## 3. Definition of Done
+
+| # | Criterion | Required evidence | Status |
+| --- | --- | --- | --- |
+| 1 | Shipped agent unit unchanged and used | unit SHA-256 host == guest; MainPID runs through qemu | PASS 2026-12-10 |
+| 2 | Real `linux/arm64` provenance | `file` says ARM aarch64; ELF `e_machine=0xb7`; qemu binfmt enabled | PASS |
+| 3 | Systemd supervision and reboot survival | SIGKILL -> new PID; full `wsl --terminate` -> all units active, new PID, tunnel restored | PASS |
+| 4 | Windows -> WSL relay reachable | HTTP 200 on relay health + TCP 17443 from Windows | PASS |
+| 5 | Pairing and SOCKS5 bring-up | relay `paired=true`, agent `session_active=true`, dashboard up | PASS |
+| 6 | Byte-exact bulk transfer under impairment | 8 MiB SHA-256 match through WAN (45 ms / 10 ms jitter / 1% loss / 4 MiB/s) | PASS |
+| 7 | Remote DNS at egress | SOCKS5 hostname request for `origin.test` resolves and returns `origin ok` | PASS |
+| 8 | Upload round trip | 4 MiB echo SHA-256 match | PASS |
+| 9 | Concurrency | 24 x 256 KiB channels byte-exact | PASS |
+| 10 | Browser rendering | headless Edge DOM contains `VIADUCT ORIGIN`; screenshot > 8 KiB | PASS |
+| 11 | WAN outage recovery | stop/start WAN unit; tunnel recovers; 1 MiB byte-exact | PASS |
+| 12 | Relay restart recovery | relay uptime resets; tunnel recovers; 1 MiB byte-exact | PASS |
+| 13 | Client restart recovery | new client reconnects with no manual state; 1 MiB byte-exact | PASS |
+| 14 | Full WSL reboot | all four units enabled/active, keeper restarted, 1 MiB byte-exact | PASS |
+| 15 | Go correctness | `go vet ./...` clean; `go test ./...` pass | PASS |
+| 16 | Algorithmic fault coverage | 12 schedules x 5 steps seeded fault run pass | PASS |
+| 17 | 24 h endurance | ~1440 one-minute probes, every probe byte-exact and fully paired | IN PROGRESS |
+| 18 | Honest documentation | STATUS/README/RUNBOOK + this file updated; public-internet skip explicit | PENDING |
+| 19 | Fast path sanity | core data path is `io.Copy`; optional direct-path throughput measurement | PENDING (optional) |
+| 20 | Clean tree | no stray artifacts; `/evidence/` ignored; no secrets staged | PARTIAL (`/evidence/` added) |
+
+**The project is complete only when items 17 and 18 are true.** Item 17 cannot
+be shortened: endurance is the one property that cannot be simulated.
+
+---
+
+## 4. Current snapshot (what exists right now)
+
+- **Virtual-hardware evidence:** `evidence\VIRTUAL_HARDWARE-20261210-230608.md`
+  - `PASS - 14 passed, 0 skipped, 0 failed (of 14 checks)`
+  - Artifacts: `run\vhw\20261210-230608\`
+  - Browser screenshot: `run\vhw\20261210-230608\browser-screenshot.png` (13,818 bytes)
+  - 8 MiB hash verified; 24 channels verified; SIGKILL, WAN outage, relay
+    restart, client restart, and full reboot all recovered.
+- **Older evidence for history:** `VIRTUAL_HARDWARE-20261210-224728.md`
+  (13/14, browser stdout lock race), `-223755.md` (pattern/browser bugs),
+  `-213009.md` (WSL idle shutdown), `-212727.md` (PowerShell stderr abort).
+  These document why the current design choices exist. Keep them.
+- **Go verification (this session):**
+  - `go vet ./...`: clean.
+  - `go test ./...`: pass; `integration` 92.214 s, all packages green.
+  - `VIADUCT_FAULT_SCHEDULES=12 VIADUCT_FAULT_STEPS=5 go test ./integration -run TestSeededFaultSchedules`:
+    pass in 149.049 s.
+- **Soak (running):**
+  - Directory: `run\soak\20261210-232003\`
+  - Launcher/script PID: `29508` (see `soak.pid`)
+  - Started 2026-12-10T20:20:04Z, 24 h, 60 s interval, 256 KiB SHA-256 probe.
+  - First samples healthy: 137 ms, 101 ms; connected + paired + agent active.
+  - Outputs: `soak.csv`, `soak.log`, `soak-summary.md` (at completion).
+- **Live processes:**
+  - Windows client: `viaduct-windows-amd64` (started 23:08 local).
+  - WSL units: `viaduct-agent`, `viaduct-vhw-relay`, `viaduct-vhw-origin`,
+    `viaduct-vhw-wan` all active.
+  - WSL keeper: `wsl.exe -d Ubuntu -u root -e sleep 2147483647`.
+- **Git:** branch `main`, base commit `21e7bc72701d`, everything uncommitted.
+  `git status` shows modified core/docs/tests plus new `internal/wan`,
+  `cmd/viaduct-wan`, harness/soak scripts, and fault tests. `/evidence/` is now
+  ignored; `/run/` was already ignored. An empty stray `wsl` file at repo root
+  was deleted.
+- **Known honesty caveat (FIXED 2026-12-10):** the harness's HTTPS check used
+  to emit PASS even when WSL cannot reach the public internet, because it
+  returned early after logging "skipping the remote HTTPS assertion". The
+  harness now emits `SKIP` explicitly (edit applied to
+  `scripts/virtual-hardware.ps1`; the evidence report must be regenerated
+  after the soak to reflect it). Do not claim public-internet egress from
+  the current WSL environment.
+
+- **Plan A - borrowed Android phone (brought up 2026-12-11, live):** the zrok
+  rendezvous stack is running alongside the soak on disjoint ports. One-time
+  share reservation `viaduct-relay` exists on the owner's zrok account
+  (created via `zrok2 create share --backend-mode tcpTunnel --open`); token
+  stored in `run\plan-a-phone\share-token.txt` (git-ignored). Running
+  processes: `zrok2 share private --share-token viaduct-relay --headless
+  127.0.0.1:7443` (PID see logs), `dist\viaduct-windows-amd64.exe relay`
+  (health `127.0.0.1:18083/status`), and the plan-a client (SOCKS5
+  `127.0.0.1:11081`, dashboard `127.0.0.1:18788`); logs under
+  `run\plan-a-phone\logs\20261211-004242\`. **Rendezvous leg proven
+  end-to-end:** a temporary `zrok2 access private viaduct-relay --bind
+  127.0.0.1:17445 --headless` on this laptop reached the relay's mTLS
+  listener through the zrok cloud and completed a TLS 1.3 handshake returning
+  `CN=relay.viaduct.internal` (Viaduct Private CA); zrok logged
+  `ACCEPT viaduct-relay`; the temp access was then stopped. The phone package
+  (`run\plan-a-phone\phone-package\`: PHONE-STEPS.txt, install-agent.sh,
+  agent PKI, `viaduct-linux-arm64`, zrok2 arm64) is ready to copy to the
+  phone. zrok v2 CLI facts (D13 addendum): v2 ships as `zrok2.exe`; resume a
+  reservation with `share private --share-token <tok> --headless <target>`
+  (no `--backend-mode` when resuming - it errors); consume with `access
+  private <tok> --bind <addr> --headless`. `paired=false` is expected until
+  the phone joins. Do not run `plan-a-phone.ps1` casually: it regenerates the
+  PKI and invalidates an already-deployed phone package.
+
+---
+
+## 5. Context: why this architecture, and what it can and cannot prove
+
+The owner cannot deploy a real agent on a campus network. The only honest way
+to exercise the deployment is to make this machine behave like the two halves
+of the topology:
+
+- **Egress side (WSL VM):** real Ubuntu 26.04 userspace, real systemd, real
+  Linux process supervision, and a real ARM64 binary executed through
+  qemu-user binfmt. This is not full-system ARM emulation, but it is the actual
+  ARM64 Go binary, the actual ELF loader path, and the actual shipped unit.
+- **Client side (Windows host):** the actual Windows amd64 client binary, the
+  actual SOCKS5 listener, the actual dashboard, and a real Chromium browser.
+- **Distance and damage (test-only proxy):** a WAN emulator imposes 45 ms
+  latency, 10 ms jitter, 1% loss, and 4 MiB/s per direction so correctness and
+  recovery are tested under adversity rather than on loopback.
+- **Destination (deterministic origin):** a local HTTP server that emits a
+  known byte pattern, so every transfer can be verified by SHA-256 instead of
+  by "it looked fine".
+
+What this proves:
+
+- The ARM64 agent binary executes and speaks the real protocol.
+- The shipped systemd unit supervises the real binary.
+- The tunnel tolerates latency/loss/bandwidth limits and recovers from abrupt
+  termination, link outage, relay restart, client restart, and VM reboot.
+- Browser traffic flows through SOCKS5 end to end.
+
+What this cannot prove:
+
+- That a specific campus Wi-Fi network permits the connection.
+- That a specific Raspberry Pi or VPS performs identically.
+- Real public-internet throughput from inside this WSL VM (currently blocked).
+- That the physical hardware survives thermal/power events.
+
+These limits must appear in the final documentation. Do not erase them.
+
+---
+
+## 6. Architecture and data flow
+
+```text
++--------------------------- Windows host ----------------------------+
+|  curl / Edge (headless or interactive)                              |
+|        | SOCKS5 127.0.0.1:11080                                     |
+|  viaduct client (real windows-amd64 binary)                         |
+|        | mTLS to relay (token-authenticated)                         |
++--------|-------------------------------------------------------------+
+         |  Windows -> WSL localhost forwarding (works)
++--------v---------------- WSL2 Ubuntu 26.04, systemd -----------------+
+|  viaduct-vhw-relay.service  127.0.0.1:17443  /health 18081          |
+|        ^                    pairing: agent <-> client                |
+|        |                    E2E AES-256-GCM session                  |
+|  viaduct-vhw-wan.service    127.0.0.1:17444 -> 17443                 |
+|        45 ms latency, 10 ms jitter, 1% loss, 4 MiB/s                 |
+|        ^                                                             |
+|  viaduct-agent.service (User=viaduct, shipped unit, unchanged)       |
+|        ExecStart=/usr/local/bin/viaduct agent -config ...            |
+|        /usr/local/bin/viaduct = real linux/arm64 ELF under qemu      |
+|        stats 127.0.0.1:18082                                        |
+|        | dials targets at the egress                                 |
+|  viaduct-vhw-origin.service  127.0.0.1:19000                         |
+|        / (HTML), /healthz, /bytes?n=, /echo, /slow?ms=              |
++----------------------------------------------------------------------+
+
+Dashboard: client 127.0.0.1:18787 (/, /healthz, /api/status)
+```
+
+Important direction fact: **WSL to Windows listeners is blocked on this host;
+Windows to WSL localhost forwarding works.** That is why the client lives on
+Windows and every server-side component lives in WSL. Do not invert this
+topology without proving connectivity first.
+
+Security properties already implemented and tested elsewhere in the repo:
+
+- Mutual TLS with a private CA; relay verifies agent and client certificates.
+- Role-specific tokens (`agent_token`, `client_token`) with challenge replay
+  protection.
+- End-to-end AES-256-GCM between client and agent; the relay forwards
+  ciphertext and never holds the E2E key.
+- Status endpoints expose counters and state, never key material.
+
+---
+
+## 7. Tech stack
+
+| Layer | Choice | Notes |
+| --- | --- | --- |
+| Language | Go 1.27.5 installed; `go.mod` declares 1.24 | Standard library only; no third-party Go modules |
+| Binaries | `cmd/viaduct` (relay/agent/client roles), `cmd/viaduct-origin`, `cmd/viaduct-wan` | One binary for the three roles |
+| TLS / crypto | Go standard library | Custom init generates PKI, tokens, E2E key |
+| Agent OS | Ubuntu 26.04 LTS in WSL2, systemd | `systemd=true` in `/etc/wsl.conf` |
+| Agent execution | qemu-user aarch64 via binfmt_misc | qemu-aarch64 10.2.1; static Go ARM64 binary |
+| Supervision | systemd | Shipped `deploy/systemd/viaduct-agent.service` |
+| Client OS | Windows 10/11 | Real `viaduct-windows-amd64.exe` |
+| Automation | Windows PowerShell 5.1 | No modules; native `wsl.exe`, `curl.exe` |
+| Browser | Edge 158.0.4370.61 | Headless Chromium; Chrome also accepted |
+| Verification | curl.exe, SHA-256, PowerShell jobs, Go tests/fuzz | Every byte pattern is deterministic |
+| Optional | Rust | Allowed by the owner, but unnecessary; do not introduce it |
+
+No Docker is required or trusted for the final proof. Docker ARM64 binfmt on
+this machine works briefly and then fails with `exec format error`; it was
+rejected. WSL + qemu-user is the proven path.
+
+---
+
+## 8. Proven decisions and rejected alternatives
+
+| ID | Decision | Why it is proven | Rejected alternative |
+| --- | --- | --- | --- |
+| D1 | Run the ARM64 agent under WSL + qemu-user binfmt | ELF `e_machine=0xb7`, binfmt `enabled`, MainPID runs through qemu, unit SHA matches shipped unit | Docker `--platform linux/arm64` (fails after seconds); full-system QEMU (slow, no benefit here) |
+| D2 | Keep the shipped agent unit byte-identical | Harness compares SHA-256 host vs guest; real systemd supervision | Hand-written test unit (would not prove the shipping artifact) |
+| D3 | Client on Windows, servers in WSL | Windows -> WSL localhost forwarding works; WSL -> Windows is blocked | Servers on Windows / client in WSL (connectivity direction fails) |
+| D4 | Deterministic origin instead of the public internet | Every transfer is SHA-256 verifiable; no external dependency | Real website (non-deterministic, network-dependent, currently unreachable from WSL) |
+| D5 | Separate WAN emulator process in front of the relay | Independently stop/start to simulate Wi-Fi loss; bounded bandwidth/latency/loss reproducible | Linux `tc netem` inside WSL (fragile under WSL, needs privileges); no impairment (weak proof) |
+| D6 | One `viaduct init` fixture, then edit only agent relay to the WAN port | Single root of trust; client and agent share tokens/keys; minimal harness mutation | Separate PKIs (more moving parts, no added proof) |
+| D7 | Keep a persistent WSL session (keeper) | WSL shuts the VM down shortly after the last `wsl.exe` session; services die and probes fail with SOCKS reply 1 | Rely on systemd alone (insufficient); polling from the harness (still gaps) |
+| D8 | Force 45 ms / 10 ms / 1% / 4 MiB/s in the validation path | Correctness and recovery proven under adversity; the design ceiling is visible | Loopback-only testing (hides queueing/recovery bugs) |
+| D9 | PowerShell 5.1 harness with native tools | No install cost, no modules, reproducible on this machine | Python/Go harness (needs extra runtime); Bash-only (cannot drive Edge/Windows client) |
+| D10 | Hash-based evidence plus a Markdown report | Reviewer can rerun and diff; exact hashes and PIDs are recorded | Screenshots/logs alone (ambiguous, easy to overclaim) |
+| D11 | Algorithmic tests for failure schedules and backoff | Deterministic seeds; complements destructive emulation | Manual testing only (not repeatable) |
+| D12 | Go only; Rust allowed but not adopted | Core is complete and tested; adding a language increases risk with no proof benefit | Rewriting components in Rust (no requirement) |
+| D13 | zrok (free SaaS) reserved private `tcpTunnel` share is the no-money rendezvous for Path 1; relay binds loopback; no firewall, no DNS name, no VPN app on the phone | Chosen by the owner (prior agreement, recorded 2026-12-11); free tier allows 50 reserved shares, no card; outbound-only from campus; E2E key model unchanged | Rented VPS (costs money); Tailscale (extra VPN app on the borrowed phone) |
+
+---
+
+## 9. Topology, ports, units, and paths
+
+### Ports
+
+| Port | Owner | Purpose |
+| --- | --- | --- |
+| 17443 | relay | mTLS tunnel listener (client connects directly) |
+| 17444 | WAN emulator | agent connects here; forwards to 17443 with impairment |
+| 18081 | relay | loopback health and `/status` |
+| 18082 | agent | loopback `/healthz` and `/stats` |
+| 19000 | origin | deterministic HTTP target |
+| 11080 | client | SOCKS5 listener |
+| 18787 | client | dashboard and `/api/status` |
+
+### Systemd units in WSL
+
+| Unit | Binary | Notes |
+| --- | --- | --- |
+| `viaduct-agent.service` | `/usr/local/bin/viaduct` (ARM64, qemu) | **Shipped unit, unchanged**; `User=viaduct`; `Restart=always`; `RestartSec=5` |
+| `viaduct-vhw-relay.service` | `/opt/viaduct/bin/viaduct-amd64 relay` | Test-only; generated by harness |
+| `viaduct-vhw-origin.service` | `/opt/viaduct/bin/viaduct-origin-amd64` | Test-only; generated by harness |
+| `viaduct-vhw-wan.service` | `/opt/viaduct/bin/viaduct-wan-amd64` | Test-only; generated by harness |
+
+All four are enabled at boot. `origin.test` maps to `127.0.0.1` in
+`/etc/hosts`; the harness re-adds it after reboot.
+
+### Key paths
+
+| Path | Contents |
+| --- | --- |
+| `run\vhw\<stamp>\` | Per-run binaries, PKI fixture, client config, downloads, parallel payloads, browser DOM/screenshot, logs |
+| `run\vhw\<stamp>\init\` | `client.json`, `agent.json`, `relay.json`, CA and leaf certs/keys |
+| `run\vhw\<stamp>\client\` | Copy of client config and client certs used by the Windows client |
+| `run\soak\<stamp>\` | `soak.csv`, `soak.log`, `soak.pid`, `soak-summary.md` |
+| `evidence\VIRTUAL_HARDWARE-<stamp>.md` | Final human-readable report (ignored by git) |
+| `deploy\systemd\viaduct-agent.service` | The unit that must remain unchanged |
+| `scripts\build.ps1` | Cross-build: linux amd64/arm64, windows amd64, origin, WAN |
+| `scripts\virtual-hardware.ps1` | The one-command proof |
+| `scripts\soak.ps1` | Detached endurance sampler |
+
+### Configuration shape (names only; never print secret values)
+
+- Relay: `role`, `listen`, `health_listen`, `tls{ca,cert,key}`,
+  `agent_token`, `client_token`, `log_level`.
+- Agent: `role`, `relay`, `server_name`, `tls{...}`, `token`, `e2e_key`,
+  `stats_listen`, `log_level`.
+- Client: `role`, `relay`, `server_name`, `tls{...}`, `token`, `e2e_key`,
+  `socks_listen`, `dashboard_listen`, `log_level`.
+
+The harness generates one PKI, copies `agent.json` to WSL, rewrites only the
+agent's relay endpoint to `127.0.0.1:17444` (the WAN), and leaves the client
+pointing directly at `127.0.0.1:17443`.
+
+---
+
+## 10. Exact commands
+
+Run everything from `C:\Users\kkc36\viaduct`.
+
+### Full proof (rebuild + provision + all checks)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1
+```
+
+Expected: `**PASS** - 14 passed, 0 skipped, 0 failed`, a new report under
+`evidence\`, and the stack left running for soak. Do not run this while a soak
+is active.
+
+### Reuse the current build (fast rerun)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1 -SkipBuild
+```
+
+### Other harness switches
+
+```powershell
+-SkipBrowser      # skip headless rendering
+-StopAtEnd        # tear down client, units, keeper after checks
+-Distro Ubuntu    # WSL distribution
+-BaselineBytes 8388608
+-ParallelChannels 24
+```
+
+### Go verification
+
+```powershell
+go vet ./...
+go test ./...
+```
+
+Longer algorithmic run (PowerShell does not accept inline `VAR=value` syntax):
+
+```powershell
+$env:VIADUCT_FAULT_SCHEDULES = '12'
+$env:VIADUCT_FAULT_STEPS = '5'
+$env:VIADUCT_FAULT_SEED = '20261210'
+go test ./integration -run TestSeededFaultSchedules -timeout 20m
+Remove-Item Env:VIADUCT_FAULT_SCHEDULES, Env:VIADUCT_FAULT_STEPS, Env:VIADUCT_FAULT_SEED
+```
+
+Fuzzing (short, repeatable smoke):
+
+```powershell
+go test ./internal/proto -run '^$' -fuzz '^FuzzReadFrame$' -fuzztime 10s
+go test ./internal/client -run '^$' -fuzz '^FuzzSocksRequest$' -fuzztime 10s
+```
+
+### Soak: start a new clean run (only after reset)
+
+```powershell
+$soak = (Resolve-Path .\scripts\soak.ps1).Path
+Start-Process -FilePath powershell.exe `
+  -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$soak`" -Hours 24 -IntervalSec 60" `
+  -WindowStyle Hidden -PassThru
+```
+
+The script writes its own PID to `run\soak\<stamp>\soak.pid`. It refuses to
+start unless relay health, client connected, and E2E session are all true.
+
+### Soak: monitor (read-only)
+
+```powershell
+$d = 'run\soak\20261210-232003'
+Get-Content "$d\soak.log" -Tail 20
+(Import-Csv "$d\soak.csv" | Measure-Object).Count
+Import-Csv "$d\soak.csv" | Group-Object ok | Format-Table Name, Count
+Import-Csv "$d\soak.csv" | Where-Object { $_.ok -ne 'true' } |
+  Format-Table timestamp_utc, http_code, note
+Import-Csv "$d\soak.csv" |
+  Measure-Object latency_ms, client_rss_bytes, agent_memory_bytes -Average -Minimum -Maximum
+```
+
+When the 24 hours complete, read `soak-summary.md`, then do a manual memory
+trend check: compare the first and last 30 samples of `client_rss_bytes` and
+`agent_memory_bytes`. A flat or slowly varying profile is expected; a monotonic
+climb with no plateau is a defect.
+
+### Live status endpoints
+
+```powershell
+curl.exe -s http://127.0.0.1:18081/status        # relay view from Windows
+wsl -d Ubuntu -u root -e curl -s http://127.0.0.1:18081/status
+wsl -d Ubuntu -u root -e curl -s http://127.0.0.1:18082/stats
+curl.exe -s http://127.0.0.1:18787/api/status    # client view
+```
+
+### WSL unit status
+
+```powershell
+wsl -d Ubuntu -u root -e systemctl is-active viaduct-agent viaduct-vhw-relay viaduct-vhw-origin viaduct-vhw-wan
+wsl -d Ubuntu -u root -e systemctl status viaduct-agent --no-pager -l
+wsl -d Ubuntu -u root -e journalctl -u viaduct-agent -n 50 --no-pager
+```
+
+### Origin endpoints
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /` | HTML with `VIADUCT ORIGIN` marker |
+| `GET /healthz` | Exactly `origin ok` |
+| `GET /bytes?n=N` | 32 KiB chunks of `'a'+(i%26)`; pattern resets each chunk |
+| `POST /echo` | Echoes the request body |
+| `GET /slow?ms=N` | Delays N milliseconds, then responds |
+
+The `/bytes` pattern rule is critical. A global `'a'+(i%26)` pattern across the
+whole response is wrong and will fail every hash check.
+
+---
+
+## 11. What the harness proves (check-by-check)
+
+| Harness check | Concrete assertion | Goal addressed |
+| --- | --- | --- |
+| Agent provenance | `file` = ARM aarch64; ELF byte `b7 00`; binfmt enabled; unit hashes equal; MainPID exe is qemu | Real artifact, shipped supervision |
+| Windows reachability | relay `/healthz` HTTP 200 and TCP 17443 connect from Windows | Cross-boundary topology |
+| Client bring-up | dashboard healthy; relay `agent_connected && client_connected && paired`; agent `session_active` | Pairing and SOCKS5 |
+| 8 MiB transfer | SHA-256 equals 32 KiB-chunk pattern | Bulk correctness under impairment |
+| Remote DNS | SOCKS5 hostname request returns `origin ok` | Egress DNS semantics |
+| 4 MiB echo | SHA-256 of echoed body matches upload | Upstream correctness |
+| 24 parallel channels | Every 256 KiB payload hash matches | Concurrency isolation |
+| Public HTTPS | `example.com` through SOCKS5 returns 200 | **Conditional**: skipped when WSL egress is blocked |
+| Browser rendering | headless DOM contains marker; screenshot > 8 KiB | Real browser path |
+| SIGKILL | systemd restarts with a new MainPID; tunnel recovers; 1 MiB hash | Power-cut analogue |
+| WAN outage | WAN unit stopped, client observes loss, restart, recover, 1 MiB hash | Wi-Fi drop analogue |
+| Relay restart | uptime decreases; tunnel recovers; 1 MiB hash | VPS reboot analogue |
+| Client restart | fresh client reconnects with no manual state; 1 MiB hash | Laptop restart analogue |
+| Full WSL reboot | all four units enabled and active; agent PID/timestamp changed; keeper restarted; 1 MiB hash | Full-node reboot |
+| Soak (separate) | 256 KiB probe every 60 s for 24 h; every sample byte-exact, paired, agent active | Endurance |
+
+The evidence report records the environment (PowerShell, OS, Go, WSL, qemu,
+browser), artifact hashes, per-check details, and the final count.
+
+---
+
+## 12. Algorithmic verification (what complements emulation)
+
+Emulation cannot deterministically trigger every race or every reconnect
+schedule. The repository therefore includes:
+
+- `internal/proto/frame_test.go` - strengthened `FuzzReadFrame`; malformed
+  frames must fail closed and never panic. The old duplicate fuzz file was
+  removed.
+- `internal/client/socks_fuzz_test.go` - `FuzzSocksRequest`; malformed SOCKS5
+  handshakes never panic or bypass validation.
+- `internal/backoff/backoff_test.go` - virtual-day backoff bound; the client
+  retries forever without unbounded delay and without giving up.
+- `integration/schedule_test.go` - seeded fault schedules over client/relay/
+  agent with `VIADUCT_FAULT_SCHEDULES`, `VIADUCT_FAULT_STEPS`,
+  `VIADUCT_FAULT_SEED`; asserts that every scheduled fault is survived and the
+  tunnel returns to health.
+- `integration/harness_test.go` - in-process end-to-end harness used by the
+  suite (faults, auth, status, concurrency).
+- `internal/wan/wan_test.go` - latency byte-exactness, bandwidth capping,
+  bad config, close semantics.
+
+Last verified: full suite pass; 12 schedules x 5 steps pass (149 s); fuzz
+smoke previously run. Re-run all of these before the final claim.
+
+---
+
+## 13. Soak protocol and current run
+
+### Current run
+
+- Stamp: `20261210-232003`
+- Start: 2026-12-10T20:20:04Z; end: 2026-12-11T20:20:04Z (24 h).
+- Probe: 256 KiB `GET http://origin.test:19000/bytes?n=262144` via
+  `curl --socks5-hostname 127.0.0.1:11080`, SHA-256 checked every sample.
+- Health gate per sample: payload hash, client `connected`, client
+  `session_active`, relay `paired`, systemd agent `active`.
+- Automatic behavior: restarts the WSL keeper every 10 samples if missing;
+  never restarts the client, relay, origin, WAN, or agent. A real failure must
+  remain visible in the CSV.
+- Outputs: CSV with one row per sample; log with start/end and every failure;
+  Markdown summary at the end.
+
+### Completion criteria
+
+- ~1440 samples (allow small drift from host scheduling).
+- **Zero failed samples** for a clean PASS.
+- Every failed sample must be root-caused. Environment-caused failures (host
+  sleep, Windows update reboot, WSL networking reset) are not tunnel defects,
+  but they invalidate the continuous-endurance claim. Document the gap and run
+  a fresh, uninterrupted 24 h soak before claiming 24 h endurance.
+- Memory: no unbounded growth in client RSS or agent `MemoryCurrent`.
+- `reconnect_attempts` should remain low; isolated increments after injected
+  faults are acceptable, but the soak itself injects no faults.
+
+### If the soak process died
+
+The soak is a detached PowerShell process. Host sleep/reboot or a manual kill
+ends it. Do not splice partial logs into a "24 h" claim. Reset deliberately:
+
+1. Re-run `scripts\virtual-hardware.ps1` (after preserving the old evidence) or
+   verify the stack is healthy with the commands in section 10.
+2. Start a new soak with a new stamp.
+3. Record the restart reason in the final documentation.
+
+### Analysis to include in the final report
+
+- Samples, uptime %, average/min/max probe latency.
+- Max consecutive failures and the note of the first failure.
+- First/last memory values and trend.
+- Byte counters from the dashboard before/after (warning: dashboard history is
+  recent-only; use the CSV).
+- The exact stack (WSL, qemu, ARM64 ELF hash, unit hash) and evidence paths.
+
+---
+
+## 14. Troubleshooting playbook
+
+| Symptom | Root cause | Fix |
+| --- | --- | --- |
+| SOCKS probe fails with curl exit 97 / SOCKS reply 1 | WSL VM shut down after the last `wsl.exe` session | Ensure a keeper: `Get-CimInstance Win32_Process -Filter "Name='wsl.exe'"` contains `sleep 2147483647`; start `Start-Process wsl.exe "-d Ubuntu -u root -e sleep 2147483647"` |
+| `NativeCommandError` aborts the harness | PowerShell 5.1 + `$ErrorActionPreference=Stop` + native stderr (`systemctl enable` symlinks) | Run native calls with `$ErrorActionPreference='Continue'` locally (as `Invoke-WslExec` does), or suppress stderr with `2>$null` |
+| Browser DOM is empty or file is locked | `Start-Job` stream capture; parent exits before redirected file is released | Use `Start-Process` with redirects + `WaitForExit` + read with retry (`Read-TextFileWithRetry`); use `--headless=new`, `--proxy-bypass-list=<-loopback>`, and an IP URL |
+| Hash mismatch on `/bytes` | Expected pattern generated globally instead of per 32 KiB chunk | Build a 32 KiB chunk of `'a'+(i%26)`, tile it, hash the result |
+| Health body mismatch | Origin returns `origin ok` with a newline | Trim and compare exactly to `origin ok` |
+| Relay restart check fails | Checking client observation instead of relay state | Compare relay `uptime_seconds` before/after; it must decrease |
+| Reboot check sees only one unit active | `systemctl is-active` with multiple units is ambiguous on failure | Run a bash loop that exits nonzero if any unit is inactive |
+| WSL cannot reach the public internet | Host NAT/firewall blocks WSL egress; Windows egress works | Do not fake it. Either restore WSL egress (see below) and rerun, or mark the HTTPS check `SKIP` explicitly |
+| qemu binfmt missing after reboot | binfmt entry not mounted/registered | `mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc`; `systemctl restart systemd-binfmt`; reinstall `qemu-user-binfmt` if needed |
+| `origin.test` fails at egress after reboot | `/etc/hosts` entry lost | Add `127.0.0.1 origin.test`; the harness re-adds it |
+| Port already in use | Stale client or previous stack | Stop stale `viaduct-windows-amd64.exe` whose command line contains `run\vhw`; check with `Get-NetTCPConnection -LocalPort 11080,17443,18081,18787` |
+| Browser profile locked | Reused `--user-data-dir` from a live Edge | Use a fresh profile directory per run; kill only headless Edge processes you started |
+| Soak samples fail after the host sleeps | PowerShell process suspended/killed, WSL VM reset | Restart a clean soak; document the interruption |
+| mTLS/cert errors after regenerating | Client/agent configs point at old fixture | Always use the same `<stamp>` directory for client and WSL; do not mix fixtures |
+
+Optional WSL egress experiment (only when no soak is running): Windows has
+internet but WSL TCP egress times out on this machine. A `%UserProfile%\.wslconfig`
+with `networkingMode=mirrored` sometimes fixes NAT/firewall cases, but it
+restarts WSL and can change localhost behavior. If you try it, re-verify
+Windows -> WSL forwarding and rerun the full harness. If it breaks anything,
+revert. Never present this as required for the core proof.
+
+---
+
+## 15. Honest limits (must be repeated in final docs)
+
+- The agent runs under **user-mode qemu** in WSL, not on physical ARM hardware.
+  It is the real ARM64 ELF and the real shipped unit, but it is not a Pi.
+- WAN impairment is emulated by a userspace proxy, not a radio link. It
+  exercises loss/latency/bandwidth behavior, not Wi-Fi drivers or campus
+  authentication.
+- There is no real VPS and no campus egress. The origin is local and
+  deterministic. Public-internet claims are limited to the earlier one-machine
+  smoke test recorded in `STATUS.md`; the current WSL VM cannot reach the
+  public internet.
+- A 24 h soak on this stack is not a 24 h soak on the real Pi/VPS path.
+- The harness's HTTPS check currently counts a skip as PASS when WSL egress is
+  unavailable. Fix the semantics or restore egress before making public
+  internet claims.
+- "Fast internet": the product data path is a minimal Go stream copy with no
+  artificial cap; the 4 MiB/s cap belongs only to the test WAN. Real-world
+  speed is bounded by the egress node and its network. With zero resources
+  there is no honest way to measure real campus/VPS throughput; say so. If a
+  speed claim is needed, measure the direct path on loopback (bypass the WAN)
+  and label it as local overhead, not internet speed.
+
+---
+
+## 16. Remaining work, in order
+
+1. **Protect and finish the soak.** Do not perturb the stack. Monitor daily.
+   When it ends, verify the summary and memory trend. If the host interrupted
+   it, restart a clean 24 h run and document why.
+2. **Fix HTTPS skip semantics.** Preferred: restore WSL egress and get a true
+   PASS. Otherwise change the harness to emit `SKIP` (not PASS) and adjust the
+   final count and documentation. Do this after the current soak; rerunning
+   the harness restarts the stack.
+3. **Re-run the full proof after any harness change:**
+   `scripts\virtual-hardware.ps1` (full build), confirm 14/14 or the honest
+   pass/skip count, and archive the report.
+4. **Re-run all Go checks:** `go vet ./...`, `go test ./...`, the 12x5 schedule
+   run, short fuzz smoke, and `gofmt -l .` (should print nothing).
+5. **Update documentation:**
+   - `STATUS.md`: add virtual-hardware evidence, 24 h soak result, exact
+     commands, and the limits above. Move "real hardware" from "not performed"
+     to "replaced by emulation proof; physical remains unproven".
+   - `README.md`: link the virtual-hardware evidence and the one-command
+     reproduction; state supported platforms and constraints.
+   - `RUNBOOK.md`: add a "no-hardware validation" section that points to the
+     scripts and explains the keeper requirement.
+   - `docs/architecture.md`: document the WAN emulator and the validation
+     topology; distinguish production topology from test topology.
+   - Add `docs/virtual-hardware.md` summarizing the design, checks, evidence,
+     and limits (or fold equivalent content into RUNBOOK).
+6. **Clean the tree.** Confirm `/evidence/` and `/run/` are ignored, no keys or
+   tokens are staged, no stray empty files, and no orphan keepers beyond the
+   one intentionally used. Do not delete evidence.
+7. **Optional performance proof.** After the soak and with the owner's
+   agreement, measure a 64 MiB direct-path transfer (agent pointed at 17443 or
+   WAN stopped and config changed) and record throughput as a local overhead
+   measurement. Do not confuse it with the impaired-path correctness proof.
+8. **Commit only when the owner asks.** If asked, inspect `git status`/diff,
+   never stage `run/`, `evidence/`, keys, or configs, and write a message that
+   matches the repository style.
+
+---
+
+## 17. File map (what matters)
+
+```text
+cmd/viaduct/                  role binary (relay, agent, client, init, version)
+cmd/viaduct-origin/           deterministic origin
+cmd/viaduct-wan/              WAN impairment proxy
+internal/agent/               egress agent + tunnel tests
+internal/client/              SOCKS5 client, dashboard, fuzz tests
+internal/relay/               relay, pairing, status
+internal/link/                mTLS link, reconnect
+internal/proto/               framing, fuzz target
+internal/secure/              E2E AES-256-GCM
+internal/auth/                tokens, challenge replay protection
+internal/certgen/             PKI generation
+internal/config/              strict per-role JSON config
+internal/status/              JSON status structs
+internal/wan/                 impairment implementation + tests
+internal/backoff/             retry policy + virtual-day test
+internal/wizard/              init wizard
+integration/harness_test.go   in-process end-to-end harness
+integration/schedule_test.go  seeded fault schedules
+deploy/systemd/               shipped agent and relay units
+scripts/build.ps1             cross-build
+scripts/virtual-hardware.ps1  one-command proof (see section 10)
+scripts/soak.ps1              detached 24 h endurance sampler
+evidence/                     generated reports (git-ignored)
+run/vhw/<stamp>/              per-run artifacts (git-ignored)
+run/soak/<stamp>/             soak artifacts (git-ignored)
+HANDOFF.md                    this file
+STATUS.md, README.md, RUNBOOK.md, docs/architecture.md
+```
+
+---
+
+## 18. Appendix A - Evidence report shape
+
+The harness writes:
+
+```markdown
+# Viaduct Virtual Hardware Validation - <stamp>
+Generated: <UTC>
+## Environment
+## Build
+## Fixture Generation
+## Systemd Units
+## WSL Setup
+## Agent Provenance
+- PASS: ...
+## Windows Reachability
+...
+## Result
+**PASS** - N passed, N skipped, N failed (of N checks).
+Artifacts: `<runDir>`
+Evidence: `<reportPath>`
+```
+
+A reviewer must be able to rerun the one command and reproduce the same
+verdict. Hashes, PIDs, timestamps, and the qemu/binfmt facts are the anchors;
+prose is secondary.
+
+## 19. Appendix B - Soak summary shape
+
+`soak-summary.md` contains duration, sample counts, uptime %, latency
+average/min/max, max consecutive failures, first failure timestamp, last
+failure note, verdict, and the probe description. Include the first/last
+memory values and the continuum caveat in the final docs.
+
+## 20. Appendix C - Status JSON keys used by verification
+
+Client `/api/status`: `connected`, `session_active`, `active_channels`,
+`bytes_down`, `bytes_up`, `reconnect_attempts`, `last_error`,
+`relay.agent_connected`, `relay.client_connected`, `relay.paired`,
+`relay.uptime_seconds`, `relay.agent`.
+
+Relay `/status`: `uptime_seconds`, `agent_connected`, `client_connected`,
+`paired`, byte counters.
+
+Agent `/stats`: `session_active`, `active_channels`, `bytes_in`, `bytes_out`,
+`uptime_seconds`, `version`.
+
+---
+
+## 21. Final standard
+
+The next agent succeeds only if a skeptical reviewer can:
+
+1. Read the evidence report and see the real ARM64/systemd provenance.
+2. Rerun one command and reproduce the verdict on this machine.
+3. Read the soak CSV and see a continuous 24 h window of byte-exact probes.
+4. Read the docs and see the limitations stated plainly.
+5. Find no fabricated claim, no hidden mock, no committed secret, and no
+   shortened endurance window presented as complete.
+
+Achieve that, and the impossible-without-hardware goal is as proven as it can
+honestly be on this machine.

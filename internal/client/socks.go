@@ -61,7 +61,7 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 		return
 	}
 	if cmd != socksCmdConnect {
-		_ = writeSocksReply(conn, socksRepCommandNotSupportedported)
+		_ = writeSocksReply(conn, socksRepCommandNotSupported)
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -89,14 +89,14 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 }
 
 const (
-	socksRepSucceeded                 byte = 0x00
-	socksRepGeneralFailure            byte = 0x01
-	socksRepNetworkUnreach            byte = 0x03
-	socksRepHostUnreach               byte = 0x04
-	socksRepRefused                   byte = 0x05
-	socksRepTTLExpired                byte = 0x06
-	socksRepCommandNotSupportedported byte = 0x07
-	socksRepAddrNotSupported          byte = 0x08
+	socksRepSucceeded           byte = 0x00
+	socksRepGeneralFailure      byte = 0x01
+	socksRepNetworkUnreach      byte = 0x03
+	socksRepHostUnreach         byte = 0x04
+	socksRepRefused             byte = 0x05
+	socksRepTTLExpired          byte = 0x06
+	socksRepCommandNotSupported byte = 0x07
+	socksRepAddrNotSupported    byte = 0x08
 
 	socksCmdConnect byte = 0x01
 )

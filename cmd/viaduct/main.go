@@ -86,7 +86,7 @@ func runRelay(args []string) int {
 		fmt.Fprintf(os.Stderr, "viaduct relay: %v\n", err)
 		return 1
 	}
-	logger := logging.New(cfg.LogLevel, os.Stderr).With("role", "relay")
+	logger := logging.New(cfg.LogLevel, os.Stderr).With("service", "relay")
 	srv, err := relay.New(cfg, logger)
 	if err != nil {
 		logger.Error("startup failed", "err", err)
@@ -117,7 +117,7 @@ func runAgent(args []string) int {
 		fmt.Fprintf(os.Stderr, "viaduct agent: %v\n", err)
 		return 1
 	}
-	logger := logging.New(cfg.LogLevel, os.Stderr).With("role", "agent")
+	logger := logging.New(cfg.LogLevel, os.Stderr).With("service", "agent")
 	a, err := agent.New(cfg, logger)
 	if err != nil {
 		logger.Error("startup failed", "err", err)
@@ -148,7 +148,7 @@ func runClient(args []string) int {
 		fmt.Fprintf(os.Stderr, "viaduct client: %v\n", err)
 		return 1
 	}
-	logger := logging.New(cfg.LogLevel, os.Stderr).With("role", "client")
+	logger := logging.New(cfg.LogLevel, os.Stderr).With("service", "client")
 	c, err := client.New(cfg, logger)
 	if err != nil {
 		logger.Error("startup failed", "err", err)

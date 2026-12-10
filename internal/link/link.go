@@ -92,14 +92,7 @@ func authenticate(tc *tls.Conn, role string, token []byte) (AuthInfo, error) {
 		return AuthInfo{}, fmt.Errorf("link: read auth challenge: %w", err)
 	}
 	if f.Type == proto.TAuthErr {
-		var ae proto.AuthErr
-		if err := proto.Unmarshal(f.Payload, &ae); err != nil {
-			return AuthInfo{}, errors.New("link: relay rejected authentication")
-		}
-		if ae.Code == "" {
-			ae.Code = "unknown"
-		}
-		return AuthInfo{}, fmt.Errorf("link: relay rejected authentication (%s)", ae.Code)
+		return AuthInfo{}, authErrorFromFrame(f)
 	}
 	if f.Type != proto.TAuthChallenge || f.Channel != proto.ChannelControl {
 		return AuthInfo{}, errors.New("link: relay did not send an auth challenge")
@@ -146,17 +139,24 @@ func authenticate(tc *tls.Conn, role string, token []byte) (AuthInfo, error) {
 		}
 		return AuthInfo{Heartbeat: hb}, nil
 	case proto.TAuthErr:
-		var ae proto.AuthErr
-		if err := proto.Unmarshal(f.Payload, &ae); err != nil {
-			return AuthInfo{}, errors.New("link: relay rejected authentication")
-		}
-		if ae.Code == "" {
-			ae.Code = "unknown"
-		}
-		return AuthInfo{}, fmt.Errorf("link: relay rejected authentication (%s)", ae.Code)
+		return AuthInfo{}, authErrorFromFrame(f)
 	default:
 		return AuthInfo{}, errors.New("link: unexpected auth reply")
 	}
+}
+
+func authErrorFromFrame(f proto.Frame) error {
+	if len(f.Payload) > proto.MaxControlLen {
+		return errors.New("link: relay rejected authentication")
+	}
+	var ae proto.AuthErr
+	if err := proto.Unmarshal(f.Payload, &ae); err != nil {
+		return errors.New("link: relay rejected authentication")
+	}
+	if ae.Code == "" {
+		ae.Code = "unknown"
+	}
+	return fmt.Errorf("link: relay rejected authentication (%s)", ae.Code)
 }
 
 // Heartbeat is the interval the relay advertised.

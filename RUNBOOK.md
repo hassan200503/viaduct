@@ -29,6 +29,33 @@ This project does not claim legal clearance.
 
 ---
 
+## 0b. No-hardware validation (virtual hardware)
+
+If you have no Pi, VPS or campus access yet, the deployment path can still be
+validated on a single machine: WSL2 with systemd runs the real `linux/arm64`
+agent binary under qemu-user binfmt using the shipped unit, a userspace WAN
+emulator imposes 45 ms ± 10 ms latency, 1% loss and a 4 MiB/s cap, and a
+deterministic local origin makes every transfer hash-verifiable.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1
+```
+
+Notes:
+
+- Keep a WSL session alive while tests or soaks run, otherwise WSL shuts the
+  VM down when the last session ends:
+  `Start-Process wsl.exe "-d Ubuntu -u root -e sleep 2147483647"`.
+- A check that cannot be exercised in the VM (public-internet HTTPS when WSL
+  egress is blocked) is reported as `SKIP` and never counted as a pass.
+- `scripts/soak.ps1 -Hours 24 -IntervalSec 60` runs the endurance sampler
+  into `run\soak\<stamp>\` and writes a summary at completion.
+- This validates code paths, recovery behaviour and the shipped artifacts on
+  emulated hardware. The physical steps in the rest of this runbook (Pi, VPS,
+  campus Wi-Fi, policy approval) remain required and unproven until performed.
+
+---
+
 ## 1. What automation already proves (and what it cannot)
 
 Proven in this repository by automated tests (CI and local, `go test -race`):
@@ -346,3 +373,45 @@ do. Keep `/etc/viaduct` at `0640 viaduct:viaduct` and never commit `secrets/`
 - **Retire:** `systemctl disable --now viaduct-agent` on the Pi; delete
   `/etc/viaduct`; remove the Relay security-list rule; destroy the VPS or the
   relay service. Shred the old `ca-key.pem` storage if decommissioning fully.
+
+---
+
+## 12. Path 1 — borrowed Android phone (no VPS, no money)
+
+The chosen rendezvous is zrok (decision D13 in `HANDOFF.md`): a free zrok.io
+account, one reserved private `tcpTunnel` share, and the relay running on the
+home laptop bound to loopback. No VPS, no firewall changes, no DNS name; the
+phone needs only Termux and the zrok binary.
+
+Laptop (home side):
+
+```powershell
+# one time: install zrok (v2 ships as zrok2), create the free account, then:
+#   zrok2 enable <account-token>
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\plan-a-phone.ps1
+```
+
+The script creates the share reservation (`viaduct-relay` via
+`zrok2 create share --backend-mode tcpTunnel --open`), reuses the stored
+token on reruns, generates the PKI with the
+synthetic TLS name `relay.viaduct.internal` (never resolved, only verified),
+starts zrok share + relay + client, and assembles
+`run\plan-a-phone\phone-package\` with `PHONE-STEPS.txt` inside. The share is
+in open-permission mode: possession of the private share token grants access;
+the token lives in `run\plan-a-phone\share-token.txt` (git-ignored). Copy the
+package folder to the phone and follow it.
+
+Phone (campus side): Termux, `zrok enable`, then the installer script — it
+registers a `zrok-access` service plus the agent service. Keep
+`termux-wake-lock` on, Termux battery unrestricted, and apply the Android 12+
+phantom-process fix recorded in `PHONE-STEPS.txt`.
+
+Then on the laptop, browse through SOCKS5 `127.0.0.1:11081` with remote DNS
+and watch `http://127.0.0.1:18788` for `paired: true`.
+
+Real-world failure modes (fixable, not fatal): campus portal re-login on the
+phone, Android background-process kills, phone charging, and zrok free-tier
+quotas (~5 GB/day through the rendezvous). Re-running `viaduct init`
+invalidates the phone package — re-copy it after any regeneration. The
+section 8 verification checklist applies unchanged (pairing, byte-exact
+transfer, egress IP, recovery after a phone reboot).

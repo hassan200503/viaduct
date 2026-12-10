@@ -28,3 +28,6 @@ Thumbs.db
 
 # Local run artifacts (binaries, generated configs, certs, logs)
 /run/
+
+# Generated validation evidence (regenerate with scripts\\virtual-hardware.ps1)
+/evidence/

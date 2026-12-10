@@ -106,6 +106,24 @@ The GitHub Actions workflow runs gofmt/vet/build, the race-enabled unit and
 integration suite, the clean and impaired Docker topologies, and cross-compiles
 the binaries for `linux/amd64`, `linux/arm64` and `windows/amd64`.
 
+## Hardware-free validation
+
+No Pi, VPS or campus network is needed to reproduce the deployment validation
+on one machine: WSL2 with systemd runs the real `linux/arm64` agent binary
+under qemu-user binfmt with the shipped unit, a userspace WAN emulator adds
+latency, jitter, loss and a bandwidth cap, and a deterministic local origin
+makes every transfer SHA-256-verifiable.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1
+```
+
+The harness reports passed/skipped/failed counts explicitly; a check that
+cannot be exercised in the VM (for example public HTTPS when the VM has no
+internet egress) is reported as `SKIP`, never as a pass. See
+[`docs/virtual-hardware.md`](docs/virtual-hardware.md) for the design, the
+check list, and the limits of what this can and cannot prove.
+
 ## Security model in one paragraph
 
 The Relay has a TLS listener with a private CA and requires client

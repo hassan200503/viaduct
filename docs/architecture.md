@@ -72,6 +72,7 @@ session (fail closed). Read and write deadlines are always set.
 | `CLOSE` | 16 | both | sender finished writing this channel |
 | `AGENT_STATS` | 17 | agent → relay | counters for the dashboard (no payload data) |
 | `SHUTDOWN` | 18 | reserved | not used in v1 |
+| `SESSION_ACK` | 19 | agent -> client | new session installed; client may switch keys |
 
 ### 2.3 Authentication handshake
 
@@ -113,6 +114,12 @@ The AAD is the 12-byte frame header plus the session ID; tampering with type,
 channel or length breaks authentication. Receivers expect the exact next
 sequence number; duplicates, reordering or gaps close the session. New session
 IDs on every pairing prevent nonce reuse across reconnects.
+
+The Agent installs the session when it receives `SESSION_INIT` and replies with
+`SESSION_ACK` carrying the same session ID. The Client keeps its previous
+session until that ACK arrives, then switches atomically. This ordering prevents
+frames already in flight from the previous pairing from being decrypted with the
+new key. The Relay forwards the ACK without interpreting it.
 
 Channels:
 
@@ -184,3 +191,32 @@ The Relay's health/status HTTP listener binds to loopback by default.
 - No Windows service installer in v1 (documented start/stop scripts instead).
 - No automatic certificate rotation; `viaduct init` regenerates/rotates.
 - No claim of legal permission for campus use; see the README legal note.
+
+## 6. Validation topology (virtual hardware)
+
+When no hardware is available, the same roles are exercised on a single
+machine so the shipped artifacts stay under test:
+
+```mermaid
+flowchart LR
+    subgraph Win["Windows host"]
+        B["curl / headless browser"] -->|"SOCKS5 127.0.0.1:11080"| C["viaduct client<br/>(windows-amd64)"]
+    end
+    subgraph WSL["WSL2 Ubuntu, systemd"]
+        W["viaduct-vhw-wan :17444<br/>45 ms ± 10 ms, 1% loss, 4 MiB/s"] --> R["viaduct-vhw-relay :17443"]
+        A["viaduct-agent.service<br/>real linux/arm64 ELF under<br/>qemu-user binfmt"] -->|"outbound mTLS"| W
+        O["viaduct-vhw-origin :19000"] -->|"dialed by agent"| A
+    end
+    C <==>|mTLS| R
+    C -. "AES-256-GCM end-to-end" .-> A
+```
+
+- **Production vs test.** In production the Agent runs on a Raspberry Pi and
+  dials the public relay through the campus network. In the validation
+  topology every server-side role runs in one WSL VM, and the WAN emulator
+  sits between Agent and Relay purely to impose impairment. The agent binary,
+  its systemd unit and the wire protocol are identical in both.
+- The `viaduct-vhw-*` units, `cmd/viaduct-origin` and `cmd/viaduct-wan` exist
+  only for validation; they are not part of a deployed system.
+- See `docs/virtual-hardware.md` for the check list, evidence layout and the
+  limits of this method.

@@ -197,7 +197,7 @@ func Run(opts Options) error {
 	fmt.Println("Client:      copy client.json, ca.pem, client.pem, client-key.pem")
 	fmt.Println()
 	fmt.Printf("Agent/Client connect to %s (TLS name %s)\n", opts.RelayAddr, strings.Join(append(dnsNames, ipStrings(ipList)...), ", "))
-	fmt.Println("Dashboard:   http://127.0.0.1:8787 after starting the client")
+	fmt.Printf("Dashboard:   http://%s after starting the client\n", opts.DashboardListen)
 	fmt.Println("Keep ca-key.pem offline; it can mint new node certificates.")
 	return nil
 }

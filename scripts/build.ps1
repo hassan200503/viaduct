@@ -27,7 +27,13 @@ try {
     $name = "viaduct-$($t.os)-$($t.arch)$ext"
     $ldflags = "-s -w -X github.com/hassan200503/viaduct/internal/version.Version=$version -X github.com/hassan200503/viaduct/internal/version.Commit=$commit -X github.com/hassan200503/viaduct/internal/version.BuildDate=$date"
     go build -trimpath -ldflags $ldflags -o (Join-Path $out $name) ./cmd/viaduct
+    if ($LASTEXITCODE -ne 0) { throw "go build failed for $name" }
     go build -trimpath -o (Join-Path $out "viaduct-origin-$($t.os)-$($t.arch)$ext") ./cmd/viaduct-origin
+    if ($LASTEXITCODE -ne 0) { throw "go build failed for viaduct-origin ($($t.os)/$($t.arch))" }
+    go build -trimpath -o (Join-Path $out "viaduct-wan-$($t.os)-$($t.arch)$ext") ./cmd/viaduct-wan
+    if ($LASTEXITCODE -ne 0) { throw "go build failed for viaduct-wan ($($t.os)/$($t.arch))" }
+    go build -trimpath -o (Join-Path $out "viaduct-shelf-$($t.os)-$($t.arch)$ext") ./cmd/viaduct-shelf
+    if ($LASTEXITCODE -ne 0) { throw "go build failed for viaduct-shelf ($($t.os)/$($t.arch))" }
     Write-Output "built $name"
   }
 } finally {

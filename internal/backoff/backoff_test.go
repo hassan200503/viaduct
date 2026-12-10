@@ -20,6 +20,34 @@ func TestDurationBounds(t *testing.T) {
 	}
 }
 
+// TestBackoffCoversVirtualDay models a full day of consecutive connection
+// failures. The policy must never give up, never spin, and stay capped, so the
+// number of attempts in 24 hours has a tight finite bound.
+func TestBackoffCoversVirtualDay(t *testing.T) {
+	const day = 24 * time.Hour
+	for run := 0; run < 256; run++ {
+		elapsed := time.Duration(0)
+		attempts := 0
+		for elapsed < day {
+			d := Duration(attempts)
+			if d <= 0 {
+				t.Fatalf("run %d attempt %d: non-positive delay %v", run, attempts, d)
+			}
+			if d > 36*time.Second+time.Millisecond {
+				t.Fatalf("run %d attempt %d: delay %v above cap", run, attempts, d)
+			}
+			elapsed += d
+			attempts++
+			if attempts > 4000 {
+				t.Fatalf("run %d: attempt count is unbounded", run)
+			}
+		}
+		if attempts < 2000 {
+			t.Fatalf("run %d: only %d attempts in a day, policy gives up", run, attempts)
+		}
+	}
+}
+
 func TestSleepCancel(t *testing.T) {
 	done := make(chan struct{})
 	close(done)
