@@ -135,6 +135,33 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-11 evening — soak interrupted; production restored on a NEW public URL
+
+- **Soak FAILED to complete — no valid 24 h endurance claim.** The desktop
+  app restarted at ~17:25Z and killed the soak client and WSL keeper; the
+  last sample is 17:24:52Z. Final CSV: 648 samples, 647 ok, 1 known failure
+  (2026-12-10T22:30:57Z curl=28). Earlier host-sleep gaps (263 min at
+  22:59Z, 116 min at 07:49Z, plus 5–7 min blips) already disqualified a
+  continuous-24 h reading; the final kill makes it official. Total probing
+  ≈10.8 h spread over a 21 h wall-clock window. The hung soak launcher was
+  killed; `soak-summary.md` was never written. Per §13, do not splice this
+  into a 24 h claim: either rerun a clean 24 h soak (keep the host awake and
+  do not restart the app) or document endurance as partial.
+- **The same app restart took down the whole production stack** (relay,
+  client, node, both zrok processes; public share 502). Restored the same
+  evening via `production-up.ps1` + manual completion (relay + shares came
+  up from the surviving script instance; client, node zrok access, and
+  node-1 agent restarted manually; all verified paired/active/session).
+- **The public wizard URL CHANGED** (the old share was ephemeral):
+  now `https://udz455kzds88.shares.zrok.io`. Enrollment tokens survived
+  (tokens.json), so the shared link is the same token at the new domain.
+  `zrok-public.json` was stale (hyq325xnxe7b from a killed run) and was
+  corrected to the live URL. Old links sent to friends are dead — re-send.
+- **Lesson / hardening idea:** ephemeral zrok shares die with any restart.
+  Reserve the public share (`zrok2 reserve public`) or install the production
+  stack as a logon scheduled task so a reboot/app restart self-heals and the
+  URL stays stable. Not yet done.
+
 ### 2026-12-11 late afternoon — shared one-click wizard links (LATEST)
 
 - **One link now enrolls many devices.** `internal/enroll` gained shared
