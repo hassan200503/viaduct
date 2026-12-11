@@ -135,7 +135,34 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
-### 2026-12-11 afternoon — production deployment on zrok (LATEST)
+### 2026-12-11 late afternoon — shared one-click wizard links (LATEST)
+
+- **One link now enrolls many devices.** `internal/enroll` gained shared
+  tokens (`MaxUses`/`Uses`/per-device `Nodes`); `viaduct enroll -shared
+  -uses N` mints a single link; every device that opens it gets its own node
+  id, leaf cert and token, until the device cap (`-uses`, default 25) or the
+  relay `max_nodes` is hit. Revoking a node id removes only that device;
+  revoking the link token cuts it and all nodes it enrolled. Single-use
+  links unchanged.
+- **Wizard page is now genuinely one-click per platform**: the page detects
+  the platform from the user agent and shows only it as the primary action
+  (Windows opens with an automatic `w.bat` download; Android one copy-paste
+  Termux command with wake-lock; Linux one shell line). Shared-link pages
+  show `X of Y device slots left`; exhausted links say so. **Security fix**:
+  the public `/q` view no longer leaks raw enrollment tokens (sanitized
+  node ids/states only).
+- **Verified live through the public zrok URL**: shared link minted
+  (`-shared -uses 20`); two `/enroll` calls → node-3 and node-4 with distinct
+  credentials, counter `shared 2/20 devices`; a node enrolled from the shared
+  link connected via the zrok access and queued standby; killing the active
+  node promoted the shared-link node to active with the client staying
+  paired. Production stack restored to node-1 active afterwards.
+- Full Go suite green after the change (vet clean, gofmt clean outside
+  git-ignored run/zrok-build, all packages pass; new tests in
+  `internal/enroll/enroll_test.go`: multi-device enrollment, exhaustion,
+  per-node revoke, node-cap interaction, single-use regression).
+
+### 2026-12-11 afternoon — production deployment on zrok
 
 - **Production stack is UP and PROVEN end-to-end** (see RUNBOOK §0d):
   - `run\production\` fixture; relay data 127.0.0.1:7443, health/wizard

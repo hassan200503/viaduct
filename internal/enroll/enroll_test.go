@@ -211,3 +211,109 @@ func TestNodeTokensResolveDecoded(t *testing.T) {
 		t.Fatalf("LookupNodeTokenBytes: got %q %v, want %q true", id, ok, cfg.NodeID)
 	}
 }
+
+func TestSharedLinkManyDevices(t *testing.T) {
+	svc := testService(t)
+	tokens, err := svc.MintShared(3, 1)
+	if err != nil || len(tokens) != 1 {
+		t.Fatalf("MintShared: %v", err)
+	}
+	tok := tokens[0]
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		cfg, err := svc.Enroll(tok)
+		if err != nil {
+			t.Fatalf("enroll %d: %v", i, err)
+		}
+		if seen[cfg.NodeID] {
+			t.Fatalf("shared link reissued the same node id %s", cfg.NodeID)
+		}
+		seen[cfg.NodeID] = true
+		if cfg.Token == "" || cfg.Cert == "" {
+			t.Fatal("node config missing credentials")
+		}
+	}
+	if _, err := svc.Enroll(tok); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("want ErrExhausted, got %v", err)
+	}
+	// The three nodes must each authenticate with their own token.
+	got := map[string]bool{}
+	for _, nt := range svc.NodeTokens() {
+		got[nt.NodeID] = true
+	}
+	for id := range seen {
+		if !got[id] {
+			t.Fatalf("node %s missing from NodeTokens", id)
+		}
+	}
+	// Revoking the shared link cuts off further enrollments.
+	ok, err := svc.Revoke(tok)
+	if err != nil || !ok {
+		t.Fatalf("Revoke: %v %v", ok, err)
+	}
+	if _, err := svc.Enroll(tok); !errors.Is(err, ErrUnknownToken) {
+		t.Fatalf("revoked shared link must be unknown, got %v", err)
+	}
+}
+
+func TestSharedLinkListShowsUses(t *testing.T) {
+	svc := testService(t)
+	tokens, _ := svc.MintShared(5, 1)
+	if _, err := svc.Enroll(tokens[0]); err != nil {
+		t.Fatal(err)
+	}
+	var found *Entry
+	for _, e := range svc.List() {
+		if e.Token == tokens[0] {
+			cp := e
+			found = &cp
+		}
+	}
+	if found == nil {
+		t.Fatal("token missing from list")
+	}
+	if found.MaxUses != 5 || found.Uses != 1 {
+		t.Fatalf("list uses/max = %d/%d, want 1/5", found.Uses, found.MaxUses)
+	}
+}
+
+func TestSingleUseTokensUnaffectedByShared(t *testing.T) {
+	svc := testService(t)
+	single, _ := svc.Mint(1)
+	shared, _ := svc.MintShared(2, 1)
+	if _, err := svc.Enroll(single[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Enroll(single[0]); !errors.Is(err, ErrTokenUsed) {
+		// Within the retry window this re-issues the same config; only after
+		// the window does it fail. Shrink the window to test the exhausted path.
+		RetryWindow = time.Nanosecond
+		if _, err := svc.Enroll(single[0]); !errors.Is(err, ErrTokenUsed) {
+			t.Fatalf("single-use token must exhaust, got %v", err)
+		}
+	}
+	// Shared token keeps working after the single-use one is done.
+	if _, err := svc.Enroll(shared[0]); err != nil {
+		t.Fatalf("shared token must still enroll: %v", err)
+	}
+}
+
+func TestSharedLinkRespectsNodeLimit(t *testing.T) {
+	svc := testService(t) // MaxNodes=3; two nodes already used by other tests? No: fresh store.
+	// Burn capacity on a single-use link first.
+	s1, _ := svc.Mint(1)
+	if _, err := svc.Enroll(s1[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh service with NextNode at 2; shared link with 5 uses but only 2 slots.
+	tokens, _ := svc.MintShared(5, 1)
+	if _, err := svc.Enroll(tokens[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Enroll(tokens[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Enroll(tokens[0]); !errors.Is(err, ErrTooManyNodes) {
+		t.Fatalf("want ErrTooManyNodes, got %v", err)
+	}
+}

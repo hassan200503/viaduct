@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/hassan200503/viaduct/internal/enroll"
 	"github.com/hassan200503/viaduct/internal/version"
@@ -33,7 +34,7 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 		t := r.URL.Query().Get("t")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(wizardPage(svc, t, state)))
+		_, _ = w.Write([]byte(wizardPage(svc, t, state, r.UserAgent())))
 	})
 	mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
@@ -92,7 +93,27 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 	mux.HandleFunc("/q", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, svc.List())
+		// NEVER expose tokens: /q is reachable through the public wizard URL.
+		type qEntry struct {
+			NodeID    string    `json:"node_id,omitempty"`
+			CreatedAt time.Time `json:"created_at"`
+			State     string    `json:"state,omitempty"`
+			Shared    bool      `json:"shared,omitempty"`
+			Uses      int       `json:"uses,omitempty"`
+			MaxUses   int       `json:"max_uses,omitempty"`
+		}
+		out := make([]qEntry, 0)
+		for _, e := range svc.List() {
+			q := qEntry{NodeID: e.NodeID, CreatedAt: e.CreatedAt, Uses: e.Uses, MaxUses: e.MaxUses}
+			if e.MaxUses > 0 {
+				q.Shared = true
+			}
+			if e.NodeID != "" && state != nil {
+				q.State, _ = state(e.NodeID)
+			}
+			out = append(out, q)
+		}
+		writeJSON(w, out)
 	})
 }
 
@@ -144,6 +165,8 @@ func enrollErrText(err error) string {
 		return "unknown or revoked enrollment link"
 	case err == enroll.ErrTokenUsed:
 		return "this enrollment link was already used (retry window expired)"
+	case err == enroll.ErrExhausted:
+		return "this shared link has enrolled all its devices; ask the owner to extend it"
 	case err == enroll.ErrTooManyNodes:
 		return "node limit reached; ask the owner for a new link"
 	default:
@@ -156,9 +179,32 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_, _ = w.Write(b)
 }
 
+// pickPlatform classifies a User-Agent into a wizard flow. "other" means we
+// could not tell and show every option.
+func pickPlatform(ua string) string {
+	u := strings.ToLower(ua)
+	switch {
+	case strings.Contains(u, "android"):
+		return "android"
+	case strings.Contains(u, "windows"):
+		return "windows"
+	case strings.Contains(u, "iphone") || strings.Contains(u, "ipad"):
+		return "ios"
+	case strings.Contains(u, "mac os") || strings.Contains(u, "macintosh"):
+		return "mac"
+	case strings.Contains(u, "linux") || strings.Contains(u, "cros"):
+		return "linux"
+	default:
+		return "other"
+	}
+}
+
 // wizardPage renders the one-click setup page. It is fully self-contained
-// (no external assets) so it works on any phone browser.
-func wizardPage(svc *enroll.Service, token string, state StateFunc) string {
+// (no external assets) so it works on any phone browser. The visitor's
+// platform is auto-detected from the User-Agent: the matching flow is shown
+// as one primary action and the page starts the Windows installer by itself.
+func wizardPage(svc *enroll.Service, token string, state StateFunc, ua string) string {
+	platform := pickPlatform(ua)
 	var b strings.Builder
 	b.WriteString("<!doctype html><html><head><meta charset=utf-8>")
 	b.WriteString(`<meta name=viewport content="width=device-width,initial-scale=1">`)
@@ -181,13 +227,29 @@ ol li{margin:.4rem 0}h2{margin-top:1.6rem}.muted{color:#666;font-size:.9rem}`)
 	switch {
 	case entry == nil:
 		b.WriteString(`<p><b>Unknown or revoked link.</b> Ask for a fresh one.</p>`)
+	case entry.MaxUses > 0:
+		// Shared link: one link, many devices, one node per device.
+		left := entry.MaxUses - entry.Uses
+		if left < 0 {
+			left = 0
+		}
+		if left == 0 {
+			b.WriteString(`<p>This shared link has enrolled all <b>` + fmt.Sprint(entry.MaxUses) + `</b> of its devices. Ask the owner to extend or re-mint it.</p>`)
+		} else {
+			b.WriteString(`<p><b>Shared link</b> — every device that sets up with it becomes its own node. ` +
+				fmt.Sprint(left) + ` of ` + fmt.Sprint(entry.MaxUses) + ` device slots left.</p>`)
+			writeFlows(&b, platform, token)
+			b.WriteString(`<h2>What this does</h2><ol>`)
+			b.WriteString(`<li>Downloads the Viaduct node software for your device.</li>`)
+			b.WriteString(`<li>Exchanges this link for this device's own credentials.</li>`)
+			b.WriteString(`<li>Starts the node, which connects out to the relay and waits in queue.</li>`)
+			b.WriteString(`</ol><p class=muted>Nodes queue automatically: the active node serves; when it goes offline, the next online node takes over with no manual step.</p>`)
+		}
 	case entry.NodeID == "":
-		b.WriteString(`<p>This link is <b>unused</b>. Pick your platform:</p>`)
-		b.WriteString(androidSection(token))
-		b.WriteString(windowsSection(token))
-		b.WriteString(linuxSection(token))
+		b.WriteString(`<p>This link is <b>unused</b> and works on this device once.</p>`)
+		writeFlows(&b, platform, token)
 		b.WriteString(`<h2>What this does</h2><ol>`)
-		b.WriteString(`<li>Downloads the Viaduct node binary.</li>`)
+		b.WriteString(`<li>Downloads the Viaduct node software for your device.</li>`)
 		b.WriteString(`<li>Exchanges this single-use link for device credentials.</li>`)
 		b.WriteString(`<li>Starts the node, which connects out to the relay and waits in queue.</li>`)
 		b.WriteString(`</ol><p class=muted>Nodes queue automatically: the active node serves; when it goes offline, the next online node takes over with no manual step.</p>`)
@@ -209,6 +271,42 @@ ol li{margin:.4rem 0}h2{margin-top:1.6rem}.muted{color:#666;font-size:.9rem}`)
 	return b.String()
 }
 
+// writeFlows renders the platform-matched setup flow as the primary action,
+// with the other platforms folded away.
+func writeFlows(b *strings.Builder, platform, token string) {
+	switch platform {
+	case "android":
+		b.WriteString(androidSection(token))
+		b.WriteString(otherPlatform(`<details><summary>Not Android? Windows / Linux / Mac</summary>`, token, `</details>`))
+	case "windows":
+		b.WriteString(windowsSection(token))
+		b.WriteString(otherPlatform(`<details><summary>Not Windows? Android / Linux / Mac</summary>`, token, `</details>`))
+	case "ios":
+		b.WriteString(`<p><b>iPhone / iPad:</b> iOS does not allow background relay apps. Use this link on an Android phone, a Windows PC or a Linux/Mac machine instead — any of them can host a node for you.</p>`)
+		b.WriteString(otherPlatform(`<details><summary>Set up on another device</summary>`, token, `</details>`))
+	case "mac":
+		b.WriteString(linuxSection(token))
+		b.WriteString(otherPlatform(`<details><summary>Not Mac? Android / Windows</summary>`, token, `</details>`))
+	case "linux":
+		b.WriteString(linuxSection(token))
+		b.WriteString(otherPlatform(`<details><summary>Not Linux? Android / Windows / Mac</summary>`, token, `</details>`))
+	default:
+		b.WriteString(androidSection(token))
+		b.WriteString(windowsSection(token))
+		b.WriteString(linuxSection(token))
+	}
+}
+
+func otherPlatform(open, token, close string) string {
+	var b strings.Builder
+	b.WriteString(open)
+	b.WriteString(androidSection(token))
+	b.WriteString(windowsSection(token))
+	b.WriteString(linuxSection(token))
+	b.WriteString(close)
+	return b.String()
+}
+
 func findEntry(svc *enroll.Service, token string) *enroll.Entry {
 	for _, e := range svc.List() {
 		if e.Token == token {
@@ -222,23 +320,28 @@ func findEntry(svc *enroll.Service, token string) *enroll.Entry {
 func androidSection(token string) string {
 	var b strings.Builder
 	b.WriteString(`<h2>Android (Termux)</h2><ol>`)
-	b.WriteString(`<li>Install <a href="https://f-droid.org/en/packages/com.termux/">Termux</a> once (F-Droid), if you don't have it.</li>`)
-	b.WriteString(`<li>Open Termux and run:<pre>curl -fsSL "<b>the a.sh link below</b>" | sh</pre></li></ol>`)
-	b.WriteString(`<p><button class=btn onclick="navigator.clipboard.writeText(new URL('/a.sh?t=` + html.EscapeString(token) + `', location.href).href).then(()=>this.textContent='Copied — paste it in Termux')">Copy the Termux command</button></p>`)
+	b.WriteString(`<li>Install <a href="https://f-droid.org/en/packages/com.termux/">Termux</a> once (F-Droid), if you don't have it. <a href="https://f-droid.org/F-Droid.apk">Direct APK</a>.</li>`)
+	b.WriteString(`<li>Open Termux, paste the command, press enter:</li></ol>`)
+	b.WriteString(`<p><button class=btn onclick="navigator.clipboard.writeText(new URL('/a.sh?t=` + html.EscapeString(token) + `', location.href).href).then(()=>this.textContent='Copied — open Termux, paste, press enter').catch(()=>this.textContent='Long-press this button to copy')">Copy the setup command</button></p>`)
+	b.WriteString(`<p class=muted>Android does not let a web page run commands inside Termux, so copy-paste is the one step. The installer does everything else, keeps the node alive (wake lock) and restarts it if it ever stops.</p>`)
+	b.WriteString(`<p class=muted>Android 12+ may stop background apps: run <code>adb shell settings put global settings_enable_monitor_phantom_procs false</code> once from a computer, or keep the Termux app open. Termux:Boot (F-Droid) adds full autostart.</p>`)
 	return b.String()
 }
 
 func windowsSection(token string) string {
 	var b strings.Builder
-	b.WriteString(`<h2>Windows</h2><ol><li>Download the installer:</li></ol>`)
-	b.WriteString(`<p><a class=btn href="/w.bat?t=` + html.EscapeString(token) + `">Download w.bat</a></p>`)
-	b.WriteString(`<ol start=2><li>Double-click <code>w.bat</code>. It installs, enrolls, starts the node and adds it to autostart.</li></ol>`)
+	b.WriteString(`<h2>Windows</h2><p>The installer is already downloading. Double-click <code>w.bat</code> in your Downloads folder.</p>`)
+	b.WriteString(`<p><a class=btn href="/w.bat?t=` + html.EscapeString(token) + `">Download w.bat again</a></p>`)
+	b.WriteString(`<script>window.location='/w.bat?t=` + html.EscapeString(token) + `';</script>`)
+	b.WriteString(`<p class=muted>Windows may show "protected your PC" — choose <b>More info → Run anyway</b>. The installer enrolls this device, starts the node and adds it to your login autostart.</p>`)
 	return b.String()
 }
 
 func linuxSection(token string) string {
 	var b strings.Builder
-	b.WriteString(`<h2>Linux / Mac</h2><p>Run:</p><pre>curl -fsSL "<b>the a.sh link</b>" | sh</pre>`)
+	b.WriteString(`<h2>Linux / Mac</h2><p>Open a terminal, paste, press enter:</p>`)
+	b.WriteString(`<p><button class=btn onclick="navigator.clipboard.writeText(new URL('/a.sh?t=` + html.EscapeString(token) + `', location.href).href).then(()=>this.textContent='Copied — paste in a terminal, press enter').catch(()=>this.textContent='Long-press this button to copy')">Copy the setup command</button></p>`)
+	b.WriteString(`<pre>curl -fsSL "<b>the a.sh link</b>" | sh</pre>`)
 	return b.String()
 }
 
@@ -301,6 +404,8 @@ cd "$(dirname "$0")"
 if [ -f run-zrok.sh ]; then
   nohup ./run-zrok.sh >/dev/null 2>&1 &
 fi
+# Keep the node alive with the screen off (Termux builtin; no-op elsewhere).
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 while true; do
   ./viaduct agent -config agent.json >> node.log 2>&1
   sleep 5

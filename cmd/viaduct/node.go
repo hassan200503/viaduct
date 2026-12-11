@@ -146,6 +146,8 @@ func runEnroll(args []string) int {
 	fs.SetOutput(os.Stderr)
 	cfgPath := fs.String("config", "", "path to relay.json with an enroll section (required)")
 	n := fs.Int("n", 1, "number of wizard links to mint")
+	shared := fs.Bool("shared", false, "mint shared multi-use links (one link, many devices)")
+	uses := fs.Int("uses", 25, "devices per shared link (with -shared)")
 	list := fs.Bool("list", false, "list tokens and nodes")
 	revoke := fs.String("revoke", "", "revoke a token or node id")
 	if err := fs.Parse(args); err != nil {
@@ -187,6 +189,8 @@ func runEnroll(args []string) int {
 			switch {
 			case e.Revoked:
 				status = "revoked"
+			case e.MaxUses > 0:
+				status = fmt.Sprintf("shared %d/%d devices", e.Uses, e.MaxUses)
 			case e.NodeID != "":
 				status = "used by " + e.NodeID
 			}
@@ -206,16 +210,25 @@ func runEnroll(args []string) int {
 		fmt.Println("revoked:", *revoke)
 		return 0
 	default:
-		tokens, err := svc.Mint(*n)
+		var tokens []string
+		if *shared {
+			tokens, err = svc.MintShared(*uses, *n)
+		} else {
+			tokens, err = svc.Mint(*n)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "viaduct enroll: %v\n", err)
 			return 1
 		}
-		fmt.Printf("Viaduct node wizard links (%d) — each works once, on any device:\n\n", len(tokens))
+		if *shared {
+			fmt.Printf("Viaduct SHARED wizard links (%d) — each link enrolls up to %d devices, one node each:\n\n", len(tokens), *uses)
+		} else {
+			fmt.Printf("Viaduct node wizard links (%d) — each works once, on any device:\n\n", len(tokens))
+		}
 		for _, t := range tokens {
 			fmt.Printf("  %s/wizard?t=%s\n", cfg.Enroll.BaseURL, t)
 		}
-		fmt.Println("\nSend one link per node. Nodes queue automatically and fail over.")
+		fmt.Println("\nNodes queue automatically and fail over. Revoke: viaduct enroll -revoke <token-or-node-id>")
 		return 0
 	}
 }

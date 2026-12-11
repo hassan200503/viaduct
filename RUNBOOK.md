@@ -97,22 +97,41 @@ Restart the relay: the wizard UI is served on the health listener at `/wizard`
 new tokens automatically:
 
 ```powershell
-.\viaduct.exe enroll -config relay.json              # mint 1 link, print it
+.\viaduct.exe enroll -config relay.json              # mint 1 single-use link, print it
 .\viaduct.exe enroll -config relay.json -n 5         # mint 5
-.\viaduct.exe enroll -config relay.json -list        # show tokens and node ids
+.\viaduct.exe enroll -config relay.json -shared      # mint ONE shared link (default 25 devices)
+.\viaduct.exe enroll -config relay.json -shared -uses 20
+.\viaduct.exe enroll -config relay.json -list        # tokens + node ids; shared links show "shared X/Y devices"
 .\viaduct.exe enroll -config relay.json -revoke <token-or-node-id>
 ```
+
+### Shared links: one link, many devices
+
+A shared link is minted once and can be sent to any number of friends — every
+device that opens it becomes its own node with its own certificate and token,
+and the link's usage counter (`X/Y devices` on the wizard page and in
+`-list`) increments per device until exhausted. Per-device credentials mean
+revoking one node id removes only that device; the link keeps working for
+everyone else, and revoking the link token cuts the link and every node it
+enrolled. Device slots are still bounded by the relay's `max_nodes`. The
+wizard page detects the platform from the user agent (Windows opens with an
+automatic `w.bat` download; Android shows one copy-paste Termux command;
+Linux shows one shell line) and only the detected platform is shown as the
+primary action, so the same link works on every device with a single tap.
+`/q` (the public queue view) never exposes tokens — only node ids, states
+and positions.
 
 ### What a friend's one tap does
 
 Opening `https://<base>/wizard?t=<token>` shows a single page with one button
 that detects the platform (Android/Termux, Linux, Windows) and runs a rendered
-per-token installer which: downloads the correct binary from `/bin/`, burns
-the token at `/enroll` (single-use; idempotent for 10 minutes against retries
-and double taps), writes the node config via `viaduct node-init`, installs an
-autostart loop (Termux boot note on Android, scheduled task on Windows) and
-starts the node. The node then dials the relay forever with backoff; unpaired
-nodes wait in the queue until a slot opens.
+per-token installer which: downloads the correct binary from `/bin/`, enrolls
+the device at `/enroll` (single-use tokens burn on first use with a 10-minute
+idempotence window against retries and double taps; shared links mint a fresh
+per-device node on every use until exhausted), writes the node config via
+`viaduct node-init`, installs an autostart loop (Termux boot note on Android,
+scheduled task on Windows) and starts the node. The node then dials the relay
+forever with backoff; unpaired nodes wait in the queue until a slot opens.
 
 ### Queue and failover semantics
 
@@ -126,7 +145,7 @@ nodes wait in the queue until a slot opens.
   connection wins.
 - Client configs with a node id are rejected: nodes are never clients.
 
-### Verified live (2026-12-11, run/wizard-smoke)
+### Verified live (2026-12-11, run/wizard-smoke + production)
 
 Two enrolled nodes: node-2 active, node-3 standby at position 1; killing the
 node-2 agent promoted node-3 to active within seconds. Enrollment, retry
@@ -135,10 +154,22 @@ idempotence, CLI-minted tokens picked up by the running relay, and
 the real binaries. Go integration tests cover the queue, promotion and legacy
 compatibility (`internal/relay/relay_test.go`).
 
+Shared links verified live on the production relay through the public zrok
+URL (2026-12-11): one shared link minted with `-shared -uses 20`; two
+successive `/enroll` calls from the same link produced node-3 and node-4 with
+distinct certificates/tokens and the counter advanced to `shared 2/20
+devices`; `/q` served through the public URL contains no tokens; a device
+enrolled from the shared link connected via the zrok private share and joined
+as standby; killing the active node promoted the shared-link node to active
+automatically with the client staying paired. Full Go suite green after the
+change (`internal/enroll/enroll_test.go` covers multi-device enrollment,
+exhaustion, per-node revocation and node-cap interaction).
+
 ### Security properties
 
-- Wizard links are single-use bearer tokens; the rendered install scripts
-  embed them and must be sent over trusted channels (they are secrets).
+- Wizard links are bearer tokens (single-use, or shared with a device cap);
+  the rendered install scripts embed them and must be sent over trusted
+  channels (they are secrets).
 - Each node gets its own leaf certificate and token; revoking a link or node
   id cuts only that node.
 - Node configs never contain client credentials. The E2E session key in a

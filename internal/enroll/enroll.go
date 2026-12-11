@@ -35,13 +35,25 @@ var ErrTokenUsed = errors.New("enroll: token already used")
 // ErrTooManyNodes is returned when minting or enrolling beyond max_nodes.
 var ErrTooManyNodes = errors.New("enroll: node limit reached")
 
+// ErrExhausted is returned when a shared multi-use link has no enrollments
+// left.
+var ErrExhausted = errors.New("enroll: link exhausted")
+
 // tokenState is one wizard token and, once used, the node it minted.
+// Single-use tokens (MaxUses==0) bind exactly one node and keep re-issuing
+// its config during the retry window. Shared tokens (MaxUses>0) mint a fresh
+// node per enrollment until Uses reaches MaxUses — one link, many devices.
+// Every node minted by a shared link is persisted in Nodes so the relay can
+// authenticate it and the owner can revoke it individually.
 type tokenState struct {
-	Token     string     `json:"token"`
-	CreatedAt time.Time  `json:"created_at"`
-	UsedAt    *time.Time `json:"used_at,omitempty"`
-	Revoked   bool       `json:"revoked,omitempty"`
-	Node      *NodeInfo  `json:"node,omitempty"`
+	Token     string      `json:"token"`
+	CreatedAt time.Time   `json:"created_at"`
+	UsedAt    *time.Time  `json:"used_at,omitempty"`
+	Revoked   bool        `json:"revoked,omitempty"`
+	Node      *NodeInfo   `json:"node,omitempty"`
+	MaxUses   int         `json:"max_uses,omitempty"`
+	Uses      int         `json:"uses,omitempty"`
+	Nodes     []*NodeInfo `json:"nodes,omitempty"`
 }
 
 // NodeInfo is the persistent identity of an enrolled node.
@@ -191,6 +203,20 @@ func randomToken() (string, error) {
 // Mint creates n fresh single-use wizard tokens and returns their URLs'
 // token parts. Tokens persist immediately.
 func (s *Service) Mint(n int) ([]string, error) {
+	return s.mint(n, 0)
+}
+
+// MintShared creates n shared multi-use wizard links; each link enrolls up
+// to maxUses distinct devices (each device becomes its own node with its own
+// credentials) until the uses are exhausted or the link is revoked.
+func (s *Service) MintShared(maxUses, n int) ([]string, error) {
+	if maxUses < 1 {
+		maxUses = 1
+	}
+	return s.mint(n, maxUses)
+}
+
+func (s *Service) mint(n, maxUses int) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reloadIfNeeded()
@@ -200,7 +226,7 @@ func (s *Service) Mint(n int) ([]string, error) {
 			return nil, fmt.Errorf("enroll: mint: %w", err)
 		}
 		s.state.Tokens = append(s.state.Tokens, tokenState{
-			Token: tok, CreatedAt: time.Now().UTC(),
+			Token: tok, CreatedAt: time.Now().UTC(), MaxUses: maxUses,
 		})
 	}
 	if err := s.save(); err != nil {
@@ -213,7 +239,9 @@ func (s *Service) Mint(n int) ([]string, error) {
 	return out, nil
 }
 
-// Revoke marks a token unusable (by exact token or by node id).
+// Revoke makes a token unusable (by exact token or by node id). Revoking a
+// shared link's token kills the link and every node it minted; revoking a
+// node id from a shared link removes just that node and keeps the link alive.
 func (s *Service) Revoke(idOrToken string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -221,9 +249,23 @@ func (s *Service) Revoke(idOrToken string) (bool, error) {
 	found := false
 	for i := range s.state.Tokens {
 		t := &s.state.Tokens[i]
-		if t.Token == idOrToken || (t.Node != nil && t.Node.ID == idOrToken) {
+		if t.Token == idOrToken {
 			t.Revoked = true
 			found = true
+			continue
+		}
+		if t.Node != nil && t.Node.ID == idOrToken {
+			t.Revoked = true
+			found = true
+			continue
+		}
+		// Shared link: cutting one node must not cut the link.
+		for j := range t.Nodes {
+			if t.Nodes[j].ID == idOrToken {
+				t.Nodes = append(t.Nodes[:j], t.Nodes[j+1:]...)
+				found = true
+				break
+			}
 		}
 	}
 	if !found {
@@ -239,6 +281,8 @@ type Entry struct {
 	UsedAt    *time.Time `json:"used_at,omitempty"`
 	Revoked   bool       `json:"revoked,omitempty"`
 	NodeID    string     `json:"node_id,omitempty"`
+	MaxUses   int        `json:"max_uses,omitempty"`
+	Uses      int        `json:"uses,omitempty"`
 }
 
 // List returns every token with its state.
@@ -248,7 +292,11 @@ func (s *Service) List() []Entry {
 	s.reloadIfNeeded()
 	out := make([]Entry, 0, len(s.state.Tokens))
 	for _, t := range s.state.Tokens {
-		e := Entry{Token: t.Token, CreatedAt: t.CreatedAt, UsedAt: t.UsedAt, Revoked: t.Revoked}
+		e := Entry{
+			Token: t.Token, CreatedAt: t.CreatedAt,
+			UsedAt: t.UsedAt, Revoked: t.Revoked,
+			MaxUses: t.MaxUses, Uses: t.Uses,
+		}
 		if t.Node != nil {
 			e.NodeID = t.Node.ID
 		}
@@ -264,7 +312,9 @@ func (s *Service) ZrokInfo() (share, dial string) {
 }
 
 // Enroll exchanges a wizard token for a node's complete credential set.
-// Single-use, with an idempotent retry window (see RetryWindow).
+// Single-use tokens bind one node with an idempotent retry window (see
+// RetryWindow); shared multi-use tokens mint a fresh node per call until
+// their uses run out.
 func (s *Service) Enroll(token string) (*NodeConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -283,6 +333,27 @@ func (s *Service) Enroll(token string) (*NodeConfig, error) {
 	if t.Revoked {
 		return nil, ErrUnknownToken
 	}
+	if t.MaxUses > 0 {
+		// Shared link: every call enrolls one distinct device.
+		if t.Uses >= t.MaxUses {
+			return nil, ErrExhausted
+		}
+		if s.state.NextNode-1 >= s.cfg.MaxNodes {
+			return nil, ErrTooManyNodes
+		}
+		node, err := s.createNodeLocked()
+		if err != nil {
+			return nil, err
+		}
+		t.Uses++
+		t.Nodes = append(t.Nodes, node)
+		if err := s.save(); err != nil {
+			t.Uses--
+			t.Nodes = t.Nodes[:len(t.Nodes)-1]
+			return nil, err
+		}
+		return s.buildNodeConfig(node)
+	}
 	if t.Node != nil {
 		if time.Since(*t.UsedAt) <= RetryWindow {
 			cfg, err := s.buildNodeConfig(t.Node)
@@ -297,6 +368,23 @@ func (s *Service) Enroll(token string) (*NodeConfig, error) {
 	if s.state.NextNode-1 >= s.cfg.MaxNodes {
 		return nil, ErrTooManyNodes
 	}
+	node, err := s.createNodeLocked()
+	if err != nil {
+		return nil, err
+	}
+	t.UsedAt = &node.CreatedAt
+	t.Node = node
+	if err := s.save(); err != nil {
+		t.UsedAt = nil
+		t.Node = nil
+		return nil, err
+	}
+	return s.buildNodeConfig(node)
+}
+
+// createNodeLocked allocates the next node identity and its certificate.
+// Caller holds s.mu and has already checked MaxNodes capacity.
+func (s *Service) createNodeLocked() (*NodeInfo, error) {
 	if err := s.loadCA(); err != nil {
 		return nil, fmt.Errorf("enroll: load CA: %w", err)
 	}
@@ -304,38 +392,13 @@ func (s *Service) Enroll(token string) (*NodeConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("enroll: node token: %w", err)
 	}
-	leaf, err := s.ca.NewLeaf(certgen.LeafOptions{CommonName: "agent"})
-	if err != nil {
-		return nil, fmt.Errorf("enroll: leaf cert: %w", err)
-	}
 	node := &NodeInfo{
 		ID:        fmt.Sprintf("node-%d", s.state.NextNode),
 		Token:     nodeToken,
 		CreatedAt: time.Now().UTC(),
 	}
 	s.state.NextNode++
-	t.UsedAt = &node.CreatedAt
-	t.Node = node
-	if err := s.save(); err != nil {
-		s.state.NextNode--
-		t.UsedAt = nil
-		t.Node = nil
-		return nil, err
-	}
-	cfg := &NodeConfig{
-		NodeID:     node.ID,
-		Relay:      s.cfg.RelayAddr,
-		ZrokShare:  s.cfg.ZrokShare,
-		Dial:       s.cfg.ZrokDial,
-		ServerName: s.cfg.ServerName,
-		CA:         string(s.ca.CertPEM),
-		Cert:       string(leaf.CertPEM),
-		Key:        string(leaf.KeyPEM),
-		Token:      node.Token,
-		E2EKey:     s.cfg.E2EKey,
-		Heartbeat:  s.cfg.Heartbeat,
-	}
-	return cfg, nil
+	return node, nil
 }
 
 // LookupNodeTokenBytes resolves decoded node-token bytes (as held by the
@@ -353,7 +416,8 @@ type NodeToken struct {
 }
 
 // NodeTokens returns decoded per-node tokens for every enrolled, non-revoked
-// node. Bounded by MaxNodes, so relay-side verification stays O(nodes).
+// node (single-use tokens and every node of shared links). Bounded by
+// MaxNodes, so relay-side verification stays O(nodes).
 func (s *Service) NodeTokens() []NodeToken {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -361,14 +425,19 @@ func (s *Service) NodeTokens() []NodeToken {
 	out := make([]NodeToken, 0, len(s.state.Tokens))
 	for i := range s.state.Tokens {
 		t := &s.state.Tokens[i]
-		if t.Node == nil || t.Revoked {
+		if t.Revoked {
 			continue
 		}
-		b, err := base64.RawURLEncoding.DecodeString(t.Node.Token)
-		if err != nil {
-			continue
+		if t.Node != nil {
+			if b, err := base64.RawURLEncoding.DecodeString(t.Node.Token); err == nil {
+				out = append(out, NodeToken{NodeID: t.Node.ID, Token: b})
+			}
 		}
-		out = append(out, NodeToken{NodeID: t.Node.ID, Token: b})
+		for _, n := range t.Nodes {
+			if b, err := base64.RawURLEncoding.DecodeString(n.Token); err == nil {
+				out = append(out, NodeToken{NodeID: n.ID, Token: b})
+			}
+		}
 	}
 	return out
 }
@@ -381,8 +450,16 @@ func (s *Service) LookupNodeToken(tokenB64 string) (nodeID string, ok bool) {
 	s.reloadIfNeeded()
 	for i := range s.state.Tokens {
 		t := &s.state.Tokens[i]
-		if t.Node != nil && t.Node.Token == tokenB64 && !t.Revoked {
+		if t.Revoked {
+			continue
+		}
+		if t.Node != nil && t.Node.Token == tokenB64 {
 			return t.Node.ID, true
+		}
+		for _, n := range t.Nodes {
+			if n.Token == tokenB64 {
+				return n.ID, true
+			}
 		}
 	}
 	return "", false

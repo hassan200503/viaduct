@@ -127,13 +127,18 @@ check list, and the limits of what this can and cannot prove.
 ## Node Wizard: one-click enrolled egress nodes
 
 Any spare Android phone (Termux), Linux shell or Windows PC can become an
-egress node by tapping a single link. The relay operator mints single-use
-wizard links (`viaduct enroll -config relay.json`); the friend's one tap
-downloads the right binary, enrolls the device, writes the config and starts
-an auto-reconnecting node. Enrolled nodes queue on the relay: only the head is
-active, the rest wait in FIFO order, and when the active node dies the next
-standby is promoted automatically and clients re-pair. Nodes are individually
-revocable. See the [Node Wizard section in the
+egress node by tapping a single link. The relay operator mints wizard links
+(`viaduct enroll -config relay.json`) — single-use, or **shared**: one link
+sent to many friends, each device that opens it enrolled as its own node with
+its own credentials until the device cap is hit (`viaduct enroll -shared
+-uses 20`). The friend's one tap detects the platform (Windows auto-downloads
+the installer; Android shows one copy-paste Termux command; Linux one shell
+line), downloads the right binary, enrolls the device, writes the config and
+starts an auto-reconnecting node. Enrolled nodes queue on the relay: only the
+head is active, the rest wait in FIFO order, and when the active node dies
+the next standby is promoted automatically and clients re-pair. Nodes are
+individually revocable; revoking a shared link cuts every node it enrolled.
+See the [Node Wizard section in the
 RUNBOOK](RUNBOOK.md#0c-node-wizard-one-click-enrolled-egress-nodes) for setup,
 queue/failover semantics, and the live verification log.
 
