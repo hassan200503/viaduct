@@ -274,8 +274,25 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 	return nil
 }
 
+// dnsResolver builds a resolver that queries a specific DNS server. Android
+// has no /etc/resolv.conf, so a static binary cannot use the system resolver;
+// an agent running under Termux sets dns_server in its config instead
+// (Go issue #10714: the pure-Go resolver needs an explicit server there).
+func dnsResolver(server string) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, server)
+		},
+	}
+}
+
 func (t *tunnel) dialChannel(c *channel, host string, port int) {
 	d := &net.Dialer{Timeout: dialTimeout, KeepAlive: 15 * time.Second}
+	if srv := t.a.cfg.DNSServer; srv != "" {
+		d.Resolver = dnsResolver(srv)
+	}
 	conn, err := d.DialContext(t.ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		_ = t.sendEncrypted(proto.TOpenErr, c.id, proto.Marshal(proto.OpenReply{

@@ -196,7 +196,33 @@ be shortened: endurance is the one property that cannot be simulated.
   (no `--backend-mode` when resuming - it errors); consume with `access
   private <tok> --bind <addr> --headless`. `paired=false` is expected until
   the phone joins. Do not run `plan-a-phone.ps1` casually: it regenerates the
-  PKI and invalidates an already-deployed phone package.
+  PKI and invalidates an already-deployed phone package. **Plan A local
+  processes were stopped 2026-12-11 ~09:21 local** (relay + plan-a client)
+  when the owner pivoted to the node-wizard path; the zrok reservation
+  `viaduct-relay` still exists server-side and remains the intended public
+  front for the relay's wizard UI. Plan A stays documented as the proven
+  rendezvous leg (zrok cloud -> relay mTLS handshake verified).
+
+- **Node wizard (built 2026-12-11, live-verified):** one-click enrollment of
+  egress nodes on friends' devices — the replacement for Plan A's
+  manual phone package. New code: `internal/enroll` (single-use tokens,
+  per-node certs, 10-minute retry idempotence, hot-reloading JSON store),
+  `internal/nodewizard` (routes `/wizard`, `/enroll`, `/a.sh`, `/w.bat`,
+  `/bin/`, `/q` on the relay health listener; distinct from the untouched
+  `internal/wizard` init wizard), queue + failover in `internal/relay`
+  (enrolled agents queue FIFO as standbys; active node death promotes
+  standby[0] and notifies the client; same-node reconnect reclaims its slot;
+  legacy anonymous agents keep newest-connection-wins; node-id clients are
+  rejected), `cmd/viaduct node-init|enroll` (node-init `-stats` overrides the
+  stats port), and `scripts/build-node-bins.ps1` (android-arm64, linux-amd64,
+  linux-arm, windows-amd64 into the wizard `bin_dir`). Live smoke in
+  `run/wizard-smoke/`: enrollment, retry idempotence, CLI-minted tokens
+  picked up by the running relay (mtime reload), node-2 active + node-3
+  standby(1), kill node-2 -> node-3 promoted to active in seconds, `-stats`
+  override honored. `gofmt`/`go vet` clean; full `go test ./...` passes.
+  Docs: RUNBOOK §0c, README section. Not yet deployed for real: the relay
+  needs an `enroll` config section, a public HTTPS `base_url` (zrok), and a
+  populated `bin_dir`.
 
 ---
 
@@ -322,6 +348,10 @@ rejected. WSL + qemu-user is the proven path.
 | D11 | Algorithmic tests for failure schedules and backoff | Deterministic seeds; complements destructive emulation | Manual testing only (not repeatable) |
 | D12 | Go only; Rust allowed but not adopted | Core is complete and tested; adding a language increases risk with no proof benefit | Rewriting components in Rust (no requirement) |
 | D13 | zrok (free SaaS) reserved private `tcpTunnel` share is the no-money rendezvous for Path 1; relay binds loopback; no firewall, no DNS name, no VPN app on the phone | Chosen by the owner (prior agreement, recorded 2026-12-11); free tier allows 50 reserved shares, no card; outbound-only from campus; E2E key model unchanged | Rented VPS (costs money); Tailscale (extra VPN app on the borrowed phone) |
+| D14 | Node wizard: one-click enrolled nodes on friends' devices, FIFO standby queue with automatic promotion (no preemption), per-node tokens/certs, individual revocation | Chosen by the owner (2026-12-11) after Plan A's manual phone package; zero agent-side changes (agents already dial-forever), client unchanged (re-pairs on TPeerLost); live smoke proved queue + promotion | Plan A manual package (one phone, manual setup, no failover); cloud "virtual device" (no free host exists that can join campus Wi-Fi) |
+| D14 | Friend's existing campus machine is the campus presence (2026-12-11, after the phone fell through) | Zero new hardware: software on a machine already plugged into campus Wi-Fi; relay+agent+zrok share packaged for Windows (`scripts\plan-c-friend.ps1` -> `run\plan-c-friend\friend-package`), configs verified through the strict loader; one campus device at a time per PKI | Cloud VM "joining campus Wi-Fi" (a VM has no radio - physically impossible); leaving owned hardware on campus (ruled out by owner) |
+| D15 | The home underlay is the real bottleneck; compression is the honest multiplier (2026-12-11) | Information theory: every browsed byte crosses the home link regardless of tunnels/VPNs/relays; Opera-Mini-class server-side compression yields 2-5x effective browsing; Cloudflare Workers free tier (100k req/day, no card, Rust->WASM) hosts the proxy ("viaduct-squeeze"); zero-connectivity days are covered by pre-fetch + offline shelf (`scripts\burst.ps1`, `cmd/viaduct-shelf`) | Claiming a tunnel, VPN, or cloud VM reduces home data usage (it does not); pretending a cloud device can join campus Wi-Fi |
+| D16 | No campus device at all: the laptop itself is the channel - offline-first study sync (2026-12-11) | The owner carries the laptop to campus anyway; `scripts\study-sync.ps1` pulls the semester's material over the free campus pipe into a resumable local library, and `viaduct-shelf` serves it at home with zero connectivity; whole-reference-library ZIM downloads (Wikipedia etc.) slot into the same manifest | Live home browsing with zero campus presence and zero home link (physically impossible - no channel into the home exists); all three tunnel packages (phone/friend/laptop) stay ready for the day any campus presence appears |
 
 ---
 
@@ -681,7 +711,14 @@ revert. Never present this as required for the core proof.
    agreement, measure a 64 MiB direct-path transfer (agent pointed at 17443 or
    WAN stopped and config changed) and record throughput as a local overhead
    measurement. Do not confuse it with the impaired-path correctness proof.
-8. **Commit only when the owner asks.** If asked, inspect `git status`/diff,
+8. **Deploy the node wizard for real (owner actions pending):** add the
+   `enroll` section to the production relay config, expose the health listener
+   through the zrok `viaduct-relay` share (HTTPS base_url), run
+   `scripts\build-node-bins.ps1`, mint links with `viaduct enroll`, and send
+   one link per friend device. Then verify: a friend's tap enrolls their node,
+   it appears in `/q`, and a node joining while another is active queues
+   instead of preempting.
+9. **Commit only when the owner asks.** If asked, inspect `git status`/diff,
    never stage `run/`, `evidence/`, keys, or configs, and write a message that
    matches the repository style.
 

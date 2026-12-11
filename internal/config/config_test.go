@@ -97,6 +97,37 @@ func TestLoadAgentDerivesServerName(t *testing.T) {
 	}
 }
 
+func TestLoadAgentDNSServer(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfig(t, dir, "agent.json", `{
+		"role": "agent",
+		"relay": "127.0.0.1:7443",
+		"tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"},
+		"token": "`+testToken(3)+`",
+		"e2e_key": "`+testE2EKey(4)+`",
+		"dns_server": "1.1.1.1:53"
+	}`)
+	c, err := LoadAgent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DNSServer != "1.1.1.1:53" {
+		t.Fatalf("dns server = %q", c.DNSServer)
+	}
+
+	bad := writeConfig(t, dir, "bad.json", `{
+		"role": "agent",
+		"relay": "127.0.0.1:7443",
+		"tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"},
+		"token": "`+testToken(3)+`",
+		"e2e_key": "`+testE2EKey(4)+`",
+		"dns_server": "1.1.1.1"
+	}`)
+	if _, err := LoadAgent(bad); err == nil {
+		t.Fatal("expected dns_server without port to be rejected")
+	}
+}
+
 func TestLoadClientDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := writeConfig(t, dir, "client.json", `{

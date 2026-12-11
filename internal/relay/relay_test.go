@@ -1,0 +1,356 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/hassan200503/viaduct/internal/auth"
+	"github.com/hassan200503/viaduct/internal/certgen"
+	"github.com/hassan200503/viaduct/internal/config"
+	"github.com/hassan200503/viaduct/internal/enroll"
+	"github.com/hassan200503/viaduct/internal/link"
+	"github.com/hassan200503/viaduct/internal/status"
+)
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// --- helpers -----------------------------------------------------------------
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("freePort: %v", err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+type fixture struct {
+	srv        *Server
+	relayAddr  string
+	healthURL  string
+	clientTok  []byte
+	cancel     context.CancelFunc
+	dir        string
+	svc        *enroll.Service
+	clientCert struct{ ca, cert, key string }
+	agentCert  struct{ ca, cert, key string }
+}
+
+// startRelay builds a full relay (mTLS + enrollment + wizard) on ephemeral
+// ports and runs it in the background.
+func startRelay(t *testing.T, withEnroll bool) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	ca, err := certgen.NewCA("viaduct-test")
+	if err != nil {
+		t.Fatalf("NewCA: %v", err)
+	}
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	caCert := write("ca.pem", ca.CertPEM)
+	caKey := write("ca-key.pem", ca.KeyPEM)
+	relayLeaf, err := ca.NewLeaf(certgen.LeafOptions{
+		CommonName: "viaduct-relay", Server: true,
+		DNSNames: []string{"localhost"}, IPs: []net.IP{net.ParseIP("127.0.0.1")},
+	})
+	if err != nil {
+		t.Fatalf("relay leaf: %v", err)
+	}
+	relayCert := write("relay.pem", relayLeaf.CertPEM)
+	relayKey := write("relay-key.pem", relayLeaf.KeyPEM)
+
+	agentShared := make([]byte, 32)
+	clientShared := make([]byte, 32)
+	for i := range agentShared {
+		agentShared[i] = byte('a')
+		clientShared[i] = byte('c')
+	}
+
+	dataPort, healthPort := freePort(t), freePort(t)
+	cfg := &config.RelayConfig{
+		Role:         "relay",
+		Listen:       fmt.Sprintf("127.0.0.1:%d", dataPort),
+		HealthListen: fmt.Sprintf("127.0.0.1:%d", healthPort),
+		TLS:          config.TLSFiles{CA: caCert, Cert: relayCert, Key: relayKey},
+		AgentToken:   auth.Encode(agentShared),
+		ClientToken:  auth.Encode(clientShared),
+		LogLevel:     "error",
+	}
+	if withEnroll {
+		cfg.Enroll = &config.EnrollConfig{
+			BaseURL:    "https://wiz.example.test",
+			RelayAddr:  fmt.Sprintf("127.0.0.1:%d", dataPort),
+			ServerName: "localhost",
+			CACert:     caCert,
+			CAKey:      caKey,
+			E2EKey:     auth.Encode(make([]byte, 32)),
+			StateFile:  filepath.Join(dir, "tokens.json"),
+			MaxNodes:   8,
+			BinDir:     filepath.Join(dir, "bin"),
+		}
+	}
+	logger := discardLogger()
+	srv, err := New(cfg, logger)
+	if err != nil {
+		t.Fatalf("relay.New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+
+	f := &fixture{
+		srv:       srv,
+		relayAddr: cfg.Listen,
+		healthURL: fmt.Sprintf("http://127.0.0.1:%d", healthPort),
+		clientTok: clientShared,
+		cancel:    cancel,
+		dir:       dir,
+	}
+	if withEnroll {
+		f.svc = srv.enroll
+	}
+
+	// Client-side TLS material (CN=client) and a legacy agent leaf (CN=agent).
+	clientLeaf, err := ca.NewLeaf(certgen.LeafOptions{CommonName: "client"})
+	if err != nil {
+		t.Fatalf("client leaf: %v", err)
+	}
+	f.clientCert.ca = write("client-ca.pem", ca.CertPEM)
+	f.clientCert.cert = write("client.pem", clientLeaf.CertPEM)
+	f.clientCert.key = write("client-key.pem", clientLeaf.KeyPEM)
+	agentLeaf, err := ca.NewLeaf(certgen.LeafOptions{CommonName: "agent"})
+	if err != nil {
+		t.Fatalf("agent leaf: %v", err)
+	}
+	f.agentCert.ca = write("agent-ca.pem", ca.CertPEM)
+	f.agentCert.cert = write("agent.pem", agentLeaf.CertPEM)
+	f.agentCert.key = write("agent-key.pem", agentLeaf.KeyPEM)
+
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	return f
+}
+
+// dialAgent connects an enrolled node, retrying until the listener is up.
+func dialAgent(t *testing.T, f *fixture, cfg *enroll.NodeConfig, files tlsFiles) *link.Conn {
+	t.Helper()
+	tlsCfg, err := certgen.ClientTLSConfig(files.cert, files.key, files.ca, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lnk, _, err := link.DialNode(context.Background(), tlsCfg, f.relayAddr, "agent", nodeTokenBytes(t, cfg), cfg.NodeID)
+		if err == nil {
+			return lnk
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agent dial: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func nodeTokenBytes(t *testing.T, cfg *enroll.NodeConfig) []byte {
+	t.Helper()
+	b, err := auth.DecodeEnvelope(cfg.Token, auth.TokenLen)
+	if err != nil {
+		t.Fatalf("node token: %v", err)
+	}
+	return b
+}
+
+type tlsFiles struct{ ca, cert, key string }
+
+func (f *fixture) enrollNode(t *testing.T, token string) (*enroll.NodeConfig, tlsFiles) {
+	t.Helper()
+	cfg, err := f.svc.Enroll(token)
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	write := func(name, data string) string {
+		p := filepath.Join(f.dir, name)
+		if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	files := tlsFiles{
+		ca:   write(cfg.NodeID+"-ca.pem", cfg.CA),
+		cert: write(cfg.NodeID+"-cert.pem", cfg.Cert),
+		key:  write(cfg.NodeID+"-key.pem", cfg.Key),
+	}
+	return cfg, files
+}
+
+// status fetches the relay's /status.
+func (f *fixture) status(t *testing.T) status.RelayStatus {
+	t.Helper()
+	resp, err := http.Get(f.healthURL + "/status")
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	defer resp.Body.Close()
+	var st status.RelayStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	return st
+}
+
+// pollStatus waits until cond is true.
+func (f *fixture) pollStatus(t *testing.T, cond func(status.RelayStatus) bool) status.RelayStatus {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := f.status(t)
+		if cond(st) {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status condition not met; last: paired=%v nodes=%+v",
+				st.Paired, st.Nodes)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func dialClient(t *testing.T, f *fixture) *link.Conn {
+	t.Helper()
+	tlsCfg, err := certgen.ClientTLSConfig(f.clientCert.cert, f.clientCert.key, f.clientCert.ca, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lnk, _, err := link.Dial(context.Background(), tlsCfg, f.relayAddr, "client", f.clientTok)
+		if err == nil {
+			return lnk
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("client dial: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// --- tests -------------------------------------------------------------------
+
+func TestNodeQueueAndFailover(t *testing.T) {
+	f := startRelay(t, true)
+
+	tokens, err := f.svc.Mint(2)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg1, files1 := f.enrollNode(t, tokens[0])
+	cfg2, files2 := f.enrollNode(t, tokens[1])
+
+	// Node 1 arrives first: it must become ACTIVE.
+	agent1 := dialAgent(t, f, cfg1, files1)
+	st := f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 1 && s.Nodes[0].ID == "node-1" && s.Nodes[0].State == "active"
+	})
+	if !st.AgentConnected {
+		t.Fatal("active node must count as agent_connected")
+	}
+
+	// Node 2 arrives while node 1 is active: it must QUEUE, not evict.
+	agent2 := dialAgent(t, f, cfg2, files2)
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 2 &&
+			s.Nodes[0].ID == "node-1" && s.Nodes[0].State == "active" &&
+			s.Nodes[1].ID == "node-2" && s.Nodes[1].State == "standby" &&
+			s.Nodes[1].QueuePosition == 1
+	})
+
+	// The active node goes offline: node 2 must be promoted automatically.
+	_ = agent1.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 1 &&
+			s.Nodes[0].ID == "node-2" && s.Nodes[0].State == "active"
+	})
+
+	// A client arriving after failover pairs with the PROMOTED node.
+	client := dialClient(t, f)
+	defer client.Close()
+	st = f.pollStatus(t, func(s status.RelayStatus) bool {
+		return s.Paired && s.ClientConnected
+	})
+	if !st.AgentConnected {
+		t.Fatal("after pairing, agent_connected must be true")
+	}
+
+	// The promoted node going offline leaves the relay with no active node.
+	_ = agent2.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 0 && !s.Paired
+	})
+}
+
+func TestLegacyAnonymousAgentStillReplaces(t *testing.T) {
+	f := startRelay(t, true)
+
+	// An enrolled node is active.
+	tokens, _ := f.svc.Mint(1)
+	cfg1, files1 := f.enrollNode(t, tokens[0])
+	agent1 := dialAgent(t, f, cfg1, files1)
+	defer agent1.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 1 && s.Nodes[0].State == "active"
+	})
+
+	// A legacy anonymous agent (shared token, no NodeID, CN=agent cert) must
+	// still take the slot: single-agent deployments behave exactly as before
+	// the wizard existed.
+	shared := bytes.Repeat([]byte{'a'}, 32)
+	tlsCfg, err := certgen.ClientTLSConfig(f.agentCert.cert, f.agentCert.key, f.agentCert.ca, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, _, err := link.Dial(context.Background(), tlsCfg, f.relayAddr, "agent", shared)
+	if err != nil {
+		t.Fatalf("legacy dial: %v", err)
+	}
+	defer legacy.Close()
+	// The legacy agent replaced the enrolled active node; the queue is empty.
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 0 && s.AgentConnected
+	})
+}
+
+func TestClientWithNodeIDRejected(t *testing.T) {
+	f := startRelay(t, false)
+	tlsCfg, err := certgen.ClientTLSConfig(f.clientCert.cert, f.clientCert.key, f.clientCert.ca, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = link.DialNode(context.Background(), tlsCfg, f.relayAddr, "client", f.clientTok, "node-1")
+	if err == nil {
+		t.Fatal("client with node id must be rejected")
+	}
+}

@@ -1,0 +1,10 @@
+name = "viaduct-squeeze"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+
+# The Rust engine is compiled to WASM by `cargo build --target
+# wasm32-unknown-unknown --release` and copied to ./wasm/ by the deploy
+# script. This rule lets wrangler bundle the module import.
+rules = [
+  { type = "CompiledWasm", globs = ["**/*.wasm"], fallthrough = false },
+]

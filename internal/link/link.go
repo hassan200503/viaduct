@@ -28,6 +28,9 @@ const (
 // AuthInfo is the relay's response to a successful authentication.
 type AuthInfo struct {
 	Heartbeat time.Duration
+	// OK is the raw AuthOK message (includes node queue info when the peer
+	// is an enrolled node).
+	OK proto.AuthOK
 }
 
 // Conn is an authenticated, framed TLS connection to the relay.
@@ -41,6 +44,13 @@ type Conn struct {
 // Dial connects to the relay, verifies its certificate with tlsCfg, and
 // authenticates with the supplied role token.
 func Dial(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []byte) (*Conn, AuthInfo, error) {
+	return DialNode(ctx, tlsCfg, addr, role, token, "")
+}
+
+// DialNode is Dial with an enrolled-node identity. A non-empty nodeID makes
+// the relay treat the connection as a wizard node (queued, failover-capable)
+// rather than a legacy single agent.
+func DialNode(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []byte, nodeID string) (*Conn, AuthInfo, error) {
 	if len(token) != auth.TokenLen {
 		return nil, AuthInfo{}, fmt.Errorf("link: token must be %d bytes", auth.TokenLen)
 	}
@@ -63,7 +73,7 @@ func Dial(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []by
 		tc.Close()
 		return nil, AuthInfo{}, err
 	}
-	info, err := authenticate(tc, role, token)
+	info, err := authenticate(tc, role, token, nodeID)
 	if err != nil {
 		tc.Close()
 		return nil, AuthInfo{}, err
@@ -75,12 +85,12 @@ func Dial(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []by
 	return &Conn{conn: tc, role: role, heartbeat: info.Heartbeat}, info, nil
 }
 
-func authenticate(tc *tls.Conn, role string, token []byte) (AuthInfo, error) {
+func authenticate(tc *tls.Conn, role string, token []byte, nodeID string) (AuthInfo, error) {
 	nonce, err := auth.NewNonce()
 	if err != nil {
 		return AuthInfo{}, err
 	}
-	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce)}
+	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce), NodeID: nodeID}
 	if err := proto.WriteFrame(tc, proto.Frame{
 		Version: proto.Version, Type: proto.THello, Payload: proto.Marshal(hello),
 	}); err != nil {
@@ -137,7 +147,7 @@ func authenticate(tc *tls.Conn, role string, token []byte) (AuthInfo, error) {
 		if hb < minHeartbeat || hb > maxHeartbeat {
 			hb = defaultHeartbeat
 		}
-		return AuthInfo{Heartbeat: hb}, nil
+		return AuthInfo{Heartbeat: hb, OK: ok}, nil
 	case proto.TAuthErr:
 		return AuthInfo{}, authErrorFromFrame(f)
 	default:

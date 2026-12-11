@@ -1,0 +1,6 @@
+{
+  "name": "viaduct-squeeze-worker",
+  "private": true,
+  "type": "module",
+  "description": "Server-side HTML weight reduction for metered links (Rust squeeze engine on Cloudflare Workers)."
+}

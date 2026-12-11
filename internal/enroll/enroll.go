@@ -1,0 +1,407 @@
+// Package enroll implements the Node Wizard's enrollment service: single-use
+// wizard tokens, per-node credentials (agent token + mTLS leaf certificate),
+// and a persistent token/node store. The relay mounts the wizard HTTP routes
+// on its health listener; the CLI mints wizard links with `viaduct enroll`.
+package enroll
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/hassan200503/viaduct/internal/auth"
+	"github.com/hassan200503/viaduct/internal/certgen"
+)
+
+// RetryWindow is how long a used token keeps returning the SAME node config.
+// It makes the one-click install resilient: if the friend's phone loses
+// connectivity mid-install, re-tapping the link within the window re-issues
+// the identical credentials instead of failing. Var so tests can shrink it.
+var RetryWindow = 10 * time.Minute
+
+// ErrUnknownToken is returned for tokens that do not exist (or were revoked).
+var ErrUnknownToken = errors.New("enroll: unknown token")
+
+// ErrTokenUsed is returned when a token was consumed and its retry window
+// has passed.
+var ErrTokenUsed = errors.New("enroll: token already used")
+
+// ErrTooManyNodes is returned when minting or enrolling beyond max_nodes.
+var ErrTooManyNodes = errors.New("enroll: node limit reached")
+
+// tokenState is one wizard token and, once used, the node it minted.
+type tokenState struct {
+	Token     string     `json:"token"`
+	CreatedAt time.Time  `json:"created_at"`
+	UsedAt    *time.Time `json:"used_at,omitempty"`
+	Revoked   bool       `json:"revoked,omitempty"`
+	Node      *NodeInfo  `json:"node,omitempty"`
+}
+
+// NodeInfo is the persistent identity of an enrolled node.
+type NodeInfo struct {
+	ID        string    `json:"id"` // node-1, node-2, ...
+	Token     string    `json:"token"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// NodeConfig is what /enroll returns to a node installer. It is the complete
+// agent-side credential set: enough to dial the relay, authenticate, and
+// speak the end-to-end protocol.
+type NodeConfig struct {
+	NodeID     string `json:"node_id"`
+	Relay      string `json:"relay"`
+	ServerName string `json:"server_name"`
+	CA         string `json:"ca"`
+	Cert       string `json:"cert"`
+	Key        string `json:"key"`
+	Token      string `json:"token"`
+	E2EKey     string `json:"e2e_key"`
+	Heartbeat  int    `json:"heartbeat_seconds,omitempty"`
+}
+
+type store struct {
+	Tokens   []tokenState `json:"tokens"`
+	NextNode int          `json:"next_node"`
+}
+
+// Service is the enrollment engine. Safe for concurrent use.
+type Service struct {
+	mu    sync.Mutex
+	cfg   EnrollOptions
+	state store
+	ca    *certgen.CA
+	// lastLoad tracks the state file's mtime at last read/write so the
+	// service picks up tokens minted by a separate CLI process.
+	lastLoad time.Time
+	haveStat bool
+}
+
+// EnrollOptions carries everything the service needs from the relay config.
+type EnrollOptions struct {
+	BaseURL    string
+	RelayAddr  string
+	ServerName string
+	CACertPath string
+	CAKeyPath  string
+	E2EKey     string
+	StateFile  string
+	MaxNodes   int
+	Heartbeat  int
+}
+
+// New loads (or creates) the persistent store and prepares the service.
+// The CA is loaded lazily on first enrollment so a relay can start (and serve
+// already-enrolled nodes) even while the CA key file is temporarily absent.
+func New(opts EnrollOptions) (*Service, error) {
+	if opts.MaxNodes <= 0 {
+		opts.MaxNodes = 16
+	}
+	s := &Service{cfg: opts, state: store{NextNode: 1}}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Service) load() error {
+	data, err := os.ReadFile(s.cfg.StateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		s.lastLoad, s.haveStat = time.Time{}, false
+		return nil // fresh store
+	}
+	if err != nil {
+		return fmt.Errorf("enroll: read state: %w", err)
+	}
+	if err := json.Unmarshal(data, &s.state); err != nil {
+		return fmt.Errorf("enroll: parse state %s: %w", s.cfg.StateFile, err)
+	}
+	if s.state.NextNode < 1 {
+		s.state.NextNode = 1
+	}
+	if st, err := os.Stat(s.cfg.StateFile); err == nil {
+		s.lastLoad, s.haveStat = st.ModTime(), true
+	}
+	return nil
+}
+
+// reloadIfNeeded re-reads the store when another process (the enroll CLI)
+// modified it. All public methods call this first.
+func (s *Service) reloadIfNeeded() {
+	st, err := os.Stat(s.cfg.StateFile)
+	if err != nil {
+		return
+	}
+	if !s.haveStat || st.ModTime().After(s.lastLoad) {
+		_ = s.load()
+	}
+}
+
+func (s *Service) save() error {
+	if err := os.MkdirAll(filepath.Dir(s.cfg.StateFile), 0o700); err != nil {
+		return fmt.Errorf("enroll: create state dir: %w", err)
+	}
+	data, err := json.MarshalIndent(&s.state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("enroll: encode state: %w", err)
+	}
+	if err := certgen.WriteFile(s.cfg.StateFile, data, 0o600); err != nil {
+		return fmt.Errorf("enroll: write state: %w", err)
+	}
+	if st, err := os.Stat(s.cfg.StateFile); err == nil {
+		s.lastLoad, s.haveStat = st.ModTime(), true
+	}
+	return nil
+}
+
+func (s *Service) loadCA() error {
+	if s.ca != nil {
+		return nil
+	}
+	ca, err := certgen.LoadCA(s.cfg.CACertPath, s.cfg.CAKeyPath)
+	if err != nil {
+		return err
+	}
+	s.ca = ca
+	return nil
+}
+
+func randomToken() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// Mint creates n fresh single-use wizard tokens and returns their URLs'
+// token parts. Tokens persist immediately.
+func (s *Service) Mint(n int) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	for range n {
+		tok, err := randomToken()
+		if err != nil {
+			return nil, fmt.Errorf("enroll: mint: %w", err)
+		}
+		s.state.Tokens = append(s.state.Tokens, tokenState{
+			Token: tok, CreatedAt: time.Now().UTC(),
+		})
+	}
+	if err := s.save(); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, n)
+	for _, t := range s.state.Tokens[len(s.state.Tokens)-n:] {
+		out = append(out, t.Token)
+	}
+	return out, nil
+}
+
+// Revoke marks a token unusable (by exact token or by node id).
+func (s *Service) Revoke(idOrToken string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	found := false
+	for i := range s.state.Tokens {
+		t := &s.state.Tokens[i]
+		if t.Token == idOrToken || (t.Node != nil && t.Node.ID == idOrToken) {
+			t.Revoked = true
+			found = true
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	return true, s.save()
+}
+
+// Entry describes one token for listing.
+type Entry struct {
+	Token     string     `json:"token"`
+	CreatedAt time.Time  `json:"created_at"`
+	UsedAt    *time.Time `json:"used_at,omitempty"`
+	Revoked   bool       `json:"revoked,omitempty"`
+	NodeID    string     `json:"node_id,omitempty"`
+}
+
+// List returns every token with its state.
+func (s *Service) List() []Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	out := make([]Entry, 0, len(s.state.Tokens))
+	for _, t := range s.state.Tokens {
+		e := Entry{Token: t.Token, CreatedAt: t.CreatedAt, UsedAt: t.UsedAt, Revoked: t.Revoked}
+		if t.Node != nil {
+			e.NodeID = t.Node.ID
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// Enroll exchanges a wizard token for a node's complete credential set.
+// Single-use, with an idempotent retry window (see RetryWindow).
+func (s *Service) Enroll(token string) (*NodeConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	idx := -1
+	for i := range s.state.Tokens {
+		if s.state.Tokens[i].Token == token {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, ErrUnknownToken
+	}
+	t := &s.state.Tokens[idx]
+	if t.Revoked {
+		return nil, ErrUnknownToken
+	}
+	if t.Node != nil {
+		if time.Since(*t.UsedAt) <= RetryWindow {
+			cfg, err := s.buildNodeConfig(t.Node)
+			if err != nil {
+				return nil, err
+			}
+			return cfg, nil
+		}
+		return nil, ErrTokenUsed
+	}
+	// Capacity: the node counter is the real limit.
+	if s.state.NextNode-1 >= s.cfg.MaxNodes {
+		return nil, ErrTooManyNodes
+	}
+	if err := s.loadCA(); err != nil {
+		return nil, fmt.Errorf("enroll: load CA: %w", err)
+	}
+	nodeToken, err := newNodeToken()
+	if err != nil {
+		return nil, fmt.Errorf("enroll: node token: %w", err)
+	}
+	leaf, err := s.ca.NewLeaf(certgen.LeafOptions{CommonName: "agent"})
+	if err != nil {
+		return nil, fmt.Errorf("enroll: leaf cert: %w", err)
+	}
+	node := &NodeInfo{
+		ID:        fmt.Sprintf("node-%d", s.state.NextNode),
+		Token:     nodeToken,
+		CreatedAt: time.Now().UTC(),
+	}
+	s.state.NextNode++
+	t.UsedAt = &node.CreatedAt
+	t.Node = node
+	if err := s.save(); err != nil {
+		s.state.NextNode--
+		t.UsedAt = nil
+		t.Node = nil
+		return nil, err
+	}
+	cfg := &NodeConfig{
+		NodeID:     node.ID,
+		Relay:      s.cfg.RelayAddr,
+		ServerName: s.cfg.ServerName,
+		CA:         string(s.ca.CertPEM),
+		Cert:       string(leaf.CertPEM),
+		Key:        string(leaf.KeyPEM),
+		Token:      node.Token,
+		E2EKey:     s.cfg.E2EKey,
+		Heartbeat:  s.cfg.Heartbeat,
+	}
+	return cfg, nil
+}
+
+// LookupNodeTokenBytes resolves decoded node-token bytes (as held by the
+// relay after auth.DecodeEnvelope) to its node id. Returns ok=false for
+// unknown or revoked tokens.
+func (s *Service) LookupNodeTokenBytes(token []byte) (string, bool) {
+	return s.LookupNodeToken(base64.RawURLEncoding.EncodeToString(token))
+}
+
+// NodeToken is a node's identity paired with its decoded token bytes, used
+// by the relay to determine which node a proof belongs to.
+type NodeToken struct {
+	NodeID string
+	Token  []byte
+}
+
+// NodeTokens returns decoded per-node tokens for every enrolled, non-revoked
+// node. Bounded by MaxNodes, so relay-side verification stays O(nodes).
+func (s *Service) NodeTokens() []NodeToken {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	out := make([]NodeToken, 0, len(s.state.Tokens))
+	for i := range s.state.Tokens {
+		t := &s.state.Tokens[i]
+		if t.Node == nil || t.Revoked {
+			continue
+		}
+		b, err := base64.RawURLEncoding.DecodeString(t.Node.Token)
+		if err != nil {
+			continue
+		}
+		out = append(out, NodeToken{NodeID: t.Node.ID, Token: b})
+	}
+	return out
+}
+
+// LookupNodeToken resolves an agent token to its node id for relay-side
+// authentication. Returns ok=false for unknown tokens.
+func (s *Service) LookupNodeToken(tokenB64 string) (nodeID string, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	for i := range s.state.Tokens {
+		t := &s.state.Tokens[i]
+		if t.Node != nil && t.Node.Token == tokenB64 && !t.Revoked {
+			return t.Node.ID, true
+		}
+	}
+	return "", false
+}
+
+// buildNodeConfig re-issues the node's credential set during the retry
+// window. Node tokens are persisted; leaf private keys are never stored
+// server-side, so a retry re-mints the leaf. That is safe: the relay accepts
+// any CA-signed certificate with CN=agent, and the node token (which the
+// relay DOES persist) is what authenticates the node.
+func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
+	if err := s.loadCA(); err != nil {
+		return nil, fmt.Errorf("enroll: load CA: %w", err)
+	}
+	leaf, err := s.ca.NewLeaf(certgen.LeafOptions{CommonName: "agent"})
+	if err != nil {
+		return nil, fmt.Errorf("enroll: leaf cert: %w", err)
+	}
+	return &NodeConfig{
+		NodeID:     node.ID,
+		Relay:      s.cfg.RelayAddr,
+		ServerName: s.cfg.ServerName,
+		CA:         string(s.ca.CertPEM),
+		Cert:       string(leaf.CertPEM),
+		Key:        string(leaf.KeyPEM),
+		Token:      node.Token,
+		E2EKey:     s.cfg.E2EKey,
+		Heartbeat:  s.cfg.Heartbeat,
+	}, nil
+}
+
+func newNodeToken() (string, error) {
+	b := make([]byte, auth.TokenLen)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}

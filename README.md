@@ -124,6 +124,19 @@ internet egress) is reported as `SKIP`, never as a pass. See
 [`docs/virtual-hardware.md`](docs/virtual-hardware.md) for the design, the
 check list, and the limits of what this can and cannot prove.
 
+## Node Wizard: one-click enrolled egress nodes
+
+Any spare Android phone (Termux), Linux shell or Windows PC can become an
+egress node by tapping a single link. The relay operator mints single-use
+wizard links (`viaduct enroll -config relay.json`); the friend's one tap
+downloads the right binary, enrolls the device, writes the config and starts
+an auto-reconnecting node. Enrolled nodes queue on the relay: only the head is
+active, the rest wait in FIFO order, and when the active node dies the next
+standby is promoted automatically and clients re-pair. Nodes are individually
+revocable. See the [Node Wizard section in the
+RUNBOOK](RUNBOOK.md#0c-node-wizard-one-click-enrolled-egress-nodes) for setup,
+queue/failover semantics, and the live verification log.
+
 ## Security model in one paragraph
 
 The Relay has a TLS listener with a private CA and requires client

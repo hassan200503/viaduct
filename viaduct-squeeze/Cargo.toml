@@ -1,0 +1,13 @@
+[package]
+name = "viaduct-squeeze"
+version = "0.1.0"
+edition = "2021"
+description = "Server-side HTML weight reduction for metered links: strip scripts, iframes, tracker domains. Runs as a Cloudflare Worker (WASM) or a native proxy beside a Viaduct agent."
+license = "MIT"
+
+[lib]
+name = "viaduct_squeeze"
+path = "src/lib.rs"
+# cdylib: .wasm artifact for Cloudflare Workers / any WASM host.
+# rlib:   native linking + `cargo test`.
+crate-type = ["cdylib", "rlib"]

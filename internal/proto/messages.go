@@ -10,6 +10,9 @@ type Hello struct {
 	Version int    `json:"version"`
 	Role    string `json:"role"`
 	Nonce   string `json:"nonce"`
+	// NodeID identifies an enrolled node (wizard flow). Empty for legacy
+	// single-agent deployments, which keep the newest-connection-wins rule.
+	NodeID string `json:"node_id,omitempty"`
 }
 
 // AuthChallenge carries the relay's fresh challenge (base64url).
@@ -26,6 +29,11 @@ type AuthResponse struct {
 type AuthOK struct {
 	Version          int `json:"version"`
 	HeartbeatSeconds int `json:"heartbeat_seconds"`
+	// Enrolled-node queue information. Empty/zero for legacy peers.
+	NodeID        string `json:"node_id,omitempty"`
+	Active        bool   `json:"active,omitempty"`
+	QueuePosition int    `json:"queue_position,omitempty"` // 1-based; 0 when active
+	QueueLen      int    `json:"queue_len,omitempty"`
 }
 
 // AuthErr rejects authentication with a stable machine-readable code.

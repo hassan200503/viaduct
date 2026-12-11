@@ -91,7 +91,16 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	attempt := 0
 	for ctx.Err() == nil {
-		lnk, info, err := link.Dial(ctx, a.tlsCfg, a.cfg.Relay, "agent", a.token)
+		var lnk *link.Conn
+		var info link.AuthInfo
+		var err error
+		if a.cfg.NodeID != "" {
+			// Enrolled wizard node: present its identity so the relay can
+			// queue and fail over between nodes.
+			lnk, info, err = link.DialNode(ctx, a.tlsCfg, a.cfg.Relay, "agent", a.token, a.cfg.NodeID)
+		} else {
+			lnk, info, err = link.Dial(ctx, a.tlsCfg, a.cfg.Relay, "agent", a.token)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				break

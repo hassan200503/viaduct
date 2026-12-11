@@ -38,6 +38,14 @@ type AgentStats struct {
 	At             time.Time    `json:"at"`
 }
 
+// NodeState describes one enrolled node in the relay's queue.
+type NodeState struct {
+	ID            string     `json:"id"`
+	State         string     `json:"state"` // "active" or "standby"
+	Since         *time.Time `json:"since,omitempty"`
+	QueuePosition int        `json:"queue_position,omitempty"`
+}
+
 // RelayStatus is the relay's view of the world. It is safe to expose on the
 // relay's loopback health listener and is also sent to the client.
 type RelayStatus struct {
@@ -51,5 +59,6 @@ type RelayStatus struct {
 	BytesAgentToClient uint64      `json:"bytes_agent_to_client"`
 	BytesClientToAgent uint64      `json:"bytes_client_to_agent"`
 	Agent              *AgentStats `json:"agent,omitempty"`
+	Nodes              []NodeState `json:"nodes,omitempty"`
 	GeneratedAt        time.Time   `json:"generated_at"`
 }

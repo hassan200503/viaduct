@@ -206,49 +206,73 @@ if (-not (Test-Path (Join-Path $pkg 'zrok')) -and -not $SkipDownload) {
 $phoneZ = if (Test-Path (Join-Path $pkg 'zrok2')) { 'zrok2' } else { 'zrok' }
 $shareLine = "$phoneZ access private $ShareToken --bind 127.0.0.1:7443 --headless"
 $steps = @"
-VIADUCT AGENT - BORROWED ANDROID PHONE (TERMUX)
-================================================
-Package stamp: $stamp
-Share token:   $ShareToken  (private - do not share)
+VIADUCT AGENT - BORROWED ANDROID PHONE (TERMUX + PROOT UBUNTU)
+==============================================================
+Package stamp: $stamp (agent PKI + zrok share '$ShareToken')
 
-ONE-TIME SETUP
- 1) Install Termux (F-Droid build): https://f-droid.org/en/packages/com.termux/
- 2) Copy this package folder to the phone (USB cable, or any file transfer).
-    In Termux:  termux-setup-storage     (allow the access prompt)
- 3) pkg update -y && pkg install -y termux-services
- 4) Copy the zrok binary in this folder into PATH:
-      for f in zrok zrok2; do [ -f "`$f" ] && cp "`$f" `$PREFIX/bin/; done
- 5) zrok2 enable <ACCOUNT-TOKEN>        <- from the owner's zrok.io console
- 6) VIADUCT_PKG=`$PWD sh install-agent.sh
-    This installs the agent plus a zrok-access service and prints next steps.
+WHAT THE PHONE NEEDS
+ - Termux (F-Droid build): https://f-droid.org/en/packages/com.termux/
+ - Wi-Fi connected (campus network; if a portal login page is required,
+   open it once in the phone's browser first)
+ - Charger plugged in
 
-START (after install)
-    sv up zrok-access
-    sv up viaduct-agent
-    termux-wake-lock
-Manual alternative:
-    $shareLine &
-    `$HOME/.viaduct/viaduct agent -config `$HOME/.viaduct/agent.json &
+ONE-TIME SETUP (about 5 minutes, mostly waiting)
+ 1) Install Termux and open it once (let its first-run bootstrap finish).
+ 2) Copy viaduct-phone.tar.gz from the laptop into the phone's Download
+    folder (USB cable -> 'Transferring files', or any file transfer).
+ 3) In Termux, paste this ONE line and press enter:
+      termux-setup-storage; tar -xzf /sdcard/Download/viaduct-phone.tar.gz -C /sdcard/Download && sh /sdcard/Download/viaduct-phone/viadb.sh
+    - tap ALLOW when Android asks for storage access
+    - the script installs proot Ubuntu, enables zrok, registers one
+      supervised service (viaduct-stack) and starts everything
+ 4) Watch progress (rerun any time):
+      tail -30 `$HOME/viaduct-setup.log
 
-VERIFY
-    curl -s http://127.0.0.1:18082/stats        # session_active true when paired
-    (on the laptop) curl -s http://$healthListen/status   # paired: true
+VERIFY (on the phone)
+    curl -s http://127.0.0.1:18082/stats      # session_active true when paired
+    curl -s http://127.0.0.1:19000/healthz    # origin ok
+VERIFY (on the laptop)
+    curl -s http://$healthListen/status     # paired: true
+    curl -s http://127.0.0.1:18788/api/status # session_active: true
+
+BROWSE FROM THE LAPTOP
+    SOCKS5 127.0.0.1:11081 with remote DNS, e.g.
+    curl --socks5-hostname 127.0.0.1:11081 https://example.com
+    Dashboard: http://127.0.0.1:18788
 
 KEEP IT ALIVE (this phone IS the 'always online' node)
- - Plug it into a charger; campus Wi-Fi on; allow the screen to sleep.
+ - Charger in; the screen may sleep; termux-wake-lock is set by the bootstrap.
  - Settings > Apps > Termux > Battery > Unrestricted.
- - Android 12+ silently kills background processes. One-time fix from a PC
-   with the phone attached via USB (developer options + USB debugging on):
-     adb shell device_config put activity_manager max_phantom_processes 2147483647
- - The campus portal may log the phone out periodically: when the tunnel
-   drops, open the campus Wi-Fi login page once in the phone's browser.
- - zrok free tier carries ~5 GB/day through the rendezvous - plenty for
-   browsing, but it is a real ceiling.
+ - If the tunnel drops: open the campus Wi-Fi login page once in the phone's
+   browser (portal re-auth); the services reconnect by themselves.
+ - Service control in Termux:  sv status viaduct-stack / sv restart viaduct-stack
 
-IF THE TOKEN CHANGES
-   Rerun the access line above with the new token, then restart viaduct-agent.
+OPTIONAL HARDENING (needs a PC with adb; Android 12+ phantom-process fix)
+    adb shell device_config put activity_manager max_phantom_processes 2147483647
+
+IF THE SHARE TOKEN CHANGES
+    Update /sdcard/Download/viaduct-phone/in-distro-start.sh on the phone
+    (and run\plan-a-phone\share-token.txt on the laptop), then
+    sv restart viaduct-stack. The laptop side reuses its stored token.
+
+SECRETS IN THIS PACKAGE
+    agent-key.pem and account-token.txt (the bootstrap deletes the token
+    copy after enabling zrok). Do not forward this package to anyone else;
+    ca-key.pem never leaves the laptop.
 "@
 Set-Content -Path (Join-Path $pkg 'PHONE-STEPS.txt') -Value $steps -Encoding UTF8
+
+# --- 7b. bootstrap scripts + distributable tarball ---------------------------
+Copy-Item (Join-Path $PSScriptRoot '..\deploy\termux\viadb.sh') $pkg -Force
+Copy-Item (Join-Path $PSScriptRoot '..\deploy\termux\in-distro-start.sh') $pkg -Force
+$stage = Join-Path $base 'stage\viaduct-phone'
+New-Item -ItemType Directory -Force -Path (Split-Path $stage -Parent) | Out-Null
+if (Test-Path $stage) { (Get-Item $stage).Delete() }
+New-Item -ItemType Junction -Path $stage -Target $pkg | Out-Null
+$tarGz = Join-Path $base 'viaduct-phone.tar.gz'
+& "$env:SystemRoot\System32\tar.exe" -czf $tarGz -C (Split-Path $stage -Parent) 'viaduct-phone' | Out-Null
+(Get-Item $stage).Delete()
+if (Test-Path $tarGz) { Note "[ok] distributable tarball: $tarGz (copy this ONE file to the phone)" }
 
 # --- 8. summary ---------------------------------------------------------------
 Note ""

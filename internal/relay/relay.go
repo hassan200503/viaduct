@@ -19,6 +19,8 @@ import (
 	"github.com/hassan200503/viaduct/internal/auth"
 	"github.com/hassan200503/viaduct/internal/certgen"
 	"github.com/hassan200503/viaduct/internal/config"
+	"github.com/hassan200503/viaduct/internal/enroll"
+	"github.com/hassan200503/viaduct/internal/nodewizard"
 	"github.com/hassan200503/viaduct/internal/proto"
 	"github.com/hassan200503/viaduct/internal/status"
 	"github.com/hassan200503/viaduct/internal/version"
@@ -43,10 +45,12 @@ type Server struct {
 	agentToken []byte
 	clientTok  []byte
 	start      time.Time
+	enroll     *enroll.Service
 
 	mu          sync.Mutex
 	authMu      sync.Mutex
 	agent       *peer
+	standbys    []*peer
 	client      *peer
 	paired      bool
 	agentStats  *status.AgentStats
@@ -61,6 +65,7 @@ type Server struct {
 type peer struct {
 	server *Server
 	role   string
+	nodeID string
 	conn   *tls.Conn
 	remote string
 	since  time.Time
@@ -86,7 +91,7 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
+	s := &Server{
 		cfg:        cfg,
 		log:        logger,
 		tlsCfg:     tlsCfg,
@@ -94,7 +99,25 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		clientTok:  clientToken,
 		start:      time.Now(),
 		conns:      make(map[net.Conn]struct{}),
-	}, nil
+	}
+	if cfg.Enroll != nil {
+		svc, err := enroll.New(enroll.EnrollOptions{
+			BaseURL:    cfg.Enroll.BaseURL,
+			RelayAddr:  cfg.Enroll.RelayAddr,
+			ServerName: cfg.Enroll.ServerName,
+			CACertPath: cfg.Enroll.CACert,
+			CAKeyPath:  cfg.Enroll.CAKey,
+			E2EKey:     cfg.Enroll.E2EKey,
+			StateFile:  cfg.Enroll.StateFile,
+			MaxNodes:   cfg.Enroll.MaxNodes,
+			Heartbeat:  heartbeat,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("relay: enroll service: %w", err)
+		}
+		s.enroll = svc
+	}
+	return s, nil
 }
 
 // Run accepts connections until ctx is canceled. It returns nil on orderly
@@ -327,11 +350,36 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		s.sendAuthError(tc, "auth_failed", "malformed proof")
 		return nil, errRejected
 	}
-	token := s.agentToken
+	// Authentication resolves along two paths:
+	//  - enrolled node (agent + NodeID): the relay finds WHICH per-node token
+	//    verifies the proof; the verified token's node must match the claim.
+	//  - classic shared token: agents/clients of a single-agent deployment.
+	nodeID := ""
+	verified := false
 	if hello.Role == "client" {
-		token = s.clientTok
+		if hello.NodeID != "" {
+			s.sendAuthError(tc, "bad_hello", "clients do not carry a node id")
+			return nil, errRejected
+		}
+		verified = auth.Verify(s.clientTok, hello.Role, challenge, nonce, proof)
+	} else if hello.NodeID != "" {
+		if s.enroll == nil {
+			s.sendAuthError(tc, "auth_failed", "node enrollment not enabled")
+			return nil, errRejected
+		}
+		for _, nt := range s.enroll.NodeTokens() {
+			if auth.Verify(nt.Token, "agent", challenge, nonce, proof) {
+				if nt.NodeID == hello.NodeID {
+					verified = true
+					nodeID = nt.NodeID
+				}
+				break // exactly one node token should verify
+			}
+		}
+	} else if auth.Verify(s.agentToken, hello.Role, challenge, nonce, proof) {
+		verified = true
 	}
-	if !auth.Verify(token, hello.Role, challenge, nonce, proof) {
+	if !verified {
 		s.sendAuthError(tc, "auth_failed", "invalid token proof")
 		s.log.Warn("authentication failed", "role", hello.Role, "remote", remote)
 		return nil, errRejected
@@ -339,25 +387,37 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
-	p := &peer{server: s, role: hello.Role, conn: tc, remote: remote, since: time.Now().UTC()}
-	other, replaced := s.register(p)
+	p := &peer{server: s, role: hello.Role, nodeID: nodeID, conn: tc, remote: remote, since: time.Now().UTC()}
+	other, replaced, active := s.register(p)
 	if replaced != nil {
-		// Newest valid connection owns the role. This is what makes recovery
-		// from half-open TCP (Wi-Fi switch, NAT rebinding, sleeping laptop)
-		// automatic: the reconnecting peer evicts the stale socket instead of
-		// waiting for the relay's read timeout to notice it.
-		s.log.Warn("replacing previous peer for role", "role", p.role,
+		// Newest valid connection owns the slot it claimed. This is what
+		// makes recovery from half-open TCP (Wi-Fi switch, NAT rebinding,
+		// sleeping laptop) automatic: the reconnecting peer evicts the stale
+		// socket instead of waiting for the relay's read timeout.
+		s.log.Warn("replacing previous peer", "role", p.role, "node", p.nodeID,
 			"old_remote", replaced.remote, "new_remote", remote)
 		replaced.close()
 	}
-	if err := p.sendJSON(proto.TAuthOK, proto.AuthOK{
-		Version: int(proto.Version), HeartbeatSeconds: heartbeat,
-	}); err != nil {
+	okMsg := proto.AuthOK{Version: int(proto.Version), HeartbeatSeconds: heartbeat}
+	if p.role == "agent" && p.nodeID != "" {
+		s.mu.Lock()
+		okMsg.NodeID = p.nodeID
+		okMsg.Active = s.agent == p
+		for i, sp := range s.standbys {
+			if sp == p {
+				okMsg.QueuePosition = i + 1
+				break
+			}
+		}
+		okMsg.QueueLen = len(s.standbys)
+		s.mu.Unlock()
+	}
+	if err := p.sendJSON(proto.TAuthOK, okMsg); err != nil {
 		s.drop(p)
 		return nil, err
 	}
 	p.ready.Store(true)
-	if other != nil && other.ready.Load() {
+	if active && other != nil && other.ready.Load() {
 		s.mu.Lock()
 		s.paired = true
 		s.mu.Unlock()
@@ -373,55 +433,116 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	return p, nil
 }
 
-// register installs p as the live peer for its role and returns the opposite
-// role's peer. If a previous peer held the same role, it is returned as
-// replaced so the caller can evict it. The newest valid connection always
-// wins; that is the recovery path for half-open sockets.
-func (s *Server) register(p *peer) (other *peer, replaced *peer) {
+// register installs p as the live peer for its role. Returns the opposite
+// role's peer (when pairing may proceed), a replaced peer to evict, and
+// whether p took an active slot. Enrolled agents (NodeID != "") join the
+// standby queue instead of evicting the active node; legacy anonymous agents
+// keep the newest-connection-wins rule.
+func (s *Server) register(p *peer) (other *peer, replaced *peer, active bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if p.role == "agent" && p.nodeID != "" {
+		if s.agent != nil && s.agent.nodeID == p.nodeID {
+			// Same node reconnecting while its stale socket still holds the
+			// active slot: newest connection wins the slot (recovery path).
+			replaced = s.agent
+			s.agent = p
+			s.agentStats = nil
+			return s.client, replaced, true
+		}
+		if s.agent == nil {
+			s.agent = p
+			s.agentStats = nil
+			return s.client, nil, true
+		}
+		for i, sp := range s.standbys {
+			if sp.nodeID == p.nodeID {
+				s.standbys[i] = p
+				return nil, sp, false
+			}
+		}
+		s.standbys = append(s.standbys, p)
+		s.log.Info("node queued", "node", p.nodeID, "queue_len", len(s.standbys))
+		return nil, nil, false
+	}
 	if p.role == "agent" {
 		replaced = s.agent
 		s.agent = p
 		s.agentStats = nil
 		other = s.client
-	} else {
-		replaced = s.client
-		s.client = p
-		other = s.agent
+		return other, replaced, true
 	}
-	return other, replaced
+	replaced = s.client
+	s.client = p
+	other = s.agent
+	return other, replaced, true
 }
 
 func (s *Server) drop(p *peer) {
 	p.close()
 	s.mu.Lock()
-	wasConnected := false
-	if p.role == "agent" && s.agent == p {
-		s.agent = nil
-		s.agentStats = nil
-		wasConnected = true
-	}
-	if p.role == "client" && s.client == p {
-		s.client = nil
-		wasConnected = true
-	}
-	if wasConnected {
-		s.paired = false
-	}
 	var other *peer
-	if wasConnected {
-		if p.role == "agent" {
-			other = s.client
+	wasConnected := false
+	notifyOther := false
+	if p.role == "agent" && p.nodeID != "" {
+		if s.agent == p {
+			// The active node went offline: promote the first standby so the
+			// next client reconnect pairs with it immediately.
+			s.agent = nil
+			s.agentStats = nil
+			wasConnected = true
+			notifyOther = true
+			s.paired = false
+			if len(s.standbys) > 0 {
+				next := s.standbys[0]
+				s.standbys = s.standbys[1:]
+				s.agent = next
+				s.agentStats = nil
+				s.log.Info("node promoted to active", "node", next.nodeID,
+					"queue_len", len(s.standbys))
+			}
 		} else {
-			other = s.agent
+			for i, sp := range s.standbys {
+				if sp == p {
+					s.standbys = append(s.standbys[:i], s.standbys[i+1:]...)
+					wasConnected = true
+					s.log.Info("standby node left queue", "node", p.nodeID,
+						"queue_len", len(s.standbys))
+					break
+				}
+			}
+		}
+		if notifyOther {
+			other = s.client
+		}
+	} else {
+		if p.role == "agent" && s.agent == p {
+			s.agent = nil
+			s.agentStats = nil
+			wasConnected = true
+			notifyOther = true
+		}
+		if p.role == "client" && s.client == p {
+			s.client = nil
+			wasConnected = true
+			notifyOther = true
+		}
+		if wasConnected {
+			s.paired = false
+		}
+		if notifyOther {
+			if p.role == "agent" {
+				other = s.client
+			} else {
+				other = s.agent
+			}
 		}
 	}
 	s.mu.Unlock()
 	if !wasConnected {
 		return
 	}
-	s.log.Info("peer disconnected", "role", p.role, "remote", p.remote)
+	s.log.Info("peer disconnected", "role", p.role, "node", p.nodeID, "remote", p.remote)
 	if other != nil && p.ready.Load() {
 		if err := other.sendJSON(proto.TPeerLost, proto.PeerLost{Role: p.role}); err != nil {
 			other.close()
@@ -453,7 +574,9 @@ func (s *Server) handle(p *peer, f proto.Frame) error {
 			return err
 		}
 		s.mu.Lock()
-		s.agentStats = &st
+		if s.agent == p { // only the active node's stats represent the tunnel
+			s.agentStats = &st
+		}
 		s.mu.Unlock()
 		return nil
 	case proto.THello, proto.TAuthChallenge, proto.TAuthResponse, proto.TAuthOK, proto.TAuthErr:
@@ -567,6 +690,17 @@ func (s *Server) snapshot() status.RelayStatus {
 		copied := *s.agentStats
 		agentStats = &copied
 	}
+	var nodes []status.NodeState
+	if s.agent != nil && s.agent.nodeID != "" {
+		t := s.agent.since
+		nodes = append(nodes, status.NodeState{ID: s.agent.nodeID, State: "active", Since: &t})
+	}
+	for i, sp := range s.standbys {
+		t := sp.since
+		nodes = append(nodes, status.NodeState{
+			ID: sp.nodeID, State: "standby", Since: &t, QueuePosition: i + 1,
+		})
+	}
 	s.mu.Unlock()
 	return status.RelayStatus{
 		Version:            version.Version,
@@ -579,6 +713,7 @@ func (s *Server) snapshot() status.RelayStatus {
 		BytesAgentToClient: s.bytesAgent.Load(),
 		BytesClientToAgent: s.bytesClient.Load(),
 		Agent:              agentStats,
+		Nodes:              nodes,
 		GeneratedAt:        time.Now().UTC(),
 	}
 }
@@ -598,7 +733,29 @@ func (s *Server) healthHandler() http.Handler {
 			s.log.Debug("health status encode failed", "err", err)
 		}
 	})
+	if s.enroll != nil {
+		// Node Wizard: one-click enrollment, install scripts, node binaries
+		// and the live queue. Served on the public HTTPS front-end (zrok).
+		nodewizard.Handler(mux, s.enroll, s.cfg.Enroll.BinDir, s.nodeStateFunc())
+	}
 	return mux
+}
+
+// nodeStateFunc exposes the live registry state to the wizard page.
+func (s *Server) nodeStateFunc() nodewizard.StateFunc {
+	return func(nodeID string) (string, int) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.agent != nil && s.agent.nodeID == nodeID {
+			return "active", 0
+		}
+		for i, sp := range s.standbys {
+			if sp.nodeID == nodeID {
+				return "standby", i + 1
+			}
+		}
+		return "", 0
+	}
 }
 
 func (s *Server) agentRemote() string {
@@ -634,6 +791,7 @@ func (s *Server) untrack(c net.Conn) {
 func (s *Server) closeAll() {
 	s.mu.Lock()
 	peers := []*peer{s.agent, s.client}
+	peers = append(peers, s.standbys...)
 	s.mu.Unlock()
 	for _, p := range peers {
 		if p != nil {

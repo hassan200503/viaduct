@@ -88,6 +88,43 @@ func NewCA(commonName string) (*CA, error) {
 	}, nil
 }
 
+// LoadCA loads an existing CA from PEM certificate and PKCS8 private key
+// files, so new leaves can be minted for enrolled nodes.
+func LoadCA(certPath, keyPath string) (*CA, error) {
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, fmt.Errorf("certgen: read CA cert: %w", err)
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("certgen: CA cert file has no CERTIFICATE block")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("certgen: parse CA cert: %w", err)
+	}
+	if !cert.IsCA {
+		return nil, errors.New("certgen: certificate is not a CA")
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("certgen: read CA key: %w", err)
+	}
+	kb, _ := pem.Decode(keyPEM)
+	if kb == nil {
+		return nil, errors.New("certgen: CA key file has no PEM block")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("certgen: parse CA key: %w", err)
+	}
+	key, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("certgen: CA key is not ECDSA")
+	}
+	return &CA{Cert: cert, Key: key, CertPEM: certPEM, KeyPEM: keyPEM}, nil
+}
+
 // NewLeaf signs a new end-entity certificate with the CA.
 func (ca *CA) NewLeaf(opts LeafOptions) (*Leaf, error) {
 	if opts.CommonName == "" {

@@ -56,6 +56,101 @@ Notes:
 
 ---
 
+## 0c. Node Wizard (one-click enrolled egress nodes)
+
+The node wizard turns any spare Android phone (Termux), Linux shell or Windows
+PC into an egress node, enrolled by tapping a single link. Nodes queue: only
+the head of the queue is active; when the active node dies, the next standby
+is promoted automatically and the client is notified. This is the deployment
+path that needs no hardware purchase — friends' devices on any network can
+serve as nodes, each revocable individually.
+
+### Relay setup (once)
+
+Add an `enroll` section to the relay's `relay.json`:
+
+```json
+{
+  "enroll": {
+    "base_url": "https://relay.example.example",
+    "relay_addr": "relay-host:17443",
+    "server_name": "relay-host",
+    "e2e_key": "<32-byte E2E key envelope, same scheme as the client's>",
+    "state_file": "run/enroll/state.json",
+    "max_nodes": 16
+  }
+}
+```
+
+`base_url` must be HTTPS (strictly enforced) and must be reachable from the
+friends' devices — e.g. a zrok share or any free tunnel in front of the relay's
+health listener. Build the downloadable node binaries into the default
+`bin_dir` (the wizard's installers fetch them from `/bin/`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-node-bins.ps1
+# -> run\enroll\bin\viaduct-{android-arm64,linux-amd64,linux-arm,windows-amd64.exe}
+```
+
+Restart the relay: the wizard UI is served on the health listener at `/wizard`
+(with a live queue view at `/q`). Then mint links — the running relay picks up
+new tokens automatically:
+
+```powershell
+.\viaduct.exe enroll -config relay.json              # mint 1 link, print it
+.\viaduct.exe enroll -config relay.json -n 5         # mint 5
+.\viaduct.exe enroll -config relay.json -list        # show tokens and node ids
+.\viaduct.exe enroll -config relay.json -revoke <token-or-node-id>
+```
+
+### What a friend's one tap does
+
+Opening `https://<base>/wizard?t=<token>` shows a single page with one button
+that detects the platform (Android/Termux, Linux, Windows) and runs a rendered
+per-token installer which: downloads the correct binary from `/bin/`, burns
+the token at `/enroll` (single-use; idempotent for 10 minutes against retries
+and double taps), writes the node config via `viaduct node-init`, installs an
+autostart loop (Termux boot note on Android, scheduled task on Windows) and
+starts the node. The node then dials the relay forever with backoff; unpaired
+nodes wait in the queue until a slot opens.
+
+### Queue and failover semantics
+
+- Enrolled agents register with a per-node token and node id; a node that
+  reconnects reclaims its own active slot and never double-books it.
+- A new node never preempts an active one: it joins the FIFO standby queue
+  (`/q` shows positions).
+- When the active node disconnects, the first standby is promoted immediately
+  and connected clients are told to re-pair with the promoted node.
+- Anonymous (legacy, non-enrolled) agents keep the previous behaviour: newest
+  connection wins.
+- Client configs with a node id are rejected: nodes are never clients.
+
+### Verified live (2026-12-11, run/wizard-smoke)
+
+Two enrolled nodes: node-2 active, node-3 standby at position 1; killing the
+node-2 agent promoted node-3 to active within seconds. Enrollment, retry
+idempotence, CLI-minted tokens picked up by the running relay, and
+`node-init -stats <addr>` (port-override for co-located nodes) all verified on
+the real binaries. Go integration tests cover the queue, promotion and legacy
+compatibility (`internal/relay/relay_test.go`).
+
+### Security properties
+
+- Wizard links are single-use bearer tokens; the rendered install scripts
+  embed them and must be sent over trusted channels (they are secrets).
+- Each node gets its own leaf certificate and token; revoking a link or node
+  id cuts only that node.
+- Node configs never contain client credentials. The E2E session key in a
+  node payload is the relay's configured key (shared with the client by
+  design — E2E is client↔agent); per-node identity comes from the node's own
+  leaf certificate and per-node token, so a compromised node cannot impersonate
+  another node or the client.
+- `max_nodes` bounds enrollment; the store is a local JSON file with
+  atomic-replace writes and mtime-based hot reload.
+
+---
+
 ## 1. What automation already proves (and what it cannot)
 
 Proven in this repository by automated tests (CI and local, `go test -race`):

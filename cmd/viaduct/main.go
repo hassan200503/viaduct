@@ -38,6 +38,10 @@ func run(args []string) int {
 		return runClient(args[1:])
 	case "init":
 		return runInit(args[1:])
+	case "node-init":
+		return runNodeInit(args[1:])
+	case "enroll":
+		return runEnroll(args[1:])
 	case "version", "-version", "--version":
 		return runVersion(args[1:])
 	case "help", "-h", "--help":
@@ -54,19 +58,24 @@ func usage() {
 	fmt.Fprint(os.Stderr, `viaduct — a private span across the campus network
 
 Usage:
-  viaduct relay   -config relay.json
-  viaduct agent   -config agent.json
-  viaduct client  -config client.json
-  viaduct init    --relay-host HOST [--relay-ip IP ...] [--out DIR]
-  viaduct version [-json]
+  viaduct relay    -config relay.json
+  viaduct agent    -config agent.json
+  viaduct client   -config client.json
+  viaduct init     --relay-host HOST [--relay-ip IP ...] [--out DIR]
+  viaduct node-init -config node.json -dir DIR   (install scripts; writes agent config)
+  viaduct enroll   -config relay.json [-n 3] [-list] [-revoke ID]
+  viaduct version  [-json]
 
 Roles:
-  relay   public VPS that pairs exactly one agent and one client
-  agent   campus device that opens outbound TCP connections
-  client  home device with SOCKS5 proxy and dashboard
-  init    generate the private CA, certificates, tokens and role configs
+  relay     rendezvous that pairs one active agent and one client; with the
+            optional "enroll" section it also serves the Node Wizard and
+            queues additional nodes with automatic failover
+  agent     campus device that opens outbound TCP connections
+  client    home device with SOCKS5 proxy and dashboard
+  init      generate the private CA, certificates, tokens and role configs
+  enroll    mint single-use wizard links for additional nodes
 
-Run "viaduct init -h" for setup flags.
+Run "viaduct init -h" or "viaduct enroll -h" for flags.
 `)
 }
 
