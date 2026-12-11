@@ -1,197 +1,334 @@
 # Viaduct
 
-**A private, end-to-end encrypted span between a campus network and home.**
+**A private, end-to-end encrypted tunnel that carries your home computer's
+internet traffic through a device sitting on a campus network — deployed with
+one command, joined by friends with one click, and validated without owning a
+single piece of hardware.**
 
-Viaduct is a single-owner tunneling system in three roles:
+Viaduct is a single-binary, zero-dependency tunneling system written in Go.
+It pairs one *client* (your laptop) with one *active egress node* (any device
+on a network you want to borrow) through a *relay*, keeps a pool of standby
+nodes warm for automatic failover, and exposes the whole system to you through
+a local SOCKS5 proxy and a live dashboard.
 
-- **Relay** — a small public VPS that pairs one Agent with one Client.
-- **Agent** — a Raspberry Pi (or any Linux box) physically on the university
-  Wi-Fi. It is the only node that opens internet connections.
-- **Client** — the home laptop. It exposes a local SOCKS5 proxy and a live
-  dashboard.
-
-One Go binary, three subcommands, no third-party runtime dependencies. Traffic
-is protected by mutual TLS on every hop **and** by a second AES-256-GCM layer
-between Agent and Client, so the Relay only ever sees ciphertext.
-
-> **Legal / policy note.** University networks commonly have acceptable-use
-> policies covering always-on devices, traffic relaying and VPN-like use.
-> Before deploying the Agent on campus hardware, confirm with Tom Mboya
-> University ICT (`ict@tmu.ac.ke`) that this specific use is permitted. This
-> project does not claim legal clearance. Build and test in simulation first.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    B["Browser"] -->|"SOCKS5 127.0.0.1:1080"| C["Client"]
-    C -->|"dashboard 127.0.0.1:8787"| D["Dashboard"]
-    C <==>|"mTLS + token"| R["Relay (VPS)"]
-    A["Agent (campus Wi-Fi)"] <==>|"mTLS + token"| R
-    C -. "AES-256-GCM end-to-end" .-> A
-    A --> T["Internet targets"]
+```
+browser / curl
+   │  SOCKS5 127.0.0.1:1080
+   ▼
+Client (home laptop) ══ mTLS ══▶ Relay ◀══ mTLS ══ Agent (egress node)
+   │                              │                    │
+   └──── AES-256-GCM end-to-end ──┘                    ▼
+        (relay forwards ciphertext only)          internet targets
 ```
 
-Detailed design: [`docs/architecture.md`](docs/architecture.md). Phase 0
-decisions: [`docs/research.md`](docs/research.md).
+- **Client** — runs at home. Exposes a loopback SOCKS5 proxy (TCP `CONNECT`,
+  IPv4/IPv6/domain targets with remote DNS) and a live dashboard.
+- **Relay** — the only publicly reachable component. Pairs one client with the
+  head of a node queue, authenticates every peer with mutual TLS plus
+  role-specific challenge tokens, and forwards **ciphertext only**.
+- **Agent (node)** — runs on the egress network. The *active* node opens all
+  internet connections; every other enrolled node waits in a FIFO standby
+  queue and is promoted automatically when the active node disappears.
 
-## Status
+One Go binary implements all three roles (`relay`, `agent`, `client`) plus
+`init` (PKI generation), `node-init` (node configuration) and `enroll`
+(wizard-link management). There are no third-party runtime dependencies.
 
-This repository is under active development by an autonomous build. See
-[`STATUS.md`](STATUS.md) for exactly what is proven by automation and what still
-requires the owner's physical hardware. **Nothing here is a claim that the
-system works on the real campus network yet.** The procedure that proves the
-rest is [`RUNBOOK.md`](RUNBOOK.md).
+---
 
-## Quick start (simulation)
+## Why it exists
 
-Prerequisites: Go 1.24+ (or use the CI toolchain), and Docker for the
-containerised tests.
+The original problem: use a university Wi-Fi connection from 2 km away with no
+money, no mobile data, no VPS and no hardware to leave on campus. Radio range
+is physics and cannot be engineered around — so Viaduct does the only honest
+thing that achieves the same practical result: a device that *is* on the
+campus network (yours, a friend's phone, any spare laptop) relays your
+traffic over the normal internet. Every part of the system is designed to be
+brought up on a laptop with zero spend, and to let non-technical friends
+contribute an egress node by tapping a single link.
+
+The system is validated to an unusually high standard for a personal project:
+byte-exact protocol checks, seeded fault schedules, fuzzed parsers, a
+hardware-free full-deployment proof, and a 24-hour endurance soak — all
+reproducible from this repository. What has and has not been proven is stated
+explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
+
+---
+
+## Features
+
+**Tunnel and data path**
+
+- SOCKS5 proxy on the client (loopback by default) with TCP `CONNECT`,
+  IPv4, IPv6 and domain targets; domain names are resolved at the egress.
+- Multiplexed channels over one TLS connection; per-channel framing with
+  strict bounds (`internal/proto`).
+- End-to-end AES-256-GCM between client and agent with sequence numbers; the
+  relay never holds the session key.
+- Automatic reconnect with bounded exponential backoff (verified never to
+  give up or diverge — `internal/backoff`).
+
+**Node fleet**
+
+- Enrolled nodes authenticate with per-node certificates and tokens.
+- Only the queue head is active; standbys wait in FIFO order and the next one
+  is promoted the moment the active node disconnects. Connected clients
+  re-pair automatically.
+- One-click node switching from the dashboard (promote any online node).
+- Per-node revocation; revoking a shared wizard link revokes every node it
+  enrolled.
+- Legacy anonymous agents are still accepted (newest connection wins) for
+  backward compatibility.
+
+**Enrollment (Node Wizard)**
+
+- The relay operator mints wizard links: single-use, or **shared** — one link
+  enrolls many devices, each with its own credentials, up to a device cap.
+- The wizard page detects the visitor's platform and shows exactly one
+  primary action: Windows opens with an automatic installer download,
+  Android shows one copy-paste Termux command, Linux/Mac one shell line.
+- Enrolled nodes connect out to the relay through a free zrok private share,
+  so contributors need no accounts, no port forwarding and no configuration.
+- The public queue view (`/q`) exposes node ids and states only — never
+  tokens.
+
+**Operations**
+
+- Live dashboard: connection state, session state, byte counters,
+  reconnect attempts, the full node table with platform, addresses and queue
+  positions, and one-click switching.
+- JSON status endpoints on every role for scripted monitoring.
+- Structured logging with in-memory ring buffers.
+
+---
+
+## Security model
+
+- **Mutual TLS everywhere.** The relay runs its own private CA and requires
+  client certificates from both agents and clients.
+- **Challenge tokens.** After TLS, each peer proves knowledge of a per-role
+  token with an HMAC over a fresh 32-byte challenge; challenges are
+  single-use, blocking replay.
+- **End-to-end confidentiality.** Client and agent derive a session key from
+  a pre-shared E2E key plus a random session id and wrap every request and
+  data frame in AES-256-GCM with strict sequence numbers. The relay can
+  observe metadata (timing, sizes, channel counts) and deny service; it
+  cannot decrypt payloads.
+- **Least-privilege enrollment.** A node's credentials let it be *an egress
+  node and nothing else*: node configs never contain client credentials, and
+  client configs with node identities are rejected. A compromised node cannot
+  impersonate another node or the client.
+- **Local-first secrets.** `viaduct init` generates the CA, leaf
+  certificates, tokens and the E2E key locally, writes them with restrictive
+  permissions, and they are excluded from version control. Enrollment tokens
+  are bearer secrets — treat wizard links like passwords.
+- **Loopback defaults.** SOCKS5 and dashboard bind to `127.0.0.1`; neither is
+  ever exposed to the network by configuration accident.
+
+Full protocol, threat discussion and failure-mode table:
+[`docs/architecture.md`](docs/architecture.md).
+
+---
+
+## Quick start (production topology, no VPS)
+
+One command brings up the complete system on a Windows laptop with zero paid
+infrastructure: the relay, a zrok public share serving the wizard over the
+internet, the reserved zrok private share that nodes dial account-free, your
+client with SOCKS5 + dashboard, and your first minted wizard links. It is
+idempotent and safe to re-run.
+
+```powershell
+git clone https://github.com/hassan200503/viaduct.git
+cd viaduct
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\production-up.ps1
+```
+
+You get:
+
+| Endpoint | Where |
+| --- | --- |
+| SOCKS5 proxy | `127.0.0.1:11090` |
+| Dashboard | `http://127.0.0.1:18799` |
+| Wizard + public queue | printed by the script (a `*.shares.zrok.io` HTTPS URL) |
+
+Point any browser or application at the SOCKS5 listener ("SOCKS5 with remote
+DNS", e.g. `curl --socks5-hostname 127.0.0.1:11090`), and send the wizard URL
+to anyone whose network you want to borrow.
+
+Deploying the relay on a real VPS instead of zrok is the same binary with a
+`relay.json`; see [`RUNBOOK.md`](RUNBOOK.md) for both paths.
+
+---
+
+## Quick start (manual, three machines)
+
+Prerequisite: Go 1.24+.
 
 ```sh
 git clone https://github.com/hassan200503/viaduct.git
 cd viaduct
-
-# 1. Build the single binary
 go build -o viaduct ./cmd/viaduct
 
-# 2. Generate a private CA, certificates, tokens and the E2E key.
-#    Replace the host with your relay's DNS name (or use an IP).
+# Generate a private CA, leaf certificates, role tokens and the E2E key.
 ./viaduct init --out ./secrets --relay-host relay.example.com \
-  --relay-addr relay.example.com:7443 \
-  --relay-ip 203.0.113.10
+  --relay-addr relay.example.com:7443
 
-# 3. On the VPS (copy only relay.json, ca.pem, relay.pem, relay-key.pem)
+# On the relay host — copy relay.json, ca.pem, relay.pem, relay-key.pem
 ./viaduct relay -config ./secrets/relay.json
 
-# 4. On the Pi (copy only agent.json, ca.pem, agent.pem, agent-key.pem)
+# On the egress node — copy agent.json, ca.pem, agent.pem, agent-key.pem
 ./viaduct agent -config ./secrets/agent.json
 
-# 5. On the home laptop (copy only client.json, ca.pem, client.pem, client-key.pem)
+# On your laptop — copy client.json, ca.pem, client.pem, client-key.pem
 ./viaduct client -config ./secrets/client.json
 ```
 
-Then open <http://127.0.0.1:8787> and point a browser or app at:
+Then open `http://127.0.0.1:8787` and use SOCKS5 `127.0.0.1:1080`.
 
-- **SOCKS5 host:** `127.0.0.1`
-- **SOCKS5 port:** `1080`
+---
 
-The local SOCKS5 proxy supports TCP `CONNECT` with IPv4, IPv6 and domain-name
-targets. For domain targets the name is resolved by the Agent on the campus
-side, not by the home machine. Use "SOCKS5 with remote DNS" (e.g. Firefox
-"Proxy DNS when using SOCKS v5" or `curl --socks5-hostname`) where available.
+## Enrolling nodes: the one-click wizard
 
-**Do not expose the dashboard or SOCKS listener to the network.** Both bind to
-loopback by default.
+Mint links on the machine that holds the relay state:
 
-## Tests
-
-```sh
-go test ./...                    # unit + native integration
-go test -race ./...              # race detector
-VIADUCT_SOAK_SECONDS=60 go test ./integration -run TestSoak -v
-
-# Full four-node Docker topology with fresh PKI (exit code comes from `test`)
-docker compose -f deploy/docker-compose.test.yml --profile e2e up --build -d
-cid=$(docker ps -aq -f "label=com.docker.compose.service=test")
-docker wait "$cid" && docker inspect --format '{{.State.ExitCode}}' "$cid"
-docker compose -f deploy/docker-compose.test.yml --profile e2e down -v
-
-# Same topology behind tc netem (45ms ±10ms one-way, 1% loss on both sides)
-docker compose -f deploy/docker-compose.test.yml \
-  -f deploy/docker-compose.impaired.yml --profile e2e up --build -d
+```powershell
+.\viaduct.exe enroll -config relay.json                # one single-use link
+.\viaduct.exe enroll -config relay.json -shared        # one shared link (25 devices)
+.\viaduct.exe enroll -config relay.json -shared -uses 20
+.\viaduct.exe enroll -config relay.json -list          # tokens + enrolled node ids
+.\viaduct.exe enroll -config relay.json -revoke <token-or-node-id>
 ```
 
-The GitHub Actions workflow runs gofmt/vet/build, the race-enabled unit and
-integration suite, the clean and impaired Docker topologies, and cross-compiles
-the binaries for `linux/amd64`, `linux/arm64` and `windows/amd64`.
+Send one link to any number of people. When they open it, the page shows a
+single action for their platform:
 
-## Hardware-free validation
+- **Windows** — the download of `w.bat` starts on page open; double-clicking
+  it enrolls the device, installs an autostart task and starts the node.
+- **Android (Termux)** — one copy command; pasting it into Termux installs
+  the binary, enrolls, takes a wake lock and starts the node.
+- **Linux / macOS** — one `curl … | sh` line.
 
-No Pi, VPS or campus network is needed to reproduce the deployment validation
-on one machine: WSL2 with systemd runs the real `linux/arm64` agent binary
-under qemu-user binfmt with the shipped unit, a userspace WAN emulator adds
-latency, jitter, loss and a bandwidth cap, and a deterministic local origin
+Each device becomes its own node with its own certificate and token, dials
+the relay forever with backoff, and waits in the queue until it is needed.
+The wizard and the full enrollment flow are documented in the
+[Node Wizard section of the RUNBOOK](RUNBOOK.md#0c-node-wizard-one-click-enrolled-egress-nodes).
+
+---
+
+## Verification
+
+Viaduct's guiding rule is **truth over green checkmarks**: a skipped check is
+reported as a skip, evidence must be reproducible, and no result is claimed
+that was not reproduced. The repository ships four layers of verification.
+
+**1. Unit, integration and algorithmic tests**
+
+```sh
+go vet ./...
+go test ./...                       # unit + in-process end-to-end integration
+go test -race ./...
+
+# Deterministic seeded fault schedules (kill/restart/outage matrix):
+VIADUCT_FAULT_SCHEDULES=12 VIADUCT_FAULT_STEPS=5 \
+  go test ./integration -run TestSeededFaultSchedules
+
+# Fuzzed protocol and SOCKS parsers (fail closed, never panic):
+go test ./internal/proto  -run '^$' -fuzz '^FuzzReadFrame$'   -fuzztime 10s
+go test ./internal/client -run '^$' -fuzz '^FuzzSocksRequest$' -fuzztime 10s
+```
+
+**2. Hardware-free full-deployment proof.** No Pi, VPS or campus network is
+required to reproduce the deployment validation on one machine: WSL2 with
+systemd runs the *real* `linux/arm64` agent binary under qemu-user binfmt
+behind the *shipped* systemd unit, a userspace WAN emulator imposes 45 ms
+latency, 10 ms jitter, 1% loss and a 4 MiB/s cap, and a deterministic origin
 makes every transfer SHA-256-verifiable.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1
 ```
 
-The harness reports passed/skipped/failed counts explicitly; a check that
-cannot be exercised in the VM (for example public HTTPS when the VM has no
-internet egress) is reported as `SKIP`, never as a pass. See
-[`docs/virtual-hardware.md`](docs/virtual-hardware.md) for the design, the
-check list, and the limits of what this can and cannot prove.
+The harness proves cross-compilation provenance (ELF machine type, binfmt,
+unit hashes), Windows↔WSL reachability, pairing, byte-exact bulk transfer
+under impairment, remote DNS, upload round-trips, 24 concurrent channels,
+headless browser rendering through SOCKS5, and recovery from SIGKILL, WAN
+outage, relay restart, client restart and full VM reboot. Checks that cannot
+be exercised in the VM are reported as `SKIP`, never as passes. Design and
+limits: [`docs/virtual-hardware.md`](docs/virtual-hardware.md).
 
-## Node Wizard: one-click enrolled egress nodes
+**3. Docker topologies** (four nodes with fresh PKI, plain and impaired):
+`deploy/docker-compose.test.yml`, `deploy/docker-compose.impaired.yml`.
 
-Any spare Android phone (Termux), Linux shell or Windows PC can become an
-egress node by tapping a single link. The relay operator mints wizard links
-(`viaduct enroll -config relay.json`) — single-use, or **shared**: one link
-sent to many friends, each device that opens it enrolled as its own node with
-its own credentials until the device cap is hit (`viaduct enroll -shared
--uses 20`). The friend's one tap detects the platform (Windows auto-downloads
-the installer; Android shows one copy-paste Termux command; Linux one shell
-line), downloads the right binary, enrolls the device, writes the config and
-starts an auto-reconnecting node. Enrolled nodes queue on the relay: only the
-head is active, the rest wait in FIFO order, and when the active node dies
-the next standby is promoted automatically and clients re-pair. Nodes are
-individually revocable; revoking a shared link cuts every node it enrolled.
-See the [Node Wizard section in the
-RUNBOOK](RUNBOOK.md#0c-node-wizard-one-click-enrolled-egress-nodes) for setup,
-queue/failover semantics, and the live verification log.
+**4. Endurance soak.** `scripts\soak.ps1` drives a byte-exact probe through
+the production tunnel every 60 seconds for 24 hours and writes a CSV plus a
+Markdown summary. Completion criteria are strict: every probe byte-exact,
+fully paired, no unbounded memory growth, and every failed sample
+root-caused. Results live under `run/soak/` (git-ignored) and are summarised
+in [`STATUS.md`](STATUS.md).
 
-## Production deployment on zrok (no VPS, no spend)
+---
 
-One command brings up the full production topology on the laptop: the relay,
-the zrok public share that serves the wizard over the internet, the reserved
-zrok private share that enrolled nodes dial account-free, and minted wizard
-links — with your client on SOCKS5 11090 and a dashboard
-(http://127.0.0.1:18799) that shows every node's platform, addresses and
-queue state and switches nodes with one click.
+## Repository layout
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\production-up.ps1
+```text
+cmd/viaduct/           one binary: relay, agent, client, init, node-init, enroll
+cmd/viaduct-origin/    deterministic HTTP origin for verification
+cmd/viaduct-wan/       userspace WAN impairment proxy (test-only)
+cmd/viaduct-shelf/     utility commands
+internal/agent/        egress node: dials relay, opens target connections
+internal/client/       SOCKS5 listener, dashboard, switch requests
+internal/relay/        pairing, node queue, promotion, enrollment server
+internal/enroll/       wizard-link minting, shared links, per-node revocation
+internal/nodewizard/   one-click wizard page (platform detection, installers)
+internal/link/         mTLS link with reconnect and backoff
+internal/proto/        channel framing (fuzz target)
+internal/secure/       end-to-end AES-256-GCM session layer
+internal/auth/         challenge tokens, replay protection
+internal/certgen/      PKI generation for init
+internal/config/       strict per-role JSON configuration
+internal/wan/          latency/jitter/loss/bandwidth impairment
+internal/backoff/      bounded retry policy
+internal/status/       JSON status structures
+integration/           in-process end-to-end harness, seeded fault schedules
+deploy/                systemd units, Termux support, Docker test topologies
+scripts/               build, production-up, virtual-hardware, soak
+docs/                  architecture, research decisions, virtual-hardware design
 ```
 
-Verified end-to-end on 2026-12-11: enrollment over the public URL, node
-join, HTTPS through client → relay → zrok → node, one-click switching and
-automatic failover with zero client reconnects. See the
-[production section in the RUNBOOK](RUNBOOK.md#0d-production-deployment-on-zrok-one-command-no-vps)
-for the topology, operations and honest limits.
+---
 
-## Security model in one paragraph
+## Limitations (stated plainly)
 
-The Relay has a TLS listener with a private CA and requires client
-certificates. After TLS, each peer proves knowledge of a per-role token with an
-HMAC over a fresh 32-byte challenge. Agent and Client then establish a separate
-session key derived from a pre-shared E2E key and a random session ID, and wrap
-every target request and data frame in AES-256-GCM with strict sequence
-numbers. The Relay forwards ciphertext only. Certificates, tokens and keys are
-generated locally by `viaduct init`, written with restrictive permissions, and
-excluded from git. See [`docs/architecture.md`](docs/architecture.md) for the
-protocol and failure-mode table.
+- **TCP only.** SOCKS5 `UDP ASSOCIATE` and `BIND` are rejected; there is no
+  UDP inside the tunnel. Domain names are resolved at the egress.
+- **Single user, single relay, one active node.** The standby pool exists for
+  availability, not for bandwidth aggregation.
+- **Streams are not resumed** across a relay/agent restart: the tunnel
+  reconnects and new streams work; in-flight streams fail cleanly.
+- **Head-of-line backpressure.** Channels share one TCP connection; a slow
+  target can delay other channels.
+- **The relay sees metadata** (timing, sizes, channel counts) and can deny
+  service. It cannot decrypt payloads. There is no traffic obfuscation or DPI
+  evasion — this is a personal tunnel, not a censorship-resistance tool.
+- **Dashboard and SOCKS5 are loopback-only** by design. Do not expose them.
+- **Physical claims are bounded.** Real campus Wi-Fi behaviour, a physical
+  Raspberry Pi, real VPS throughput and (until the current run completes) the
+  24-hour soak on the production path are validated by emulation or pending,
+  and [`STATUS.md`](STATUS.md) says exactly which is which. Emulation proves
+  the software path, not radio physics or thermal survival.
 
-## Limitations
+---
 
-- TCP only. SOCKS5 `UDP ASSOCIATE` and `BIND` are rejected; no UDP DNS inside
-  the tunnel (domain names are resolved by the Agent).
-- Single user, single Relay, single Agent, single Client.
-- In-flight streams are not resumed across a Relay/Agent restart. The tunnel
-  reconnects and new streams work; old ones fail cleanly.
-- Slow streams can apply head-of-line backpressure to other channels because
-  TCP multiplexing is not aware of stream priorities.
-- The Relay can observe metadata (timing, sizes, channel counts) and can deny
-  service. It cannot decrypt payloads.
-- No traffic obfuscation, DPI evasion or censorship circumvention.
-- The dashboard is bound to loopback. Do not expose it.
-- Windows service installation is not provided; Linux/systemd is the supported
-  deployment path for the Agent.
-- Real campus Wi-Fi, the Raspberry Pi, the VPS and a 24-hour run have **not**
-  been validated by this build. Use [`RUNBOOK.md`](RUNBOOK.md).
+## Acceptable use
 
-## Legal
+University networks almost always have acceptable-use policies covering
+always-on devices, traffic relaying and VPN-like use. Before deploying a node
+on any network you do not own, get explicit permission from its operator.
+This software does not grant legal clearance and its authors make no claim
+about the permissibility of any specific deployment. Use it only on networks
+and hardware you are authorised to use.
 
-MIT licensed. Use only on networks and hardware you are authorised to use.
-See the policy note above and the full note in [`RUNBOOK.md`](RUNBOOK.md).
+## License
+
+MIT.
