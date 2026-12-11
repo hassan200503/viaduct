@@ -330,7 +330,7 @@ func androidSection(token string) string {
 
 func windowsSection(token string) string {
 	var b strings.Builder
-	b.WriteString(`<h2>Windows</h2><p>The installer is already downloading. Double-click <code>w.bat</code> in your Downloads folder.</p>`)
+	b.WriteString(`<h2>Windows</h2><p>The installer is already downloading. Double-click <code>w.bat</code> in your Downloads folder and <b>keep the window open for 2&ndash;4 minutes</b> &mdash; the files are served from the relay over the internet, so progress bars move at its upload speed.</p>`)
 	b.WriteString(`<p><a class=btn href="/w.bat?t=` + html.EscapeString(token) + `">Download w.bat again</a></p>`)
 	b.WriteString(`<script>window.location='/w.bat?t=` + html.EscapeString(token) + `';</script>`)
 	b.WriteString(`<p class=muted>Windows may show "protected your PC" — choose <b>More info → Run anyway</b>. The installer enrolls this device, starts the node and adds it to your login autostart.</p>`)
@@ -366,11 +366,11 @@ case "$ARCH" in
   armv7l|armv8l)  B=viaduct-linux-arm;      ZBIN="" ;;
   *) echo "unsupported architecture: $ARCH"; exit 1 ;;
 esac
-echo "[1/5] downloading viaduct ($B)..."
-curl -fsSL -o viaduct "$BASE/bin/$B"
+echo "[1/5] downloading viaduct ($B) — 12 MB, typically 1-3 minutes; watch the bar..."
+curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct "$BASE/bin/$B"
 chmod +x viaduct
 echo "[2/5] enrolling this device (single-use link)..."
-curl -fsSL -o node.json "$BASE/enroll?t=$TOKEN"
+curl -fsS --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"
 # Keep the direct relay address as fallback before the payload is destroyed.
 RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' node.json | head -1)"
 echo "[3/5] writing configuration..."
@@ -378,7 +378,7 @@ echo "[3/5] writing configuration..."
 rm -f node.json
 if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
   echo "[4/5] downloading the zrok access leg ($ZBIN)..."
-  if curl -fsSL -o zrok2 "$BASE/bin/$ZBIN"; then
+  if curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2 "$BASE/bin/$ZBIN"; then
     chmod +x zrok2
     cat > run-zrok.sh <<ZRLOOP
 #!/bin/sh
@@ -435,16 +435,16 @@ set "DIAL=__VIADUCT_DIAL__"
 set "DIR=%LOCALAPPDATA%\ViaductNode"
 mkdir "%DIR%" 2>nul
 cd /d "%DIR%"
-echo [1/5] downloading viaduct...
-curl -fsSL -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe" || goto :fail
+echo [1/5] downloading viaduct (about 12 MB - takes 1-3 minutes, watch the bar)...
+curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe" || goto :fail
 echo [2/5] enrolling this device (single-use link)...
-curl -fsSL -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
+curl -fsS --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
 echo [3/5] writing configuration...
 viaduct.exe node-init -config node.json -dir "%DIR%" || goto :fail
 del node.json
 if not "%ZROK%"=="" (
-  echo [4/5] downloading the zrok access leg...
-  curl -fsSL -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
+  echo [4/5] downloading the zrok access leg (takes 1-3 minutes, watch the bar)...
+  curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
   if errorlevel 1 (
     echo   zrok2 download failed; using the direct relay address.
     set "ZROK="
