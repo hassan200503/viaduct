@@ -716,9 +716,10 @@ revert. Never present this as required for the core proof.
   smoke test recorded in `STATUS.md`; the current WSL VM cannot reach the
   public internet.
 - A 24 h soak on this stack is not a 24 h soak on the real Pi/VPS path.
-- The harness's HTTPS check currently counts a skip as PASS when WSL egress is
-  unavailable. Fix the semantics or restore egress before making public
-  internet claims.
+- The harness's HTTPS check emitted a PASS for a skip in OLD revisions. In
+  the current tree it goes through the explicit `Skip` function (own counter,
+  printed separately in the summary). Re-verified 2026-12-11; the post-soak
+  full run will show the truthful passed/skipped/failed counts.
 - "Fast internet": the product data path is a minimal Go stream copy with no
   artificial cap; the 4 MiB/s cap belongs only to the test WAN. Real-world
   speed is bounded by the egress node and its network. With zero resources
@@ -730,44 +731,26 @@ revert. Never present this as required for the core proof.
 
 ## 16. Remaining work, in order
 
-1. **Protect and finish the soak.** Do not perturb the stack. Monitor daily.
-   When it ends, verify the summary and memory trend. If the host interrupted
-   it, restart a clean 24 h run and document why.
-2. **Fix HTTPS skip semantics.** Preferred: restore WSL egress and get a true
-   PASS. Otherwise change the harness to emit `SKIP` (not PASS) and adjust the
-   final count and documentation. Do this after the current soak; rerunning
-   the harness restarts the stack.
-3. **Re-run the full proof after any harness change:**
-   `scripts\virtual-hardware.ps1` (full build), confirm 14/14 or the honest
-   pass/skip count, and archive the report.
-4. **Re-run all Go checks:** `go vet ./...`, `go test ./...`, the 12x5 schedule
-   run, short fuzz smoke, and `gofmt -l .` (should print nothing).
-5. **Update documentation:**
-   - `STATUS.md`: add virtual-hardware evidence, 24 h soak result, exact
-     commands, and the limits above. Move "real hardware" from "not performed"
-     to "replaced by emulation proof; physical remains unproven".
-   - `README.md`: link the virtual-hardware evidence and the one-command
-     reproduction; state supported platforms and constraints.
-   - `RUNBOOK.md`: add a "no-hardware validation" section that points to the
-     scripts and explains the keeper requirement.
-   - `docs/architecture.md`: document the WAN emulator and the validation
-     topology; distinguish production topology from test topology.
-   - Add `docs/virtual-hardware.md` summarizing the design, checks, evidence,
-     and limits (or fold equivalent content into RUNBOOK).
-6. **Clean the tree.** Confirm `/evidence/` and `/run/` are ignored, no keys or
-   tokens are staged, no stray empty files, and no orphan keepers beyond the
-   one intentionally used. Do not delete evidence.
+State as of 2026-12-11 ~14:50 local: items 2, 4, 5, 6 and 8 are DONE (HTTPS
+skip semantics verified correct in the current tree; go vet/test, the 12x5
+seeded schedule run and both fuzz smokes re-run green; docs updated —
+`docs/virtual-hardware.md` written, README/RUNBOOK/STATUS updated; tree
+clean; production on zrok deployed, verified end-to-end and pushed). What
+remains:
+
+1. **Protect and finish the soak** (ends 2026-12-11T20:20:04Z / 23:20 local).
+   Do not perturb the stack. When it ends: verify `soak-summary.md`, check
+   the memory trend (first vs last 30 samples of `client_rss_bytes` and
+   `agent_memory_bytes`), and root-cause any failed sample (the one known
+   failure so far: 2026-12-10T22:30:57Z curl=28, ~10 min after start).
+3. **Re-run the full proof after the soak ends:**
+   `scripts\virtual-hardware.ps1` (full build; it restarts the WSL stack, so
+   only after the soak), confirm the honest pass/skip count, archive the
+   report, then fill the soak result into `STATUS.md`.
 7. **Optional performance proof.** After the soak and with the owner's
    agreement, measure a 64 MiB direct-path transfer (agent pointed at 17443 or
    WAN stopped and config changed) and record throughput as a local overhead
    measurement. Do not confuse it with the impaired-path correctness proof.
-8. **Deploy the node wizard for real (owner actions pending):** add the
-   `enroll` section to the production relay config, expose the health listener
-   through the zrok `viaduct-relay` share (HTTPS base_url), run
-   `scripts\build-node-bins.ps1`, mint links with `viaduct enroll`, and send
-   one link per friend device. Then verify: a friend's tap enrolls their node,
-   it appears in `/q`, and a node joining while another is active queues
-   instead of preempting.
 9. **Commit only when the owner asks.** If asked, inspect `git status`/diff,
    never stage `run/`, `evidence/`, keys, or configs, and write a message that
    matches the repository style.

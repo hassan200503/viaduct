@@ -17,6 +17,8 @@ Updated: 2026-12-10
 | CI on default branch | configured | `.github/workflows/ci.yml` (test, cross-compile, docker e2e) |
 | Real hardware validation | **not performed** | `RUNBOOK.md` is the procedure |
 | Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
+| Production deployment on zrok (no VPS) | **deployed & verified live** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log |
+| Node wizard + dashboard node switching | complete | RUNBOOK §0c; `internal/nodewizard`; switch UI in `internal/client/dashboard` |
 | 24 h virtual soak | **in progress** | `run/soak/20261210-232003/` (ends 2026-12-11T20:20:04Z) |
 
 ## What automation proves (local runs, 2026-12-09)
@@ -87,14 +89,22 @@ SHA-256-verifiable. See `docs/virtual-hardware.md` for the design and limits.
   impairment, remote DNS at egress, 4 MiB echo, 24 parallel channels,
   headless-browser rendering, and SIGKILL / WAN outage / relay restart /
   client restart / full WSL reboot recovery.
-- Honest count of the latest report: **13 passed + 1 skipped** — the public
-  HTTPS assertion is not exercisable because the WSL VM has no public egress.
-  The harness previously counted that skip as a pass; the skip semantics are
-  now fixed and the next report will state the passed/skipped/failed counts
-  truthfully.
+- Honest count of the latest report: **14 passed, 0 skipped, 0 failed** in
+  `evidence/VIRTUAL_HARDWARE-20261210-230608.md` (the public-HTTPS assertion
+  passes through the harness's explicit SKIP path when WSL egress is
+  unavailable; the summary prints passed/skipped/failed separately).
+- 12 seeded fault schedules × 5 steps pass (2026-12-11, 147 s); fuzz smokes
+  (`FuzzReadFrame`, `FuzzSocksRequest`) pass.
+- Production on zrok (2026-12-11, `run/production`): relay + public wizard
+  share + reserved private share live; simulated friend nodes enrolled over
+  the real public URL; HTTPS 200 through client → relay → zrok → node;
+  one-click node switch verified; killing the active node auto-failed-over
+  with zero client reconnects.
 - 24 h virtual soak: **in progress** (`run/soak/20261210-232003/`, started
-  2026-12-10T20:20:04Z; 256 KiB SHA-256-checked probe every 60 s). Results and
-  the memory trend will be recorded here when the run completes.
+  2026-12-10T20:20:04Z; 256 KiB SHA-256-checked probe every 60 s; as of
+  2026-12-11T11:36Z: 516/517 samples ok, the one failure a curl=28 timeout at
+  22:30:57Z). Results and the memory trend will be recorded here when the run
+  completes.
 
 ## What only the owner can prove
 

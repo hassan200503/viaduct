@@ -137,6 +137,25 @@ revocable. See the [Node Wizard section in the
 RUNBOOK](RUNBOOK.md#0c-node-wizard-one-click-enrolled-egress-nodes) for setup,
 queue/failover semantics, and the live verification log.
 
+## Production deployment on zrok (no VPS, no spend)
+
+One command brings up the full production topology on the laptop: the relay,
+the zrok public share that serves the wizard over the internet, the reserved
+zrok private share that enrolled nodes dial account-free, and minted wizard
+links — with your client on SOCKS5 11090 and a dashboard
+(http://127.0.0.1:18799) that shows every node's platform, addresses and
+queue state and switches nodes with one click.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\production-up.ps1
+```
+
+Verified end-to-end on 2026-12-11: enrollment over the public URL, node
+join, HTTPS through client → relay → zrok → node, one-click switching and
+automatic failover with zero client reconnects. See the
+[production section in the RUNBOOK](RUNBOOK.md#0d-production-deployment-on-zrok-one-command-no-vps)
+for the topology, operations and honest limits.
+
 ## Security model in one paragraph
 
 The Relay has a TLS listener with a private CA and requires client

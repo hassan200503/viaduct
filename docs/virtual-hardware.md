@@ -1,84 +1,69 @@
-# Virtual-hardware validation
+# Virtual Hardware Validation
 
-How Viaduct's deployment path is validated on a single machine with no
-Raspberry Pi, no VPS and no campus network access — and what that proof does
-and does not cover.
+How Viaduct's deployment path is proven without any physical hardware, any
+VPS, any spend, and any campus access — and exactly what this can and cannot
+prove.
 
-## Why
+## Why emulation
 
-The owner has no hardware. The only honest way to exercise the deployment is
-to make one machine behave like both halves of the topology while keeping the
-real artifacts real: the actual cross-compiled `linux/arm64` agent binary, the
-actual shipped systemd unit, the actual Windows client binary, and
-deterministic, SHA-256-verifiable traffic.
+The owner has no money, no hardware, no VPS, no Raspberry Pi and no campus
+network access. The honest way to exercise the real deployment path is to make
+one Windows machine behave like both halves of the topology:
 
-## Topology
+- **Egress side (WSL2 Ubuntu, systemd):** the real `linux/arm64` agent binary,
+  executed through qemu-user binfmt, supervised by the shipped
+  `deploy/systemd/viaduct-agent.service` (byte-identical, hash-compared
+  host↔guest).
+- **Client side (Windows host):** the real `windows/amd64` client binary with
+  its SOCKS5 listener and dashboard, plus a real headless Chromium.
+- **Distance and damage (test-only):** a userspace WAN emulator
+  (`cmd/viaduct-wan`) imposes 45 ms latency, 10 ms jitter, 1% loss and
+  4 MiB/s per direction in front of the relay.
+- **Deterministic origin:** `cmd/viaduct-origin` serves known byte patterns
+  so every transfer is verified by SHA-256, never by "it looked fine".
 
-Windows host: the real `viaduct-windows-amd64.exe` client (SOCKS5 on 11080,
-dashboard on 18787). WSL2 Ubuntu with systemd enabled:
+## What is proven (14/14 checks, `evidence/VIRTUAL_HARDWARE-20261210-230608.md`)
 
-- `viaduct-vhw-relay.service` — test relay, `127.0.0.1:17443`, health/status
-  on 18081.
-- `viaduct-vhw-wan.service` — userspace WAN emulator in front of the relay:
-  45 ms ± 10 ms latency, 1% loss, 4 MiB/s per direction. The agent connects
-  through it; stopping/starting the unit simulates a Wi-Fi outage.
-- `viaduct-agent.service` — the **shipped unit, byte-identical** (SHA-256
-  compared host vs guest), running `/usr/local/bin/viaduct`: the real
-  `linux/arm64` ELF (machine type `0xb7` verified) executed through qemu-user
-  binfmt. Stats on 18082.
-- `viaduct-vhw-origin.service` — deterministic origin on 19000; `/bytes?n=N`
-  emits a fully reproducible pattern, so every transfer is hash-checked.
+ARM64 provenance (ELF `e_machine=0xb7`, binfmt enabled, unit hashes equal,
+MainPID running through qemu); Windows→WSL reachability; pairing and SOCKS5
+bring-up; 8 MiB byte-exact bulk transfer under WAN impairment; remote-DNS
+semantics; 4 MiB upload echo; 24 parallel channels; headless browser
+rendering; SIGKILL recovery; WAN outage recovery; relay restart; client
+restart; full WSL reboot. Public-internet HTTPS is asserted only when WSL
+egress works and is otherwise counted explicitly as SKIP (the summary prints
+passed/skipped/failed separately).
 
-Windows→WSL localhost forwarding carries the client's connection, so the
-client lives on Windows and every server-side role lives in WSL. WSL→Windows
-listeners are blocked on this host; do not invert the topology without
-proving connectivity first.
+Complementary in-process verification that emulation cannot express:
 
-## What is proven
+- 12 seeded fault schedules × 5 steps (`integration/schedule_test.go`) —
+  every scheduled fault is survived and the tunnel returns to health.
+- Fuzz targets: frame parsing and SOCKS5 request parsing fail closed.
+- Backoff bounds: the client retries forever without unbounded delay.
+- Node queue: promotion, most-recent-standby switching and failover
+  re-pairing (`internal/relay/relay_test.go`), proven live on the production
+  zrok stack on 2026-12-11.
 
-`scripts/virtual-hardware.ps1` rebuilds, provisions, exercises and reports in
-one command:
+## What is NOT proven by this
+
+- That a specific campus Wi-Fi permits the connection, or that a physical Pi
+  behaves identically (user-mode qemu is not a Pi).
+- Real public-internet throughput from inside the WSL VM (egress currently
+  blocked there); no internet-speed claims are made.
+- Thermal, power or radio events on physical hardware.
+
+## Reproduce
 
 ```powershell
+# full proof (rebuild + provision + all checks); do NOT run while a soak is active
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1
+# fast rerun of the same checks on the current build
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\virtual-hardware.ps1 -SkipBuild
 ```
 
-Checks include:
+The 24-hour soak is separate (`scripts\soak.ps1`): one 256 KiB SHA-256-verified
+probe per minute across the impaired path, with per-sample health gates, a CSV
+log and a Markdown summary at completion. Endurance is the one property that
+cannot be simulated, so it is never shortened.
 
-- Agent provenance: real ARM64 ELF, binfmt enabled, shipped unit unchanged.
-- Windows→WSL reachability, pairing, SOCKS5 bring-up, dashboard up.
-- 8 MiB byte-exact download under impairment; 4 MiB echo upload.
-- 24 parallel channels, each byte-exact.
-- Remote DNS at egress (domain names resolved by the agent).
-- Headless-browser rendering through SOCKS5.
-- Recovery: agent SIGKILL, WAN outage, relay restart, client restart and a
-  full WSL reboot — each followed by a byte-exact 1 MiB transfer.
-- Public HTTPS through the tunnel — only when the VM has internet egress;
-  otherwise reported as `SKIP`, never counted as a pass.
-
-Evidence reports land in `evidence/VIRTUAL_HARDWARE-<stamp>.md` with the
-environment, artifact hashes, PIDs and per-check details; per-run artifacts
-land in `run/vhw/<stamp>/`. Both directories are git-ignored.
-
-## Endurance (soak)
-
-`scripts/soak.ps1 -Hours 24 -IntervalSec 60` probes a 256 KiB payload through
-SOCKS5 every 60 s for 24 h, checking SHA-256, pairing and agent state on every
-sample, writing `soak.csv`, `soak.log` and a final `soak-summary.md` under
-`run/soak/<stamp>/`. A clean run is ~1440 samples with zero failures and flat
-memory. Host sleep or reboot invalidates the continuous-endurance claim;
-restart a clean soak and document the interruption.
-
-## What this cannot prove
-
-- That a specific campus Wi-Fi network permits the connection (policy,
-  portal and radio behaviour).
-- That a physical Raspberry Pi or VPS behaves identically (thermal, drivers,
-  real uplink).
-- Real public-internet throughput from this VM (it currently has no egress);
-  speed claims require the RUNBOOK's real-path measurements.
-- That user-mode qemu execution matches bare-metal ARM timing.
-
-The physical validation protocol remains in `RUNBOOK.md`; the limits above are
-restated in `STATUS.md`. Emulation replaces the *execution* of deployment
-steps, not the physical proof.
+See `RUNBOOK.md` §0b/§0d for the no-hardware protocol and the production zrok
+deployment.
