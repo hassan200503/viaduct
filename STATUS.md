@@ -15,11 +15,11 @@ Updated: 2026-12-10
 | Automated tests | green locally | `go test -race ./...` passes; see below |
 | Docker + netem harness | green locally | clean and impaired topologies both pass end-to-end |
 | CI on default branch | configured | `.github/workflows/ci.yml` (test, cross-compile, docker e2e) |
-| Real hardware validation | **not performed** | `RUNBOOK.md` is the procedure |
+| Real hardware validation | **not performed** — replaced by the emulation proof; physical proof remains unproven | `RUNBOOK.md` is the procedure; `docs/virtual-hardware.md` states the limits |
 | Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
 | Production deployment on zrok (no VPS) | **deployed & verified live** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log |
 | Node wizard + dashboard node switching | complete | RUNBOOK §0c; `internal/nodewizard`; switch UI in `internal/client/dashboard` |
-| 24 h virtual soak | **in progress** | `run/soak/20261210-232003/` (ends 2026-12-11T20:20:04Z) |
+| 24 h virtual soak | **interrupted — no continuous-24 h claim** | 648 samples, 647 ok over ~21 h wall-clock; host sleep (2 large gaps) + app restart killed it at 17:24:52Z; details below |
 
 ## What automation proves (local runs, 2026-12-09)
 
@@ -100,11 +100,20 @@ SHA-256-verifiable. See `docs/virtual-hardware.md` for the design and limits.
   the real public URL; HTTPS 200 through client → relay → zrok → node;
   one-click node switch verified; killing the active node auto-failed-over
   with zero client reconnects.
-- 24 h virtual soak: **in progress** (`run/soak/20261210-232003/`, started
-  2026-12-10T20:20:04Z; 256 KiB SHA-256-checked probe every 60 s; as of
-  2026-12-11T11:36Z: 516/517 samples ok, the one failure a curl=28 timeout at
-  22:30:57Z). Results and the memory trend will be recorded here when the run
-  completes.
+- 24 h virtual soak: **interrupted before completion; no continuous-24 h
+  claim is made** (`run/soak/20261210-232003/`). The probe — a 256 KiB
+  SHA-256-checked fetch through the full tunnel every 60 s — ran 648 times:
+  647 ok, 1 failure (a curl=28 timeout at 2026-12-10T22:30:57Z). Three
+  environment events broke continuity, none of them tunnel defects: host
+  sleep (263 min and 116 min gaps) and the desktop app restart at
+  ~17:25Z on 2026-12-11 that killed the soak client ~4 h before the window
+  ended. Memory stayed healthy across the sampled period (first-30 vs
+  last-30 samples: client RSS 14.3 MB → 13.1 MB avg; agent memory
+  42.4 MB → 43.3 MB avg — sub-MB drift, overlapping bands, no unbounded
+  growth). Every sample that ran was byte-exact and fully paired; latency
+  ranged roughly 40–160 ms through the 45 ms/10 ms/1 %/4 MiB-s impaired
+  path. A clean, uninterrupted 24 h run remains available: keep the host
+  awake and rerun `scripts\soak.ps1 -Hours 24 -IntervalSec 60`.
 
 ## What only the owner can prove
 

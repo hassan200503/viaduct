@@ -135,6 +135,27 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-12 early morning — §16 finishing pass after the interrupted soak
+
+- **Fresh full harness proof: `PASS - 14 passed, 0 skipped, 0 failed (of 14
+  checks)`** — `evidence\VIRTUAL_HARDWARE-20261212-010258.md`, artifacts in
+  `run\vhw\20261212-010258\`. Notably **public HTTPS through the tunnel was a
+  genuine PASS (200 via example.com through SOCKS5)** — WSL internet egress
+  works again, so the formerly-skipped check ran for real with the corrected
+  SKIP semantics (a skip now counts as SKIP; this run had none). All
+  correctness and recovery checks green: 8 MiB, remote DNS, 4 MiB echo,
+  24 channels, browser (DOM + 13,818-byte screenshot), SIGKILL, WAN outage,
+  relay restart, client restart, full WSL reboot. The vhw stack was left
+  running by the harness (disjoint from production ports).
+- **Soak closed out as interrupted** (see the evening entry): 648 samples,
+  647 ok, memory trend healthy (client RSS flat-to-down; agent sub-MB
+  drift). STATUS.md now records the honest outcome and the clean-24 h
+  rerun path (`scripts\soak.ps1 -Hours 24 -IntervalSec 60` with the host
+  kept awake and no app restarts).
+- Go verification at close: `go vet ./...` clean; `go test ./...` all 19
+  packages pass; `gofmt -l` clean outside the git-ignored vendored zrok
+  source.
+
 ### 2026-12-11 evening — soak interrupted; production restored on a NEW public URL
 
 - **Soak FAILED to complete — no valid 24 h endurance claim.** The desktop
