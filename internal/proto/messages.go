@@ -13,6 +13,19 @@ type Hello struct {
 	// NodeID identifies an enrolled node (wizard flow). Empty for legacy
 	// single-agent deployments, which keep the newest-connection-wins rule.
 	NodeID string `json:"node_id,omitempty"`
+	// NodeInfo is the peer's self-report (hostname, platform, addresses).
+	// Optional; the relay surfaces it in status for operator dashboards.
+	NodeInfo *NodeInfo `json:"node_info,omitempty"`
+}
+
+// NodeInfo is a peer's self-reported platform description. It is advisory
+// data for dashboards, never used for authorization.
+type NodeInfo struct {
+	Hostname string   `json:"hostname,omitempty"`
+	OS       string   `json:"os,omitempty"`
+	Arch     string   `json:"arch,omitempty"`
+	Version  string   `json:"version,omitempty"`
+	IPs      []string `json:"ips,omitempty"`
 }
 
 // AuthChallenge carries the relay's fresh challenge (base64url).
@@ -79,6 +92,25 @@ type OpenRequest struct {
 type OpenReply struct {
 	Code    string `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+// Control is an operator request sent by the client over its authenticated
+// link. Op "switch_node" moves the active node slot to the requested standby
+// (NodeID) or, when NodeID is empty, to the most recently connected standby.
+type Control struct {
+	Op     string `json:"op"`
+	NodeID string `json:"node_id,omitempty"`
+}
+
+// ControlReply reports a Control outcome. OK false carries a stable Code.
+type ControlReply struct {
+	Op           string `json:"op"`
+	OK           bool   `json:"ok"`
+	Code         string `json:"code,omitempty"`
+	Message      string `json:"message,omitempty"`
+	ActiveNodeID string `json:"active_node_id,omitempty"`
+	QueueLen     int    `json:"queue_len"`
+	ActiveBefore string `json:"active_before,omitempty"`
 }
 
 // Marshal encodes a control message as JSON.

@@ -25,7 +25,7 @@ import (
 // "standby", or "" when the node is not currently connected.
 type StateFunc func(nodeID string) (state string, pos int)
 
-var binAllow = regexp.MustCompile(`^viaduct-[a-z0-9-]+(\.exe)?$`)
+var binAllow = regexp.MustCompile(`^(viaduct-[a-z0-9-]+|zrok2-[a-z0-9-]+)(\.exe)?$`)
 
 // Handler serves all wizard routes on the given mux.
 func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state StateFunc) {
@@ -48,15 +48,24 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 	})
 	mux.HandleFunc("/a.sh", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
+		zs, zd := svc.ZrokInfo()
+		if !knownToken(svc, t) {
+			// Anonymous fetch: never leak the private share leg.
+			zs, zd = "", ""
+		}
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(render(androidScript, requestBase(r), t)))
+		_, _ = w.Write([]byte(render(androidScript, requestBase(r), t, zs, zd)))
 	})
 	mux.HandleFunc("/w.bat", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
+		zs, zd := svc.ZrokInfo()
+		if !knownToken(svc, t) {
+			zs, zd = "", ""
+		}
 		w.Header().Set("Content-Type", "application/x-bat")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(render(windowsScript, requestBase(r), t)))
+		_, _ = w.Write([]byte(render(windowsScript, requestBase(r), t, zs, zd)))
 	})
 	mux.HandleFunc("/bin/", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/bin/")
@@ -103,12 +112,30 @@ func requestBase(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-// render substitutes the base URL and token into a script template.
-func render(tmpl, base, token string) string {
-	return strings.ReplaceAll(
-		strings.ReplaceAll(tmpl, "__VIADUCT_BASE__", base),
+// render substitutes the base URL, token and zrok leg into a script template.
+func render(tmpl, base, token string, zrokShare, zrokDial string) string {
+	r := strings.NewReplacer(
+		"__VIADUCT_BASE__", base,
 		"__VIADUCT_TOKEN__", token,
+		"__VIADUCT_ZROK__", zrokShare,
+		"__VIADUCT_DIAL__", zrokDial,
 	)
+	return r.Replace(tmpl)
+}
+
+// knownToken reports whether t matches any token the service has ever
+// minted (including used and revoked ones). It guards the secret-bearing
+// parts of the install scripts from anonymous fetches.
+func knownToken(svc *enroll.Service, t string) bool {
+	if t == "" {
+		return false
+	}
+	for _, e := range svc.List() {
+		if e.Token == t {
+			return true
+		}
+	}
+	return false
 }
 
 func enrollErrText(err error) string {
@@ -216,33 +243,64 @@ func linuxSection(token string) string {
 }
 
 // androidScript installs a node on Termux or any Linux shell. Rendered with
-// the public base and the single-use token baked in.
+// the public base, the single-use token and the zrok access leg baked in.
+// When the platform has no static zrok2 build (32-bit ARM), the script keeps
+// the direct relay address as a fallback so LAN deployments still work.
 const androidScript = `#!/bin/sh
 # Viaduct node installer — rendered per-token; treat as a secret.
 set -eu
 BASE="__VIADUCT_BASE__"
 TOKEN="__VIADUCT_TOKEN__"
+ZROK="__VIADUCT_ZROK__"
+DIAL="__VIADUCT_DIAL__"
 DIR="$HOME/.viaduct-node"
 mkdir -p "$DIR"
 cd "$DIR"
 ARCH="$(uname -m)"
 case "$ARCH" in
-  aarch64|arm64)  B=viaduct-android-arm64 ;;
-  x86_64|amd64)   B=viaduct-linux-amd64 ;;
-  armv7l|armv8l)  B=viaduct-linux-arm ;;
+  aarch64|arm64)  B=viaduct-android-arm64;  ZBIN=zrok2-linux-arm64 ;;
+  x86_64|amd64)   B=viaduct-linux-amd64;    ZBIN=zrok2-linux-amd64 ;;
+  armv7l|armv8l)  B=viaduct-linux-arm;      ZBIN="" ;;
   *) echo "unsupported architecture: $ARCH"; exit 1 ;;
 esac
-echo "[1/4] downloading viaduct ($B)..."
+echo "[1/5] downloading viaduct ($B)..."
 curl -fsSL -o viaduct "$BASE/bin/$B"
 chmod +x viaduct
-echo "[2/4] enrolling this device (single-use link)..."
+echo "[2/5] enrolling this device (single-use link)..."
 curl -fsSL -o node.json "$BASE/enroll?t=$TOKEN"
-echo "[3/4] writing configuration..."
+# Keep the direct relay address as fallback before the payload is destroyed.
+RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' node.json | head -1)"
+echo "[3/5] writing configuration..."
 ./viaduct node-init -config node.json -dir "$DIR"
 rm -f node.json
+if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
+  echo "[4/5] downloading the zrok access leg ($ZBIN)..."
+  if curl -fsSL -o zrok2 "$BASE/bin/$ZBIN"; then
+    chmod +x zrok2
+    cat > run-zrok.sh <<ZRLOOP
+#!/bin/sh
+cd "\$(dirname "\$0")"
+while true; do
+  ./zrok2 access private "$ZROK" --headless --bind "$DIAL" >> zrok.log 2>&1
+  sleep 3
+done
+ZRLOOP
+    chmod +x run-zrok.sh
+  else
+    echo "  zrok2 download failed; falling back to the direct relay address."
+    ZROK=""
+  fi
+fi
+if [ -z "$ZROK" ] || [ -z "$ZBIN" ]; then
+  # No zrok leg: point the agent straight at the relay (LAN/public deployments).
+  sed -i.bak "s#\"relay\": *\"[^\"]*\"#\"relay\": \"$RELAY_DIRECT\"#" agent.json && rm -f agent.json.bak
+fi
 cat > run-node.sh <<'LOOP'
 #!/bin/sh
 cd "$(dirname "$0")"
+if [ -f run-zrok.sh ]; then
+  nohup ./run-zrok.sh >/dev/null 2>&1 &
+fi
 while true; do
   ./viaduct agent -config agent.json >> node.log 2>&1
   sleep 5
@@ -250,32 +308,74 @@ done
 LOOP
 chmod +x run-node.sh
 pkill -f "viaduct agent -config" 2>/dev/null || true
-echo "[4/4] starting the node..."
+pkill -f "zrok2 access private" 2>/dev/null || true
+echo "[5/5] starting the node..."
 nohup ./run-node.sh >/dev/null 2>&1 &
-sleep 2
+sleep 3
 echo ""
 echo "NODE INSTALLED. Reopen Termux any time to keep it alive;"
 echo "install the Termux:Boot app for full autostart."
 echo "Queue status: $BASE/q"
 `
 
-// windowsScript installs a node on Windows. Rendered per-token.
+// windowsScript installs a node on Windows. Rendered per-token; includes the
+// zrok access leg and writes run-node.bat (autostart target) itself.
 const windowsScript = `@echo off
 rem Viaduct node installer - rendered per-token; treat as a secret.
 setlocal
 set "BASE=__VIADUCT_BASE__"
 set "TOKEN=__VIADUCT_TOKEN__"
+set "ZROK=__VIADUCT_ZROK__"
+set "DIAL=__VIADUCT_DIAL__"
 set "DIR=%LOCALAPPDATA%\ViaductNode"
 mkdir "%DIR%" 2>nul
 cd /d "%DIR%"
-echo [1/4] downloading viaduct...
+echo [1/5] downloading viaduct...
 curl -fsSL -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe" || goto :fail
-echo [2/4] enrolling this device (single-use link)...
+echo [2/5] enrolling this device (single-use link)...
 curl -fsSL -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
-echo [3/4] writing configuration...
+echo [3/5] writing configuration...
 viaduct.exe node-init -config node.json -dir "%DIR%" || goto :fail
 del node.json
-echo [4/4] installing autostart + starting...
+if not "%ZROK%"=="" (
+  echo [4/5] downloading the zrok access leg...
+  curl -fsSL -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
+  if errorlevel 1 (
+    echo   zrok2 download failed; using the direct relay address.
+    set "ZROK="
+  )
+)
+if "%ZROK%"=="" goto :writerunner
+> "%DIR%\run-zrok.bat" (
+  echo @echo off
+  echo :loop
+  echo "%DIR%\zrok2.exe" access private %ZROK% --headless --bind %DIAL% ^>^> "%DIR%\zrok.log" 2^>^&1
+  echo timeout /t 3 /nobreak ^>nul
+  echo goto loop
+)
+> "%DIR%\run-node.bat" (
+  echo @echo off
+  echo cd /d "%DIR%"
+  echo start "" /min cmd /c "%DIR%\run-zrok.bat"
+  echo :loop
+  echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
+  echo timeout /t 5 /nobreak ^>nul
+  echo goto loop
+)
+goto :startit
+:writerunner
+> "%DIR%\run-node.bat" (
+  echo @echo off
+  echo cd /d "%DIR%"
+  echo :loop
+  echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
+  echo timeout /t 5 /nobreak ^>nul
+  echo goto loop
+)
+:startit
+echo [5/5] installing autostart + starting...
+taskkill /f /im viaduct.exe >nul 2>&1
+taskkill /f /im zrok2.exe /fi "WINDOWTITLE eq Viaduct*" >nul 2>&1
 schtasks /Create /F /SC ONLOGON /TN "ViaductNode" /TR "\"%DIR%\run-node.bat\"" >nul 2>&1
 start "" /min cmd /c "%DIR%\run-node.bat"
 echo.

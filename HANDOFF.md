@@ -135,8 +135,58 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-11 afternoon — production deployment on zrok (LATEST)
+
+- **Production stack is UP and PROVEN end-to-end** (see RUNBOOK §0d):
+  - `run\production\` fixture; relay data 127.0.0.1:7443, health/wizard
+    127.0.0.1:18083; client 11090/18799; node zrok dial 17445.
+  - zrok public wizard share: `https://ehhgq9it3hx7.shares.zrok.io`
+    (URL also in `run\production\zrok-public.json`; changes if the share is
+    recreated — re-mint links after).
+  - zrok private share `viaduct-relay` resumed (tcpTunnel → 7443); nodes
+    connect account-free via their local `zrok2 access private`.
+  - 3 wizard links minted; token #1 used by sim node-1, #2 by sim node-2,
+    #3 UNUSED (revoke or use as needed) — links are secrets, do not commit.
+  - Live proof on 2026-12-11: enroll over the real public URL; node-1 joined
+    ACTIVE with full NodeInfo (hostname/os/arch/ips); node-2 queued standby;
+    HTTPS 200 through client → relay → zrok → node; dashboard one-click
+    switch promoted node-2; killing active node-2 auto-failed-over to
+    node-1 with client reconnects:0; soak untouched (509/510 ok, latest 63 ms).
+  - Dashboard (http://127.0.0.1:18799) now has the Egress-nodes panel:
+    Switch node button, per-row Make active, state chips, queue positions.
+- **zrok2 static builds** (CGO-free, patched sqlite shim) in
+  `run\zrok-build\` and served from the wizard `bin_dir`:
+  `zrok2-linux-arm64` (runs on stock Termux AND under WSL qemu — verified),
+  `zrok2-linux-amd64`, `zrok2-windows-amd64.exe`. Source with the two-file
+  sqlite patch: `run\zrok-build\_zrok2-src` (git-ignored; `_` prefix keeps
+  it out of `go build ./...`).
+- **Wiring fixes this turn**: relay + `enroll` CLI now pass
+  `zrok_share`/`zrok_dial` into the enroll service; `node-init` points the
+  agent at the zrok dial when configured; install scripts (a.sh/w.bat) run a
+  zrok access loop next to the agent, with direct-relay fallback for 32-bit
+  ARM; the scripts leak the share token ONLY to requests carrying a known
+  wizard token; `scripts/production-up.ps1` is the one-command bring-up
+  (PS 5.1 lessons baked in: no-BOM JSON writes — `Set-Content -Encoding
+  UTF8` BOMs break Go's JSON decoder; `curl.exe` instead of
+  `Invoke-WebRequest` — IWR hangs past `-TimeoutSec` on slow-drip bodies;
+  private-share start retries because the zrok controller sometimes times
+  out on first auth; stale-killer matches only this deployment's processes).
+- **Node switch feature** (from earlier today, all in this uncommitted tree):
+  TControl switch op, `repairPairing()` failover fix (live clients re-pair
+  after failover — relay tests prove it), dashboard switch API + UI,
+  client-side switch request without deadlocks.
+- **Soak status**: still running, 509/510 samples ok (the 1 known failure
+  2026-12-10T22:30:57Z), latest latency 63 ms; ends 2026-12-11T20:20:04Z.
+  Section 16 finishing work still pending for tonight.
+- Simulated friend nodes still running (node-1 active) under
+  `run\production\node-sim*`; the production client is running on 18799.
+  To stop the production stack: close the client and kill the
+  viaduct/zrok2 processes whose command lines mention `run\production` or
+  `viaduct-relay`.
+
 - **Virtual-hardware evidence:** `evidence\VIRTUAL_HARDWARE-20261210-230608.md`
   - `PASS - 14 passed, 0 skipped, 0 failed (of 14 checks)`
+
   - Artifacts: `run\vhw\20261210-230608\`
   - Browser screenshot: `run\vhw\20261210-230608\browser-screenshot.png` (13,818 bytes)
   - 8 MiB hash verified; 24 channels verified; SIGKILL, WAN outage, relay

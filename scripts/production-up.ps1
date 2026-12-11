@@ -1,0 +1,210 @@
+# Viaduct production bring-up (Windows host, zrok transport).
+#
+# One command that wires the full production topology:
+#
+#   friend devices --zrok(public)--> wizard UI --\
+#   friend nodes   --zrok(private tcpTunnel, share "viaduct-relay")--> relay
+#   your laptop    --127.0.0.1:7443--> relay  (client + dashboard local)
+#
+# Ports (all disjoint from the soak 17443/17444/18081/18082/19000/11080/18787
+# and the smoke rig 18443/18091/11081/18797/18181-18183):
+#   relay data      127.0.0.1:7443      (zrok private share target)
+#   relay health    127.0.0.1:18083     (wizard front; zrok public share target)
+#   node zrok dial  127.0.0.1:17445     (friend devices' local access bind)
+#   client socks    127.0.0.1:11090
+#   client dash     127.0.0.1:18799
+#
+# Idempotent: re-running reuses the fixture, the public share URL and the
+# running processes when healthy; it never touches WSL or the soak.
+#
+# Usage:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\production-up.ps1
+#   ... -SkipBuild          fast rerun with existing dist binaries
+#   ... -Links 5            mint five wizard links at the end
+param(
+    [string]$Zrok2Exe = "C:\Users\kkc36\viaduct-deploy\windows\zrok2.exe",
+    [string]$ZrokHome = "$env:USERPROFILE\.zrok2",
+    [string]$RelayShareToken = "viaduct-relay",
+    [string]$DialAddr = "127.0.0.1:17445",
+    [int]$Links = 3,
+    [switch]$SkipBuild
+)
+$ErrorActionPreference = 'Stop'
+$repo = Resolve-Path (Join-Path $PSScriptRoot "..")
+$prod = Join-Path $repo "run\production"
+$logs = Join-Path $prod "logs"
+$bin  = Join-Path $prod "bin"
+$dist = Join-Path $repo "dist"
+$exe  = Join-Path $dist "viaduct-windows-amd64.exe"
+
+function Note($msg) { Write-Output "[prod] $msg" }
+function Die($msg)  { throw "[prod] $msg" }
+# PS 5.1 Set-Content -Encoding UTF8 emits a BOM; Go's json decoder rejects it.
+function Write-NoBom($path, $text) { [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false))) }
+# PS 5.1 Invoke-WebRequest can hang past -TimeoutSec on slow-drip bodies; curl.exe honors -m strictly.
+function HttpBody($url, $timeoutSec) {
+    & curl.exe -s -m $timeoutSec $url 2>$null
+}
+function HttpOk($url, $expect, $timeoutSec) {
+    $b = HttpBody $url $timeoutSec
+    return ($LASTEXITCODE -eq 0 -and $b -and $b.Trim() -eq $expect)
+}
+
+if (-not (Test-Path $Zrok2Exe)) { Die "zrok2.exe not found at $Zrok2Exe" }
+if (-not (Test-Path (Join-Path $ZrokHome "environment.json"))) {
+    Die "zrok environment not enabled: $ZrokHome\environment.json missing (run: zrok2 enable <token>)"
+}
+
+# --- 0. stop stale production processes (only ones this script owns) ---------
+$stale = Get-CimInstance Win32_Process -Filter "Name='viaduct-windows-amd64.exe' OR Name='zrok2.exe' OR Name='python.exe'" |
+    Where-Object {
+        $_.CommandLine -like "*run\production*" -or
+        $_.CommandLine -like "*zrok-probe.py*" -or
+        $_.CommandLine -like "*share private*viaduct-relay*" -or
+        $_.CommandLine -like "*access private viaduct-relay*" -or
+        $_.CommandLine -like "*share public*18083*"
+    }
+foreach ($p in $stale) {
+    Note ("stopping stale pid " + $p.ProcessId)
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
+
+# --- 1. build ----------------------------------------------------------------
+if (-not $SkipBuild) {
+    Note "building dist binaries..."
+    & (Join-Path $PSScriptRoot "build.ps1") | Out-Null
+    Note "building node wizard binaries..."
+    & (Join-Path $PSScriptRoot "build-node-bins.ps1") -Out $bin | Out-Null
+}
+New-Item -ItemType Directory -Force -Path $bin, $logs | Out-Null
+# zrok2 statics for the wizard bin dir (built once by run\zrok-build).
+foreach ($z in @("zrok2-linux-arm64", "zrok2-linux-amd64", "zrok2-windows-amd64.exe")) {
+    $src = Join-Path $repo "run\zrok-build\$z"
+    $dst = Join-Path $bin $z
+    if ((Test-Path $src) -and -not (Test-Path $dst)) { Copy-Item $src $dst }
+}
+
+# --- 2. fixture ---------------------------------------------------------------
+if (-not (Test-Path (Join-Path $prod "relay.json"))) {
+    Note "generating production PKI fixture in run\production..."
+    & $exe init --relay-host 127.0.0.1 --out $prod --force `
+        --relay-listen 127.0.0.1:7443 --relay-health-listen 127.0.0.1:18083 `
+        --socks-listen 127.0.0.1:11090 --dashboard-listen 127.0.0.1:18799
+    if ($LASTEXITCODE -ne 0) { Die "viaduct init failed" }
+}
+$relayPath = Join-Path $prod "relay.json"
+$clientPath = Join-Path $prod "client.json"
+$relay = Get-Content $relayPath -Raw | ConvertFrom-Json
+if (-not $relay.enroll) { $relay | Add-Member -NotePropertyName enroll -NotePropertyValue ([pscustomobject]@{}) }
+$cli = Get-Content $clientPath -Raw | ConvertFrom-Json
+$relay.enroll | Add-Member -NotePropertyName base_url -NotePropertyValue "PENDING" -Force
+$relay.enroll | Add-Member -NotePropertyName relay_addr -NotePropertyValue "127.0.0.1:7443" -Force
+$relay.enroll | Add-Member -NotePropertyName zrok_share -NotePropertyValue $RelayShareToken -Force
+$relay.enroll | Add-Member -NotePropertyName zrok_dial -NotePropertyValue $DialAddr -Force
+$relay.enroll | Add-Member -NotePropertyName server_name -NotePropertyValue $cli.server_name -Force
+if (-not $relay.enroll.ca_cert) {
+    $caCert = (Get-ChildItem $prod -Filter "*.pem" | Where-Object { $_.Name -match "^ca[.-]" -and $_.Name -notmatch "key" } | Select-Object -First 1).FullName
+    $caKey  = (Get-ChildItem $prod | Where-Object { $_.Name -match "ca.*key" } | Select-Object -First 1).FullName
+    $relay.enroll | Add-Member -NotePropertyName ca_cert -NotePropertyValue $caCert -Force
+    $relay.enroll | Add-Member -NotePropertyName ca_key -NotePropertyValue $caKey -Force
+}
+$relay.enroll | Add-Member -NotePropertyName e2e_key -NotePropertyValue $cli.e2e_key -Force
+$relay.enroll | Add-Member -NotePropertyName bin_dir -NotePropertyValue $bin -Force
+$relay.enroll | Add-Member -NotePropertyName state_file -NotePropertyValue (Join-Path $prod "tokens.json") -Force
+$relay.enroll | Add-Member -NotePropertyName max_nodes -NotePropertyValue 12 -Force
+Write-NoBom $relayPath ($relay | ConvertTo-Json -Depth 8)
+
+# --- 3. public wizard share (stable across reruns while it stays up) ---------
+$pubFile = Join-Path $prod "zrok-public.json"
+$pubUrl = $null
+if (Test-Path $pubFile) {
+    $prev = Get-Content $pubFile -Raw | ConvertFrom-Json
+    if ($prev.url) {
+        # A live reuse requires OUR backend answer, not zrok's error page.
+        if (HttpOk "$($prev.url)/healthz" "ok" 20) {
+            $pubUrl = $prev.url; Note "reusing public wizard share: $pubUrl"
+        }
+    }
+}
+if (-not $pubUrl) {
+    Note "creating a fresh public wizard share (URL changes; old unused links die)..."
+    $env:ZROK_HOME = $ZrokHome
+    $pubLog = Join-Path $logs "zrok-public.log"
+    Start-Process -FilePath $Zrok2Exe -ArgumentList "share public --headless 127.0.0.1:18083" -WindowStyle Hidden `
+        -RedirectStandardOutput $pubLog -RedirectStandardError (Join-Path $logs "zrok-public.err.log")
+    $pubUrl = $null
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 2
+        if (Test-Path $pubLog) {
+            $logText = Get-Content $pubLog -Raw -ErrorAction SilentlyContinue
+            if ($logText) {
+                # v2 headless prints the endpoint hostname with or without scheme.
+                $m = [regex]::Match($logText, "https://[A-Za-z0-9.-]+")
+                if ($m.Success) { $pubUrl = $m.Value; break }
+                $m = [regex]::Match($logText, "[A-Za-z0-9-]+\.shares\.zrok\.io")
+                if ($m.Success) { $pubUrl = "https://" + $m.Value; break }
+            }
+        }
+    }
+    if (-not $pubUrl) { Die "zrok public share produced no URL; see $logs\zrok-public.err.log" }
+    Write-NoBom $pubFile (@{ url = $pubUrl; created_utc = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json)
+    Note "public wizard share: $pubUrl"
+}
+$relay.enroll | Add-Member -NotePropertyName base_url -NotePropertyValue $pubUrl -Force
+Write-NoBom $relayPath ($relay | ConvertTo-Json -Depth 8)
+
+# --- 4. relay + private share ------------------------------------------------
+Note "starting relay (data 127.0.0.1:7443, health 127.0.0.1:18083)..."
+Start-Process -FilePath $exe -ArgumentList "relay -config `"$relayPath`"" -WindowStyle Hidden `
+    -RedirectStandardOutput (Join-Path $logs "relay.log") -RedirectStandardError (Join-Path $logs "relay.err.log")
+
+# The zrok controller occasionally times out on first auth; retry the share.
+$privOk = $false
+for ($attempt = 1; $attempt -le 6; $attempt++) {
+    Note "starting zrok private share '$RelayShareToken' -> 127.0.0.1:7443 (attempt $attempt)..."
+    $privErr = Join-Path $logs "zrok-private.err.log"
+    Start-Process -FilePath $Zrok2Exe -ArgumentList "share private -s $RelayShareToken --headless 127.0.0.1:7443" -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logs "zrok-private.log") -RedirectStandardError $privErr
+    $gaveUp = $false
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Seconds 4
+        $errText = Get-Content $privErr -Raw -ErrorAction SilentlyContinue
+        if ($errText -and $errText -match "exit status|unable to create") { $gaveUp = $true; break }
+        $conn = Get-NetTCPConnection -LocalPort 7443 -State Listen -ErrorAction SilentlyContinue
+        if ($conn) { $privOk = $true; break }
+    }
+    if ($privOk) { break }
+    if (-not $gaveUp) { Start-Sleep -Seconds 10 } else { Start-Sleep -Seconds 8 }
+}
+if (-not $privOk) { Note "WARNING: private share did not confirm; the relay may still be reachable locally. Check $logs\zrok-private.err.log" }
+
+# --- 5b. public wizard gate (needs the relay up behind it) --------------------
+$pubUp = $false
+for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Seconds 3
+    if (HttpOk "$pubUrl/healthz" "ok" 12) { $pubUp = $true; break }
+}
+if (-not $pubUp) { Note "WARNING: wizard URL not confirming yet: $pubUrl (zrok frontends can lag); links still mint." }
+
+# --- 5. health gates -----------------------------------------------------------
+$ok = $false
+for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 2
+    if (HttpOk "http://127.0.0.1:18083/healthz" "ok" 5) { $ok = $true; break }
+}
+if (-not $ok) { Die "relay health never came up; see $logs\relay.err.log" }
+$zAlive = Get-Process zrok2 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Zrok2Exe }
+if (-not $zAlive) { Note "WARNING: no zrok2 share process visible; check $logs\zrok-private.err.log" }
+
+# --- 6. mint wizard links -------------------------------------------------------
+Note "minting $Links wizard links..."
+$linksOut = & $exe enroll -config $relayPath -n $Links | Out-String
+Write-Output ""
+Write-Output "================ VIADUCT PRODUCTION IS UP ================"
+Write-Output $linksOut
+Write-Output "Start your client (dashboard with node switching):"
+Write-Output "  $exe client -config `"$clientPath`""
+Write-Output "Dashboard: http://127.0.0.1:18799   SOCKS5: 127.0.0.1:11090"
+Write-Output "Queue status: $pubUrl/q"
+Write-Output "Logs: $logs"
+Write-Output "=========================================================="

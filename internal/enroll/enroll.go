@@ -58,12 +58,18 @@ type NodeConfig struct {
 	NodeID     string `json:"node_id"`
 	Relay      string `json:"relay"`
 	ServerName string `json:"server_name"`
-	CA         string `json:"ca"`
-	Cert       string `json:"cert"`
-	Key        string `json:"key"`
-	Token      string `json:"token"`
-	E2EKey     string `json:"e2e_key"`
-	Heartbeat  int    `json:"heartbeat_seconds,omitempty"`
+	// ZrokShare names a zrok private share the node consumes with
+	// `zrok2 access private <share>` (account-free) to reach the relay.
+	// Dial is the local address the access forwards to (e.g.
+	// 127.0.0.1:17445); when set, the agent dials Dial instead of Relay.
+	ZrokShare string `json:"zrok_share,omitempty"`
+	Dial      string `json:"dial,omitempty"`
+	CA        string `json:"ca"`
+	Cert      string `json:"cert"`
+	Key       string `json:"key"`
+	Token     string `json:"token"`
+	E2EKey    string `json:"e2e_key"`
+	Heartbeat int    `json:"heartbeat_seconds,omitempty"`
 }
 
 type store struct {
@@ -87,6 +93,8 @@ type Service struct {
 type EnrollOptions struct {
 	BaseURL    string
 	RelayAddr  string
+	ZrokShare  string
+	ZrokDial   string
 	ServerName string
 	CACertPath string
 	CAKeyPath  string
@@ -249,6 +257,12 @@ func (s *Service) List() []Entry {
 	return out
 }
 
+// ZrokInfo returns the private share token nodes consume and the local bind
+// the access forwarder listens on. Empty share means the zrok leg is off.
+func (s *Service) ZrokInfo() (share, dial string) {
+	return s.cfg.ZrokShare, s.cfg.ZrokDial
+}
+
 // Enroll exchanges a wizard token for a node's complete credential set.
 // Single-use, with an idempotent retry window (see RetryWindow).
 func (s *Service) Enroll(token string) (*NodeConfig, error) {
@@ -311,6 +325,8 @@ func (s *Service) Enroll(token string) (*NodeConfig, error) {
 	cfg := &NodeConfig{
 		NodeID:     node.ID,
 		Relay:      s.cfg.RelayAddr,
+		ZrokShare:  s.cfg.ZrokShare,
+		Dial:       s.cfg.ZrokDial,
 		ServerName: s.cfg.ServerName,
 		CA:         string(s.ca.CertPEM),
 		Cert:       string(leaf.CertPEM),
@@ -388,6 +404,8 @@ func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
 	return &NodeConfig{
 		NodeID:     node.ID,
 		Relay:      s.cfg.RelayAddr,
+		ZrokShare:  s.cfg.ZrokShare,
+		Dial:       s.cfg.ZrokDial,
 		ServerName: s.cfg.ServerName,
 		CA:         string(s.ca.CertPEM),
 		Cert:       string(leaf.CertPEM),

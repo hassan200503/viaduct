@@ -19,6 +19,8 @@ type nodePayload struct {
 	NodeID     string `json:"node_id"`
 	Relay      string `json:"relay"`
 	ServerName string `json:"server_name"`
+	ZrokShare  string `json:"zrok_share,omitempty"`
+	Dial       string `json:"dial,omitempty"`
 	CA         string `json:"ca"`
 	Cert       string `json:"cert"`
 	Key        string `json:"key"`
@@ -89,6 +91,12 @@ func runNodeInit(args []string) int {
 	if err := writeSecret(keyPath, []byte(np.Key)); err != nil {
 		return failNodeInit(err)
 	}
+	// When a zrok access leg is configured, the agent dials the LOCAL zrok
+	// access forwarder instead of the (unreachable) relay address.
+	agentRelay := np.Relay
+	if np.Dial != "" {
+		agentRelay = np.Dial
+	}
 	agentJSON := fmt.Sprintf(`{
   "role": "agent",
   "relay": %q,
@@ -100,7 +108,7 @@ func runNodeInit(args []string) int {
   "stats_listen": %q,
   "log_level": "info"
 }`,
-		np.Relay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey, *stats)
+		agentRelay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey, *stats)
 	agentPath := filepath.Join(*dir, "agent.json")
 	if err := writeSecret(agentPath, []byte(agentJSON)); err != nil {
 		return failNodeInit(err)
@@ -165,6 +173,8 @@ func runEnroll(args []string) int {
 		E2EKey:     cfg.Enroll.E2EKey,
 		StateFile:  cfg.Enroll.StateFile,
 		MaxNodes:   cfg.Enroll.MaxNodes,
+		ZrokShare:  cfg.Enroll.ZrokShare,
+		ZrokDial:   cfg.Enroll.ZrokDial,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "viaduct enroll: %v\n", err)

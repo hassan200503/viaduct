@@ -66,6 +66,7 @@ type peer struct {
 	server *Server
 	role   string
 	nodeID string
+	info   *proto.NodeInfo
 	conn   *tls.Conn
 	remote string
 	since  time.Time
@@ -111,6 +112,8 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 			StateFile:  cfg.Enroll.StateFile,
 			MaxNodes:   cfg.Enroll.MaxNodes,
 			Heartbeat:  heartbeat,
+			ZrokShare:  cfg.Enroll.ZrokShare,
+			ZrokDial:   cfg.Enroll.ZrokDial,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("relay: enroll service: %w", err)
@@ -387,7 +390,7 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
-	p := &peer{server: s, role: hello.Role, nodeID: nodeID, conn: tc, remote: remote, since: time.Now().UTC()}
+	p := &peer{server: s, role: hello.Role, nodeID: nodeID, info: hello.NodeInfo, conn: tc, remote: remote, since: time.Now().UTC()}
 	other, replaced, active := s.register(p)
 	if replaced != nil {
 		// Newest valid connection owns the slot it claimed. This is what
@@ -484,6 +487,7 @@ func (s *Server) drop(p *peer) {
 	var other *peer
 	wasConnected := false
 	notifyOther := false
+	promoted := false
 	if p.role == "agent" && p.nodeID != "" {
 		if s.agent == p {
 			// The active node went offline: promote the first standby so the
@@ -493,7 +497,8 @@ func (s *Server) drop(p *peer) {
 			wasConnected = true
 			notifyOther = true
 			s.paired = false
-			if len(s.standbys) > 0 {
+			promoted = len(s.standbys) > 0
+			if promoted {
 				next := s.standbys[0]
 				s.standbys = s.standbys[1:]
 				s.agent = next
@@ -548,6 +553,104 @@ func (s *Server) drop(p *peer) {
 			other.close()
 		}
 	}
+	if promoted {
+		// A standby took the active slot while the client may still be
+		// connected. Re-establish pairing so the client re-negotiates its
+		// end-to-end session with the promoted node instead of hanging on a
+		// dead pairing until its own link drops.
+		s.repairPairing()
+	}
+}
+
+// repairPairing re-establishes pairing between the current active agent and
+// client when both are authenticated and ready. It is used after automatic
+// failover and after an operator-forced node switch: both sides receive
+// PEER_READY, which makes the client restart its end-to-end session with the
+// (new) active node.
+func (s *Server) repairPairing() {
+	s.mu.Lock()
+	agent, client := s.agent, s.client
+	ok := agent != nil && client != nil && agent.ready.Load() && client.ready.Load()
+	s.paired = ok
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.log.Info("pairing established", "agent", agent.remote, "client", client.remote)
+	if err := client.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "agent"}); err != nil {
+		client.close()
+	}
+	if err := agent.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "client"}); err != nil {
+		agent.close()
+	}
+}
+
+// forceSwitch moves the active slot to a standby now (operator action from
+// the client dashboard). An empty target selects the MOST RECENTLY connected
+// standby; otherwise the named node is promoted. The previously active node's
+// connection is closed; its serve loop's drop() call becomes a no-op because
+// the slot already changed hands.
+func (s *Server) forceSwitch(target string) (newActive, code, message string) {
+	s.mu.Lock()
+	old := s.agent
+	var chosen *peer
+	if target == "" {
+		if len(s.standbys) == 0 {
+			s.mu.Unlock()
+			return "", "no_standby", "no standby node is online; nothing to switch to"
+		}
+		chosen = s.standbys[len(s.standbys)-1] // most recently queued
+		s.standbys = s.standbys[:len(s.standbys)-1]
+	} else {
+		if old != nil && old.nodeID == target {
+			s.mu.Unlock()
+			return target, "", ""
+		}
+		for i, sp := range s.standbys {
+			if sp.nodeID == target {
+				chosen = sp
+				s.standbys = append(s.standbys[:i], s.standbys[i+1:]...)
+				break
+			}
+		}
+		if chosen == nil {
+			s.mu.Unlock()
+			return "", "unknown_node", "no online standby with that node id"
+		}
+	}
+	s.agent = chosen
+	s.agentStats = nil
+	client := s.client
+	s.mu.Unlock()
+
+	s.log.Info("node switch requested", "from", nodeIDOf(old), "to", chosen.nodeID,
+		"queue_len", len(s.standbys))
+	if old != nil {
+		old.close()
+	}
+	if client != nil && client.ready.Load() {
+		// Reset the client's end-to-end session before re-pairing so stale
+		// frames from the previous node cannot fail decryption.
+		if err := client.sendJSON(proto.TPeerLost, proto.PeerLost{Role: "agent"}); err != nil {
+			client.close()
+		}
+	}
+	s.repairPairing()
+	return chosen.nodeID, "", ""
+}
+
+func nodeIDOf(p *peer) string {
+	if p == nil {
+		return ""
+	}
+	return p.nodeID
+}
+
+// activeNodeID reports the current active node's id ("" when none).
+func (s *Server) activeNodeID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return nodeIDOf(s.agent)
 }
 
 func (s *Server) handle(p *peer, f proto.Frame) error {
@@ -578,6 +681,19 @@ func (s *Server) handle(p *peer, f proto.Frame) error {
 			s.agentStats = &st
 		}
 		s.mu.Unlock()
+		return nil
+	case proto.TControl:
+		if p.role != "client" {
+			return errors.New("CONTROL from agent")
+		}
+		if f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxControlLen {
+			return errors.New("invalid CONTROL frame")
+		}
+		var req proto.Control
+		if err := proto.Unmarshal(f.Payload, &req); err != nil {
+			return err
+		}
+		s.handleControl(p, req)
 		return nil
 	case proto.THello, proto.TAuthChallenge, proto.TAuthResponse, proto.TAuthOK, proto.TAuthErr:
 		return errors.New("authentication frame after authentication")
@@ -673,6 +789,34 @@ func (s *Server) sendAuthError(tc *tls.Conn, code, message string) {
 	s.log.Debug("authentication rejected", "code", code)
 }
 
+// handleControl serves one operator request from the client and replies with
+// a CONTROL frame. A reply is always sent, even on failure, so the dashboard
+// can show a real error instead of waiting for a timeout.
+func (s *Server) handleControl(p *peer, req proto.Control) {
+	reply := proto.ControlReply{Op: req.Op}
+	switch req.Op {
+	case "switch_node":
+		before := s.activeNodeID()
+		active, code, message := s.forceSwitch(req.NodeID)
+		reply.OK = code == ""
+		reply.Code = code
+		reply.Message = message
+		reply.ActiveNodeID = active
+		reply.ActiveBefore = before
+		s.mu.Lock()
+		reply.QueueLen = len(s.standbys)
+		s.mu.Unlock()
+	default:
+		reply.OK = false
+		reply.Code = "unknown_op"
+		reply.Message = "unsupported control op"
+	}
+	if err := p.sendJSON(proto.TControl, reply); err != nil {
+		s.log.Debug("control reply failed; closing client", "err", err)
+		p.close()
+	}
+}
+
 func (s *Server) snapshot() status.RelayStatus {
 	s.mu.Lock()
 	var agentSince, clientSince *time.Time
@@ -693,13 +837,11 @@ func (s *Server) snapshot() status.RelayStatus {
 	var nodes []status.NodeState
 	if s.agent != nil && s.agent.nodeID != "" {
 		t := s.agent.since
-		nodes = append(nodes, status.NodeState{ID: s.agent.nodeID, State: "active", Since: &t})
+		nodes = append(nodes, nodeState(s.agent, "active", 0, &t))
 	}
 	for i, sp := range s.standbys {
 		t := sp.since
-		nodes = append(nodes, status.NodeState{
-			ID: sp.nodeID, State: "standby", Since: &t, QueuePosition: i + 1,
-		})
+		nodes = append(nodes, nodeState(sp, "standby", i+1, &t))
 	}
 	s.mu.Unlock()
 	return status.RelayStatus{
@@ -716,6 +858,20 @@ func (s *Server) snapshot() status.RelayStatus {
 		Nodes:              nodes,
 		GeneratedAt:        time.Now().UTC(),
 	}
+}
+
+// nodeState builds the status view of one peer, including its optional
+// self-reported platform info.
+func nodeState(p *peer, state string, pos int, since *time.Time) status.NodeState {
+	ns := status.NodeState{ID: p.nodeID, State: state, Since: since, QueuePosition: pos}
+	if p.info != nil {
+		ns.Hostname = p.info.Hostname
+		ns.OS = p.info.OS
+		ns.Arch = p.info.Arch
+		ns.Version = p.info.Version
+		ns.IPs = p.info.IPs
+	}
+	return ns
 }
 
 func (s *Server) healthHandler() http.Handler {

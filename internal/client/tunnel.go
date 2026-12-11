@@ -71,6 +71,10 @@ type tunnel struct {
 
 	stopOnce sync.Once
 	done     chan struct{}
+
+	// Operator control (node switch): one outstanding request at a time.
+	ctrlMu    sync.Mutex
+	ctrlReply chan *proto.ControlReply
 }
 
 func newTunnel(parent context.Context, c *Client, conn linkConn, hb time.Duration) *tunnel {
@@ -160,6 +164,8 @@ func (t *tunnel) handle(f proto.Frame) error {
 		return t.onSessionAck(f)
 	case proto.TStatus:
 		return t.onStatus(f)
+	case proto.TControl:
+		return t.onControl(f)
 	case proto.THello, proto.TAuthChallenge, proto.TAuthResponse, proto.TAuthOK, proto.TAuthErr,
 		proto.TSessionInit, proto.TAgentStats, proto.TShutdown:
 		return fmt.Errorf("client: unexpected control frame %s", f.Type)
@@ -207,6 +213,60 @@ func (t *tunnel) onStatus(f proto.Frame) error {
 	}
 	t.c.setRelayStatus(&st)
 	return nil
+}
+
+func (t *tunnel) onControl(f proto.Frame) error {
+	if f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxControlLen {
+		return errors.New("client: invalid CONTROL")
+	}
+	var reply proto.ControlReply
+	if err := proto.Unmarshal(f.Payload, &reply); err != nil {
+		return err
+	}
+	t.ctrlMu.Lock()
+	ch := t.ctrlReply
+	t.ctrlMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- &reply:
+		default:
+		}
+	}
+	return nil
+}
+
+// requestControl sends one operator CONTROL request and waits for the relay's
+// reply. Only one request may be outstanding; concurrent callers serialize.
+// The registry mutex is held only to install/replace the reply channel — the
+// wait itself must NOT hold it, or onControl (the reply deliverer, running on
+// the tunnel reader goroutine) would deadlock until the timeout.
+func (t *tunnel) requestControl(req proto.Control, timeout time.Duration) (*proto.ControlReply, error) {
+	t.ctrlMu.Lock()
+	if t.closed.Load() {
+		t.ctrlMu.Unlock()
+		return nil, errTunnelClosed
+	}
+	ch := make(chan *proto.ControlReply, 1)
+	t.ctrlReply = ch
+	t.ctrlMu.Unlock()
+	defer func() {
+		t.ctrlMu.Lock()
+		t.ctrlReply = nil
+		t.ctrlMu.Unlock()
+	}()
+	if err := t.sendPlain(proto.TControl, proto.Marshal(req)); err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case reply := <-ch:
+		return reply, nil
+	case <-timer.C:
+		return nil, errors.New("client: control request timed out")
+	case <-t.done:
+		return nil, errTunnelClosed
+	}
 }
 
 func (t *tunnel) onPeerReady(f proto.Frame) error {

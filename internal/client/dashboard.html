@@ -303,6 +303,42 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
   }
+  .nodes-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .nodes-table th {
+    text-align: left; font-family: var(--mono); font-size: 10px; letter-spacing: 0.16em;
+    text-transform: uppercase; color: var(--faint); font-weight: 500;
+    padding: 6px 10px; border-bottom: 1px solid var(--line);
+  }
+  .nodes-table td { padding: 9px 10px; border-bottom: 1px solid rgba(148, 226, 240, 0.06); vertical-align: middle; }
+  .nodes-table tr:last-child td { border-bottom: none; }
+  .nodes-table tr.active-row td { background: rgba(94, 234, 212, 0.05); }
+  .node-id { font-family: var(--mono); color: var(--text); }
+  .node-state {
+    display: inline-block; font-family: var(--mono); font-size: 10px; letter-spacing: 0.12em;
+    text-transform: uppercase; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-strong);
+  }
+  .node-state.active { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.08); }
+  .node-state.standby { color: var(--muted); }
+  .node-platform { color: var(--muted); font-size: 12px; }
+  .node-platform .chip { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+  .node-ips { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  button.switch {
+    appearance: none; cursor: pointer;
+    border: 1px solid var(--line-strong); border-radius: 9px;
+    background: rgba(94, 234, 212, 0.07); color: var(--accent);
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase;
+    padding: 5px 11px; transition: background 0.15s, border-color 0.15s;
+  }
+  button.switch:hover { background: rgba(94, 234, 212, 0.16); border-color: rgba(94, 234, 212, 0.5); }
+  button.switch:disabled { opacity: 0.45; cursor: wait; }
+  button.switch.primary {
+    background: rgba(94, 234, 212, 0.14); border-color: rgba(94, 234, 212, 0.45);
+    color: var(--accent); font-size: 12px; padding: 10px 18px;
+  }
+  button.switch.primary:hover { background: rgba(94, 234, 212, 0.24); }
+  .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+  .switch-hint { color: var(--faint); font-size: 12px; max-width: 46ch; }
+  .nodes-empty { color: var(--faint); font-size: 12.5px; padding: 10px 2px; }
 </style>
 </head>
 <body>
@@ -426,6 +462,19 @@
       <div class="label"><span>Client uptime</span></div>
       <div class="value" id="uptime">0s</div>
       <div class="foot" id="clientSince">—</div>
+    </article>
+  </section>
+
+  <section class="grid" aria-label="Egress nodes" style="margin-bottom:16px">
+    <article class="card">
+      <div class="label"><span>Egress nodes</span><span id="nodeQueue">queue 0</span></div>
+      <div class="switch-row">
+        <span class="switch-hint">Move the connection to the most recently connected online node. Your traffic re-routes automatically; open streams restart on the new node.</span>
+        <button class="switch primary" id="switchBtn" type="button">Switch node</button>
+      </div>
+      <div id="nodesWrap">
+        <div class="nodes-empty" id="nodesEmpty">no enrolled nodes are connected to the relay</div>
+      </div>
     </article>
   </section>
 
@@ -708,10 +757,95 @@
     renderAgent(d);
     renderSession(d);
     renderChart(d);
+    renderNodes(d);
     renderEvents(d);
     renderError(d);
     setText("version", d.version || "—");
   }
+
+  var switching = false;
+  function renderNodes(d) {
+    var relay = d.relay || null;
+    var nodes = (relay && relay.nodes) ? relay.nodes : [];
+    setText("nodeQueue", "queue " + nodes.filter(function (n) { return n.state === "standby"; }).length);
+    var wrap = $("nodesWrap");
+    if (!nodes.length) {
+      wrap.innerHTML = '<div class="nodes-empty" id="nodesEmpty">no enrolled nodes are connected to the relay</div>';
+      $("switchBtn").disabled = true;
+      return;
+    }
+    var rows = nodes.map(function (n) {
+      var platform = [n.os, n.arch].filter(Boolean).join("/");
+      var host = n.hostname || "unknown host";
+      var ips = (n.ips && n.ips.length) ? n.ips.join(", ") : "no reported address";
+      var since = n.since ? ago(n.since) : "—";
+      var state = n.state === "active"
+        ? '<span class="node-state active">active</span>'
+        : '<span class="node-state standby">standby #' + (n.queue_position || "?") + '</span>';
+      var action = n.state === "active"
+        ? '<span class="node-ips">in use</span>'
+        : '<button class="switch" type="button" data-node="' + esc(n.id) + '">Make active</button>';
+      return '<tr class="' + (n.state === "active" ? "active-row" : "") + '">'
+        + '<td class="node-id">' + esc(n.id) + '</td>'
+        + '<td>' + state + '</td>'
+        + '<td class="node-platform">' + esc(host) + (platform ? ' <span class="chip">' + esc(platform) + '</span>' : '') + '</td>'
+        + '<td class="node-ips">' + esc(ips) + '</td>'
+        + '<td class="node-ips">' + esc(since) + '</td>'
+        + '<td style="text-align:right">' + action + '</td>'
+        + '</tr>';
+    });
+    wrap.innerHTML = '<table class="nodes-table"><thead><tr>'
+      + '<th>Node</th><th>State</th><th>Host</th><th>Addresses</th><th>Online</th><th></th>'
+      + '</tr></thead><tbody>' + rows.join("") + '</tbody></table>';
+    Array.prototype.forEach.call(wrap.querySelectorAll("button.switch[data-node]"), function (b) {
+      b.addEventListener("click", function () { switchNode(b.getAttribute("data-node"), b); });
+    });
+    $("switchBtn").disabled = switching;
+  }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function showToast(msg) {
+    var toast = $("toast");
+    toast.textContent = msg;
+    toast.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(function () { toast.classList.remove("show"); }, 2600);
+  }
+  async function switchNode(nodeID, btn) {
+    if (switching) return;
+    switching = true;
+    if (btn) btn.disabled = true;
+    var label = $("switchBtn");
+    var wasDisabled = label.disabled;
+    label.disabled = true;
+    try {
+      var res = await fetch("/api/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ node: nodeID || "" }),
+        cache: "no-store"
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (res.ok && data.ok) {
+        showToast(data.active_node_id
+          ? "switched to " + data.active_node_id
+          : "already active");
+        await refresh();
+      } else {
+        showToast("switch failed: " + (data.message || data.code || ("HTTP " + res.status)));
+      }
+    } catch (err) {
+      showToast("switch failed: " + err);
+    } finally {
+      switching = false;
+      if (btn) btn.disabled = false;
+      label.disabled = wasDisabled;
+    }
+  }
+  $("switchBtn").addEventListener("click", function () { switchNode("", $("switchBtn")); });
 
   async function refresh() {
     try {

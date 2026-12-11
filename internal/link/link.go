@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 
 	"github.com/hassan200503/viaduct/internal/auth"
 	"github.com/hassan200503/viaduct/internal/proto"
+	"github.com/hassan200503/viaduct/internal/version"
 )
 
 const (
@@ -90,7 +93,7 @@ func authenticate(tc *tls.Conn, role string, token []byte, nodeID string) (AuthI
 	if err != nil {
 		return AuthInfo{}, err
 	}
-	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce), NodeID: nodeID}
+	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce), NodeID: nodeID, NodeInfo: selfInfo()}
 	if err := proto.WriteFrame(tc, proto.Frame{
 		Version: proto.Version, Type: proto.THello, Payload: proto.Marshal(hello),
 	}); err != nil {
@@ -202,3 +205,29 @@ func (c *Conn) SendJSON(typ proto.Type, channel uint32, v any) error {
 
 // Close closes the underlying TLS connection.
 func (c *Conn) Close() error { return c.conn.Close() }
+
+// selfInfo builds the peer's advisory self-report carried in Hello. Failure
+// to collect any field is fine: the info is dashboard-only, never load-bearing.
+func selfInfo() *proto.NodeInfo {
+	ni := &proto.NodeInfo{
+		OS:      runtime.GOOS,
+		Arch:    runtime.GOARCH,
+		Version: version.Version,
+	}
+	if h, err := os.Hostname(); err == nil {
+		ni.Hostname = h
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			ni.IPs = append(ni.IPs, ipn.IP.String())
+			if len(ni.IPs) >= 6 {
+				break
+			}
+		}
+	}
+	return ni
+}

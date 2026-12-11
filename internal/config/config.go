@@ -39,14 +39,16 @@ type RelayConfig struct {
 // additional agent nodes with queueing and automatic failover. All fields
 // are required when the section is present.
 type EnrollConfig struct {
-	BaseURL    string `json:"base_url"`    // public HTTPS base for wizard links (e.g. zrok endpoint)
-	RelayAddr  string `json:"relay_addr"`  // public host:port agents dial for the data plane
-	ServerName string `json:"server_name"` // TLS server name agents verify
-	CACert     string `json:"ca_cert"`     // CA certificate PEM (leaf signing)
-	CAKey      string `json:"ca_key"`      // CA private key PEM
-	E2EKey     string `json:"e2e_key"`     // shared E2E key handed to nodes (base64url)
-	BinDir     string `json:"bin_dir"`     // directory of downloadable node binaries
-	StateFile  string `json:"state_file"`  // token/node store (JSON), e.g. run/wizard/tokens.json
+	BaseURL    string `json:"base_url"`             // public HTTPS base for wizard links (e.g. zrok endpoint)
+	RelayAddr  string `json:"relay_addr"`           // public host:port agents dial for the data plane
+	ZrokShare  string `json:"zrok_share,omitempty"` // private share nodes consume account-free
+	ZrokDial   string `json:"zrok_dial,omitempty"`  // local bind the node's zrok access forwards to
+	ServerName string `json:"server_name"`          // TLS server name agents verify
+	CACert     string `json:"ca_cert"`              // CA certificate PEM (leaf signing)
+	CAKey      string `json:"ca_key"`               // CA private key PEM
+	E2EKey     string `json:"e2e_key"`              // shared E2E key handed to nodes (base64url)
+	BinDir     string `json:"bin_dir"`              // directory of downloadable node binaries
+	StateFile  string `json:"state_file"`           // token/node store (JSON), e.g. run/wizard/tokens.json
 	MaxNodes   int    `json:"max_nodes,omitempty"`
 }
 

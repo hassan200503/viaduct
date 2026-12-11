@@ -44,6 +44,12 @@ type NodeState struct {
 	State         string     `json:"state"` // "active" or "standby"
 	Since         *time.Time `json:"since,omitempty"`
 	QueuePosition int        `json:"queue_position,omitempty"`
+	// Self-reported platform info (advisory, dashboard-only).
+	Hostname string   `json:"hostname,omitempty"`
+	OS       string   `json:"os,omitempty"`
+	Arch     string   `json:"arch,omitempty"`
+	Version  string   `json:"version,omitempty"`
+	IPs      []string `json:"ips,omitempty"`
 }
 
 // RelayStatus is the relay's view of the world. It is safe to expose on the

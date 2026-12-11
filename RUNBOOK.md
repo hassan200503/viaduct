@@ -151,6 +151,73 @@ compatibility (`internal/relay/relay_test.go`).
 
 ---
 
+## 0d. Production deployment on zrok (one command, no VPS)
+
+`scripts\production-up.ps1` brings up the full production topology on the
+laptop with zero paid infrastructure. It is idempotent, soak-safe (its ports
+7443/18083/17445/11090/18799 are disjoint from the soak and smoke rigs), and
+never touches WSL.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\production-up.ps1
+# fast rerun with existing binaries:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\production-up.ps1 -SkipBuild
+```
+
+Topology it wires:
+
+```text
+friend devices  --zrok public HTTPS-->  wizard page (enroll, scripts, bins)
+friend nodes    --local zrok2 access--> zrok private share "viaduct-relay"
+                                            | (account-free on the node side)
+                                            v
+                relay data 127.0.0.1:7443  <- your client dials directly
+                relay health/wizard 127.0.0.1:18083 (zrok public share target)
+                node zrok dial 127.0.0.1:17445
+                client socks 11090 / dashboard 18799
+```
+
+What one run does: builds dist + wizard binaries (including the static
+`zrok2` builds in `run\zrok-build`, copied into the wizard `bin_dir`);
+generates `run\production` (PKI, relay/client configs); starts the zrok
+public share for the wizard and saves its URL in
+`run\production\zrok-public.json` (reused while `…/healthz` answers `ok`);
+writes the `enroll` section (base_url, relay_addr, zrok_share, zrok_dial,
+CA, E2E key, state file, max_nodes); starts the relay and resumes the
+reserved private share `viaduct-relay` (with retries — the zrok controller
+occasionally times out on first auth); gates on local and public health;
+mints wizard links and prints them.
+
+Operations:
+
+- Client: `dist\viaduct-windows-amd64.exe client -config run\production\client.json`
+  (SOCKS5 127.0.0.1:11090, dashboard http://127.0.0.1:18799 with the node
+  switch button and the live nodes table).
+- Queue: `https://<public-url>/q`; relay: `curl http://127.0.0.1:18083/status`.
+- Links: `dist\viaduct-windows-amd64.exe enroll -config run\production\relay.json -list | -revoke <id>`.
+- Stop everything: close the client and kill the `viaduct`/`zrok2` processes
+  whose command lines contain `run\production` or `viaduct-relay` (the
+  script's step 0 does exactly this on the next run).
+
+Honest limits of this deployment: the public wizard URL changes when the
+public share is recreated (links minted before that stop resolving; mint
+links right after `production-up`); the relay and shares live on your laptop,
+so the tunnel is up only while it is; `/status` on the health listener is
+reachable through the public URL — acceptable for personal use (random
+subdomain, no secrets beyond node hostnames), revisit before sharing widely.
+The zrok private share token is baked into install scripts only when the
+request carries a known wizard token (anonymous fetches get a zrok-free
+fallback script).
+
+Verified end-to-end on 2026-12-11 with simulated friend nodes
+(`run\production\node-sim*`): enroll over the real public URL, node
+connection through the private share, HTTPS 200 through
+client -> relay -> zrok -> node, one-click switch (active_before=node-1 ->
+active=node-2), and auto-failover on killing the active node (client
+reconnects: 0, traffic restored).
+
+---
+
 ## 1. What automation already proves (and what it cannot)
 
 Proven in this repository by automated tests (CI and local, `go test -race`):

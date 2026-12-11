@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,10 +20,14 @@ import (
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/enroll"
 	"github.com/hassan200503/viaduct/internal/link"
+	"github.com/hassan200503/viaduct/internal/proto"
 	"github.com/hassan200503/viaduct/internal/status"
 )
 
 func discardLogger() *slog.Logger {
+	if os.Getenv("VIADUCT_TEST_LOGS") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
@@ -156,6 +161,9 @@ func startRelay(t *testing.T, withEnroll bool) *fixture {
 }
 
 // dialAgent connects an enrolled node, retrying until the listener is up.
+// Like a real node's heartbeat, the connection is proven alive with a
+// PING/PONG round trip before it is returned; a socket that dies instantly
+// (observed rarely on Windows loopback under rapid reruns) is retried.
 func dialAgent(t *testing.T, f *fixture, cfg *enroll.NodeConfig, files tlsFiles) *link.Conn {
 	t.Helper()
 	tlsCfg, err := certgen.ClientTLSConfig(files.cert, files.key, files.ca, "localhost")
@@ -166,12 +174,91 @@ func dialAgent(t *testing.T, f *fixture, cfg *enroll.NodeConfig, files tlsFiles)
 	for {
 		lnk, _, err := link.DialNode(context.Background(), tlsCfg, f.relayAddr, "agent", nodeTokenBytes(t, cfg), cfg.NodeID)
 		if err == nil {
-			return lnk
+			if pingAlive(t, lnk) {
+				return lnk
+			}
+			lnk.Close()
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("agent dial: %v", err)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// pingAlive proves a link works with one PING/PONG exchange.
+func pingAlive(t *testing.T, lnk *link.Conn) bool {
+	t.Helper()
+	if err := lnk.Send(proto.Frame{Version: proto.Version, Type: proto.TPing, Channel: proto.ChannelControl}); err != nil {
+		return false
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if time.Now().After(deadline) {
+			return false
+		}
+		frm, err := lnk.Read()
+		if err != nil {
+			return false
+		}
+		if frm.Type == proto.TPong {
+			return true
+		}
+	}
+}
+
+// nodeKeeper mimics a production node: it dials the relay and redials forever
+// (backoff 100 ms) until stopped, so a Windows-loopback socket flap in the
+// test process self-heals exactly as it would for a real device.
+type nodeKeeper struct {
+	cfg     *enroll.NodeConfig
+	files   tlsFiles
+	f       *fixture
+	stop    chan struct{}
+	current atomic.Pointer[link.Conn]
+}
+
+func startNodeKeeper(t *testing.T, f *fixture, cfg *enroll.NodeConfig, files tlsFiles) *nodeKeeper {
+	k := &nodeKeeper{cfg: cfg, files: files, f: f, stop: make(chan struct{})}
+	go k.loop(t)
+	// Wait for the node to be registered.
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		for _, n := range s.Nodes {
+			if n.ID == cfg.NodeID {
+				return true
+			}
+		}
+		return false
+	})
+	return k
+}
+
+func (k *nodeKeeper) loop(t *testing.T) {
+	for {
+		select {
+		case <-k.stop:
+			return
+		default:
+		}
+		lnk := dialAgent(t, k.f, k.cfg, k.files)
+		k.current.Store(lnk)
+		for {
+			if _, err := lnk.Read(); err != nil {
+				break
+			}
+		}
+		select {
+		case <-k.stop:
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (k *nodeKeeper) close() {
+	close(k.stop)
+	if c := k.current.Load(); c != nil {
+		c.Close()
 	}
 }
 
@@ -352,5 +439,165 @@ func TestClientWithNodeIDRejected(t *testing.T) {
 	_, _, err = link.DialNode(context.Background(), tlsCfg, f.relayAddr, "client", f.clientTok, "node-1")
 	if err == nil {
 		t.Fatal("client with node id must be rejected")
+	}
+}
+
+// TestFailoverReestablishesPairingWithLiveClient pins the live-client failover
+// contract: when the active node dies, the promoted standby and the connected
+// client are re-paired immediately (PEER_READY both ways) — the tunnel must
+// NOT wait for the client to re-dial its relay link.
+func TestFailoverReestablishesPairingWithLiveClient(t *testing.T) {
+	f := startRelay(t, true)
+
+	tokens, err := f.svc.Mint(2)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg1, files1 := f.enrollNode(t, tokens[0])
+	cfg2, files2 := f.enrollNode(t, tokens[1])
+
+	agent1 := dialAgent(t, f, cfg1, files1)
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 1 && s.Nodes[0].State == "active"
+	})
+	// Node 2 waits in the standby queue while the client is already paired
+	// to node 1 — the exact live-client configuration the dashboard runs in.
+	agent2 := dialAgent(t, f, cfg2, files2)
+	defer agent2.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 2 && s.Nodes[1].State == "standby"
+	})
+	client := dialClient(t, f)
+	defer client.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool { return s.Paired })
+
+	// Client must see PEER_READY arrive again after the failover.
+	ready := make(chan struct{}, 4)
+	go func() {
+		for i := 0; i < 32; i++ {
+			frm, err := client.Read()
+			if err != nil {
+				return
+			}
+			if frm.Type == proto.TPeerReady {
+				ready <- struct{}{}
+				return
+			}
+		}
+	}()
+
+	_ = agent1.Close()
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not receive PEER_READY after automatic failover")
+	}
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return s.Paired && len(s.Nodes) == 1 && s.Nodes[0].ID == "node-2" && s.Nodes[0].State == "active"
+	})
+}
+
+// TestForceSwitchMostRecent pins the dashboard switch semantics: CONTROL
+// switch_node with an empty target promotes the MOST RECENTLY connected
+// standby, closes the old active node, and re-pairs the live client.
+func TestForceSwitchMostRecent(t *testing.T) {
+	f := startRelay(t, true)
+
+	tokens, err := f.svc.Mint(3)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	keepers := make([]*nodeKeeper, 3)
+	for i := 0; i < 3; i++ {
+		cfg, files := f.enrollNode(t, tokens[i])
+		keepers[i] = startNodeKeeper(t, f, cfg, files)
+	}
+	// node-1 dialed first: it must be the active head of the registry.
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 3 && s.Nodes[0].ID == "node-1" && s.Nodes[0].State == "active" &&
+			hasStandby(s, "node-2", 1) && hasStandby(s, "node-3", 2)
+	})
+
+	client := dialClient(t, f)
+	defer client.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool { return s.Paired })
+
+	// Operator switch: empty target = most recent standby (node-3).
+	reply := controlSwitch(t, client, "")
+	if !reply.OK || reply.ActiveNodeID != "node-3" {
+		t.Fatalf("switch reply: ok=%v active=%q code=%q msg=%q",
+			reply.OK, reply.ActiveNodeID, reply.Code, reply.Message)
+	}
+	// The demoted node's connection is CLOSED by the switch; its keeper
+	// redials and re-queues it, while the client stays paired to node-3.
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return s.Paired && isActive(s, "node-3") && hasStandby(s, "node-2", 1)
+	})
+
+	// A named target works too: switch back to node-2 by id.
+	reply = controlSwitch(t, client, "node-2")
+	if !reply.OK || reply.ActiveNodeID != "node-2" {
+		t.Fatalf("named switch reply: ok=%v active=%q code=%q msg=%q",
+			reply.OK, reply.ActiveNodeID, reply.Code, reply.Message)
+	}
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return s.Paired && isActive(s, "node-2")
+	})
+
+	// Unknown node id -> error reply, state unchanged.
+	reply = controlSwitch(t, client, "node-99")
+	if reply.OK || reply.Code != "unknown_node" {
+		t.Fatalf("unknown node: ok=%v code=%q", reply.OK, reply.Code)
+	}
+
+	st := f.status(t)
+	if !st.AgentConnected || !isActive(st, "node-2") {
+		t.Fatalf("unexpected final registry: %+v", st.Nodes)
+	}
+	for _, k := range keepers {
+		k.close()
+	}
+}
+
+func isActive(s status.RelayStatus, id string) bool {
+	return len(s.Nodes) > 0 && s.Nodes[0].ID == id && s.Nodes[0].State == "active"
+}
+
+func hasStandby(s status.RelayStatus, id string, pos int) bool {
+	for _, n := range s.Nodes {
+		if n.ID == id && n.State == "standby" && n.QueuePosition == pos {
+			return true
+		}
+	}
+	return false
+}
+
+// controlSwitch sends a CONTROL switch_node request and reads the reply,
+// skipping interim PEER_READY/STATUS frames.
+func controlSwitch(t *testing.T, conn *link.Conn, nodeID string) proto.ControlReply {
+	t.Helper()
+	if err := conn.Send(proto.Frame{
+		Version: proto.Version, Type: proto.TControl, Channel: proto.ChannelControl,
+		Payload: proto.Marshal(proto.Control{Op: "switch_node", NodeID: nodeID}),
+	}); err != nil {
+		t.Fatalf("send CONTROL: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatal("no CONTROL reply within 5s")
+		}
+		frm, err := conn.Read()
+		if err != nil {
+			t.Fatalf("read CONTROL reply: %v", err)
+		}
+		if frm.Type != proto.TControl {
+			continue // PEER_READY / STATUS etc.
+		}
+		var reply proto.ControlReply
+		if err := proto.Unmarshal(frm.Payload, &reply); err != nil {
+			t.Fatalf("decode CONTROL reply: %v", err)
+		}
+		return reply
 	}
 }
