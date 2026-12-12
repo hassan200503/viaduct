@@ -300,7 +300,10 @@ func (s *Service) List() []Entry {
 			UsedAt: t.UsedAt, Revoked: t.Revoked,
 			MaxUses: t.MaxUses, Uses: t.Uses,
 		}
-		if t.Node != nil {
+		// A revoked token's node is dead: keep the row (the CLI shows
+		// "revoked") but drop the node id so no consumer treats the device
+		// as an enrolled, offline node.
+		if t.Node != nil && !t.Revoked {
 			e.NodeID = t.Node.ID
 		}
 		out = append(out, e)

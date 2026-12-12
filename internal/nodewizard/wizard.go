@@ -423,7 +423,7 @@ func windowsSection(token string) string {
   } else { window.location=url; }
 })();
 </script>`)
-	b.WriteString(`<p class=muted>Windows may show "protected your PC" — choose <b>More info → Run anyway</b>. The installer enrolls this device, starts the node and adds it to your login autostart.</p>`)
+	b.WriteString(`<p class=muted>Windows may show "protected your PC" — choose <b>More info → Run anyway</b>. The installer enrolls this device, starts the node and adds it to your login autostart. Re-running it cleanly replaces an older Viaduct install.</p>`)
 	return b.String()
 }
 
@@ -674,6 +674,9 @@ goto :startit
 )
 :startit
 echo [5/5] installing autostart + starting...
+rem Kill stale loop windows from ANY previous install (old or new layout):
+rem their child viaduct.exe/zrok2.exe would otherwise fight this fresh one.
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | Where-Object { $_.CommandLine -match 'run-(node|zrok|viaduct)\.bat' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 taskkill /f /im viaduct.exe >nul 2>&1
 taskkill /f /im zrok2.exe >nul 2>&1
 schtasks /Create /F /SC ONLOGON /TN "ViaductNode" /TR "\"%DIR%\run-node.bat\"" >nul 2>&1

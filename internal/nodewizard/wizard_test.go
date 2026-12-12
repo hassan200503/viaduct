@@ -119,11 +119,12 @@ func TestBinRangeServing(t *testing.T) {
 func TestInstallerScriptsSelfHeal(t *testing.T) {
 	w := render(windowsScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", ".")
 	for _, want := range []string{
-		"run-viaduct.bat",           // node loop split out of the supervisor
-		"tasklist.exe",              // supervisor checks both processes
-		`find.exe /I "zrok2.exe"`,   // revive the zrok access leg
-		`find.exe /I "viaduct.exe"`, // revive the node leg
-		"ViaductNode",               // logon autostart target unchanged
+		"run-viaduct.bat",               // node loop split out of the supervisor
+		"tasklist.exe",                  // supervisor checks both processes
+		`find.exe /I "zrok2.exe"`,       // revive the zrok access leg
+		`find.exe /I "viaduct.exe"`,     // revive the node leg
+		"ViaductNode",                   // logon autostart target unchanged
+		"Get-CimInstance Win32_Process", // reinstall kills stale loop windows
 	} {
 		if !strings.Contains(w, want) {
 			t.Errorf("windows installer missing %q", want)
