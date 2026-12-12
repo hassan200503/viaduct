@@ -525,7 +525,26 @@ cat > run-node.sh <<'LOOP'
 cd "$(dirname "$0")"
 if [ -f run-zrok.sh ]; then
   nohup ./run-zrok.sh >/dev/null 2>&1 &
+  echo $! > zrok.pid
 fi
+# Watchdog: the OS (Termux background limits, device sleep) can kill the
+# zrok access supervisor while this loop survives. Revive it every 10s so
+# the node never sits dialing a dead local port.
+(
+  while true; do
+    sleep 10
+    [ -f run-zrok.sh ] || continue
+    if command -v pgrep >/dev/null 2>&1; then
+      pgrep -f "zrok2 access private" >/dev/null 2>&1 && continue
+    elif [ -f zrok.pid ]; then
+      kill -0 "$(cat zrok.pid 2>/dev/null)" 2>/dev/null && continue
+    else
+      continue
+    fi
+    nohup ./run-zrok.sh >/dev/null 2>&1 &
+    echo $! > zrok.pid
+  done
+) &
 # Keep the node alive with the screen off (Termux builtin; no-op elsewhere).
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 while true; do
@@ -622,12 +641,24 @@ goto :writerunner
   echo %SystemRoot%\System32\timeout.exe /t 3 /nobreak ^>nul
   echo goto loop
 )
+> "%DIR%\run-viaduct.bat" (
+  echo @echo off
+  echo cd /d "%DIR%"
+  echo :loop
+  echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
+  echo %SystemRoot%\System32\timeout.exe /t 5 /nobreak ^>nul
+  echo goto loop
+)
 > "%DIR%\run-node.bat" (
   echo @echo off
   echo cd /d "%DIR%"
-  echo start "" /min cmd /c "%DIR%\run-zrok.bat"
+  echo start "viaduct-zrok" /min cmd /c "%DIR%\run-zrok.bat"
+  echo start "viaduct-node" /min cmd /c "%DIR%\run-viaduct.bat"
   echo :loop
-  echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
+  echo %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq zrok2.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "zrok2.exe" ^>nul
+  echo if errorlevel 1 start "viaduct-zrok" /min cmd /c "%DIR%\run-zrok.bat"
+  echo %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq viaduct.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "viaduct.exe" ^>nul
+  echo if errorlevel 1 start "viaduct-node" /min cmd /c "%DIR%\run-viaduct.bat"
   echo %SystemRoot%\System32\timeout.exe /t 5 /nobreak ^>nul
   echo goto loop
 )
@@ -644,7 +675,7 @@ goto :startit
 :startit
 echo [5/5] installing autostart + starting...
 taskkill /f /im viaduct.exe >nul 2>&1
-taskkill /f /im zrok2.exe /fi "WINDOWTITLE eq Viaduct*" >nul 2>&1
+taskkill /f /im zrok2.exe >nul 2>&1
 schtasks /Create /F /SC ONLOGON /TN "ViaductNode" /TR "\"%DIR%\run-node.bat\"" >nul 2>&1
 start "" /min cmd /c "%DIR%\run-node.bat"
 echo.

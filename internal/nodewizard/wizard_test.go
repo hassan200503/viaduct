@@ -110,3 +110,34 @@ func TestBinRangeServing(t *testing.T) {
 		t.Fatalf("missing binary status = %d, want 404", resp.StatusCode)
 	}
 }
+
+// TestInstallerScriptsSelfHeal pins the node-installer reliability contract:
+// the zrok access leg must be supervised independently of the node process,
+// because the node binary retries internally forever and never exits when it
+// cannot reach the relay. Without the watchdog, a killed access forwarder
+// leaves an "online" device that silently never reaches the relay again.
+func TestInstallerScriptsSelfHeal(t *testing.T) {
+	w := render(windowsScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", ".")
+	for _, want := range []string{
+		"run-viaduct.bat",           // node loop split out of the supervisor
+		"tasklist.exe",              // supervisor checks both processes
+		`find.exe /I "zrok2.exe"`,   // revive the zrok access leg
+		`find.exe /I "viaduct.exe"`, // revive the node leg
+		"ViaductNode",               // logon autostart target unchanged
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("windows installer missing %q", want)
+		}
+	}
+	s := render(androidScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", ".")
+	for _, want := range []string{
+		"pgrep -f",    // zrok watchdog (pgrep path)
+		"zrok.pid",    // pidfile fallback
+		"run-zrok.sh", // zrok supervisor still started
+		"termux-wake-lock",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("shell installer missing %q", want)
+		}
+	}
+}

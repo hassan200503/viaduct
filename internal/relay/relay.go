@@ -254,7 +254,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		return
 	}
 	if err := tc.HandshakeContext(ctx); err != nil {
-		s.log.Debug("TLS handshake failed", "remote", raw.RemoteAddr().String(), "err", err)
+		// INFO: a failed handshake on the node path is a real diagnostic
+		// signal (wrong binary, broken TLS stack); the node data port is not
+		// internet-exposed, so scanner noise is not a concern here.
+		s.log.Info("TLS handshake failed", "remote", raw.RemoteAddr().String(), "err", err)
 		return
 	}
 	p, err := s.authenticate(tc)
@@ -791,7 +794,10 @@ func (s *Server) sendAuthError(tc *tls.Conn, code, message string) {
 	// Half-close lets the peer read the rejection instead of losing it to a
 	// reset. The deferred Close in serveConn releases the socket.
 	_ = tc.CloseWrite()
-	s.log.Debug("authentication rejected", "code", code)
+	// INFO, not Debug: a node knocking with a bad or revoked credential is
+	// exactly what an operator diagnosing "my node is online but shows
+	// offline" needs to see in the production log.
+	s.log.Info("authentication rejected", "code", code)
 }
 
 // handleControl serves one operator request from the client and replies with
