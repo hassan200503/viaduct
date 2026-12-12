@@ -472,6 +472,10 @@
         <span class="switch-hint">Move the connection to the most recently connected online node. Your traffic re-routes automatically; open streams restart on the new node.</span>
         <button class="switch primary" id="switchBtn" type="button">Switch node</button>
       </div>
+      <div class="switch-row" id="wizardRow" style="display:none">
+        <span class="switch-hint">Current wizard address (re-created when the relay restarts): <b id="wizardBase">—</b>. Your full link is <span id="wizardHint">this address</span> + <code>/wizard?t=&lt;your-link-token&gt;</code> (from <code>enroll -list</code>). <a id="wizardQ" href="#" target="_blank" rel="noopener" style="color:var(--accent)">open queue</a></span>
+        <button class="switch" id="copyLinkBtn" type="button">Copy address</button>
+      </div>
       <div id="nodesWrap">
         <div class="nodes-empty" id="nodesEmpty">no enrolled nodes are connected to the relay</div>
       </div>
@@ -768,6 +772,20 @@
     var relay = d.relay || null;
     var nodes = (relay && relay.nodes) ? relay.nodes : [];
     setText("nodeQueue", "queue " + nodes.filter(function (n) { return n.state === "standby"; }).length);
+    var wb = relay && relay.wizard_base_url ? relay.wizard_base_url : "";
+    var wrow = $("wizardRow");
+    if (wb) {
+      wrow.style.display = "";
+      setText("wizardBase", wb);
+      var q = $("wizardQ"); q.href = wb + "/q";
+      $("copyLinkBtn").onclick = function () {
+        if (navigator.clipboard) navigator.clipboard.writeText(wb);
+        this.textContent = "Copied";
+        var b = this; setTimeout(function () { b.textContent = "Copy address"; }, 1600);
+      };
+    } else {
+      wrow.style.display = "none";
+    }
     var wrap = $("nodesWrap");
     if (!nodes.length) {
       wrap.innerHTML = '<div class="nodes-empty" id="nodesEmpty">no enrolled nodes are connected to the relay</div>';

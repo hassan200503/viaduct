@@ -66,5 +66,9 @@ type RelayStatus struct {
 	BytesClientToAgent uint64      `json:"bytes_client_to_agent"`
 	Agent              *AgentStats `json:"agent,omitempty"`
 	Nodes              []NodeState `json:"nodes,omitempty"`
-	GeneratedAt        time.Time   `json:"generated_at"`
+	// WizardBaseURL is the public base URL of the Node Wizard (from the
+	// relay's enroll configuration), so the dashboard can always show the
+	// current one-click link. Empty when enrollment is not configured.
+	WizardBaseURL string    `json:"wizard_base_url,omitempty"`
+	GeneratedAt   time.Time `json:"generated_at"`
 }

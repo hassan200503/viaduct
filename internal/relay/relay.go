@@ -856,6 +856,7 @@ func (s *Server) snapshot() status.RelayStatus {
 		BytesClientToAgent: s.bytesClient.Load(),
 		Agent:              agentStats,
 		Nodes:              nodes,
+		WizardBaseURL:      s.wizardBase(),
 		GeneratedAt:        time.Now().UTC(),
 	}
 }
@@ -895,6 +896,15 @@ func (s *Server) healthHandler() http.Handler {
 		nodewizard.Handler(mux, s.enroll, s.cfg.Enroll.BinDir, s.nodeStateFunc())
 	}
 	return mux
+}
+
+// wizardBase returns the configured public Node Wizard base URL for the
+// dashboard (advisory; empty when enrollment is not configured).
+func (s *Server) wizardBase() string {
+	if s.cfg.Enroll != nil {
+		return s.cfg.Enroll.BaseURL
+	}
+	return ""
 }
 
 // nodeStateFunc exposes the live registry state to the wizard page.

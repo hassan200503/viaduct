@@ -135,6 +135,39 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-12 morning — download integrity + auto-heal + dashboard link
+
+- **Root cause of the "missing bytes" w.bat found: zrok's once-per-visitor
+  interstitial.** Browser-like requests to a free public share receive a
+  17,088-byte warning page ("You are about to visit a zrok share…"); only
+  requests carrying the `skip_zrok_interstitial` header bypass it, and the
+  page cannot be disabled on the hosted service without a paid account.
+  Fixes shipped: the wizard's Windows auto-download now uses `fetch()` with
+  the skip header (plain link as fallback), and every `curl` in `w.bat` /
+  `a.sh` sends it. Verified through the public URL: browser-UA + header →
+  real 3,172-byte installer; without the header → interstitial (expected).
+- **Downloads are now integrity-checked end to end**: the relay renders each
+  binary's SHA-256 into the install scripts (`certutil` on Windows,
+  `sha256sum -c` on POSIX; corrupt zrok leg falls back to the direct relay
+  address); script responses carry explicit `Content-Length` +
+  `Content-Disposition: attachment`, and the served length matches byte for
+  byte. Embedded hashes verified against the on-disk binaries.
+- **Reboot self-heal installed**: `viaduct-production.cmd` in the user's
+  Startup folder runs `production-up.ps1` (now single-instance mutex-guarded,
+  `share public --open`) at every logon, so the relay, both zrok shares,
+  client and node come back automatically and the wizard URL is re-created.
+  The scheduled-task route needs admin on this machine; the Startup folder
+  does not. The wizard URL is still ephemeral by platform design (no
+  `reserve` in zrok2) — documented honestly in RUNBOOK §0c.
+- **Dashboard shows the current wizard address**: relay `/status` now carries
+  `wizard_base_url`, passed through the client to the dashboard's Egress-nodes
+  panel with a copy button — the single source of truth for "what link do I
+  send now" after any restart.
+- Current public wizard share after the restarts:
+  `https://mg9w1x5jmh8d.shares.zrok.io` (token unchanged:
+  `p8JDjHNQOXlygUFM3Wi4U37K4atVORJM`, shared 18 slots). Tests green: vet,
+  gofmt, relay/status/client/enroll packages; full suite re-run before push.
+
 ### 2026-12-12 early morning — §16 finishing pass after the interrupted soak
 
 - **Fresh full harness proof: `PASS - 14 passed, 0 skipped, 0 failed (of 14

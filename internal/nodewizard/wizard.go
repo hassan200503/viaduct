@@ -8,14 +8,19 @@
 package nodewizard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hassan200503/viaduct/internal/enroll"
@@ -54,9 +59,14 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 			// Anonymous fetch: never leak the private share leg.
 			zs, zd = "", ""
 		}
+		buf := []byte(render(androidScript, requestBase(r), t, zs, zd, binDir))
+		// Attachment + explicit length: the browser saves the exact bytes
+		// and a truncated transfer is detectable instead of silent.
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="a.sh"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(buf)))
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(render(androidScript, requestBase(r), t, zs, zd)))
+		_, _ = w.Write(buf)
 	})
 	mux.HandleFunc("/w.bat", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
@@ -64,9 +74,12 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 		if !knownToken(svc, t) {
 			zs, zd = "", ""
 		}
-		w.Header().Set("Content-Type", "application/x-bat")
+		buf := []byte(render(windowsScript, requestBase(r), t, zs, zd, binDir))
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="w.bat"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(buf)))
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(render(windowsScript, requestBase(r), t, zs, zd)))
+		_, _ = w.Write(buf)
 	})
 	mux.HandleFunc("/bin/", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/bin/")
@@ -133,15 +146,71 @@ func requestBase(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-// render substitutes the base URL, token and zrok leg into a script template.
-func render(tmpl, base, token string, zrokShare, zrokDial string) string {
+// render substitutes the base URL, token, zrok leg and per-binary SHA-256
+// hashes into a script template. Any "__SHA_<binname>__" placeholder in the
+// template becomes the hex SHA-256 of binDir/<binname> (empty when the file
+// does not exist), letting install scripts verify their downloads.
+func render(tmpl, base, token string, zrokShare, zrokDial string, binDir string) string {
 	r := strings.NewReplacer(
 		"__VIADUCT_BASE__", base,
 		"__VIADUCT_TOKEN__", token,
 		"__VIADUCT_ZROK__", zrokShare,
 		"__VIADUCT_DIAL__", zrokDial,
 	)
-	return r.Replace(tmpl)
+	out := r.Replace(tmpl)
+	if binDir == "" {
+		return out
+	}
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		return out
+	}
+	pairs := make([]string, 0, len(entries)*2)
+	for _, e := range entries {
+		if e.IsDir() || !binAllow.MatchString(e.Name()) {
+			continue
+		}
+		if sum := binSHA256(binDir, e.Name()); sum != "" {
+			pairs = append(pairs, "__SHA_"+e.Name()+"__", sum)
+		}
+	}
+	if len(pairs) == 0 {
+		return out
+	}
+	return strings.NewReplacer(pairs...).Replace(out)
+}
+
+// binSHAHashes caches hex SHA-256 digests of wizard binaries keyed by
+// name|size|mtime so repeated renders never rehash megabytes.
+var binSHACache = struct {
+	sync.Mutex
+	m map[string]string
+}{m: map[string]string{}}
+
+func binSHA256(binDir, name string) string {
+	p := filepath.Join(binDir, name)
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	key := fmt.Sprintf("%s|%d|%d", name, st.Size(), st.ModTime().UnixNano())
+	binSHACache.Lock()
+	defer binSHACache.Unlock()
+	if v, ok := binSHACache.m[key]; ok {
+		return v
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	binSHACache.m[key] = sum
+	return sum
 }
 
 // knownToken reports whether t matches any token the service has ever
@@ -332,7 +401,25 @@ func windowsSection(token string) string {
 	var b strings.Builder
 	b.WriteString(`<h2>Windows</h2><p>The installer is already downloading. Double-click <code>w.bat</code> in your Downloads folder and <b>keep the window open for 2&ndash;4 minutes</b> &mdash; the files are served from the relay over the internet, so progress bars move at its upload speed.</p>`)
 	b.WriteString(`<p><a class=btn href="/w.bat?t=` + html.EscapeString(token) + `">Download w.bat again</a></p>`)
-	b.WriteString(`<script>window.location='/w.bat?t=` + html.EscapeString(token) + `';</script>`)
+	// Fetch-based download with the zrok interstitial skip header: some
+	// visitors see zrok's once-per-visitor warning page, and a plain
+	// window.location download can capture that HTML instead of the
+	// installer. fetch() carries the header, so the bytes come straight
+	// from the relay; the plain link stays as the no-JS fallback.
+	b.WriteString(`<script>
+(function(){
+  var url='/w.bat?t=` + html.EscapeString(token) + `';
+  if (window.fetch) {
+    fetch(url,{headers:{'skip_zrok_interstitial':'1'}}).then(function(r){
+      if(!r.ok) throw 0; return r.blob();
+    }).then(function(b){
+      var a=document.createElement('a');
+      a.href=URL.createObjectURL(b); a.download='w.bat';
+      document.body.appendChild(a); a.click(); a.remove();
+    }).catch(function(){ window.location=url; });
+  } else { window.location=url; }
+})();
+</script>`)
 	b.WriteString(`<p class=muted>Windows may show "protected your PC" — choose <b>More info → Run anyway</b>. The installer enrolls this device, starts the node and adds it to your login autostart.</p>`)
 	return b.String()
 }
@@ -361,16 +448,17 @@ mkdir -p "$DIR"
 cd "$DIR"
 ARCH="$(uname -m)"
 case "$ARCH" in
-  aarch64|arm64)  B=viaduct-android-arm64;  ZBIN=zrok2-linux-arm64 ;;
-  x86_64|amd64)   B=viaduct-linux-amd64;    ZBIN=zrok2-linux-amd64 ;;
-  armv7l|armv8l)  B=viaduct-linux-arm;      ZBIN="" ;;
+  aarch64|arm64)  B=viaduct-android-arm64;  ZBIN=zrok2-linux-arm64; VSHA="__SHA_viaduct-android-arm64__"; ZSHA="__SHA_zrok2-linux-arm64__" ;;
+  x86_64|amd64)   B=viaduct-linux-amd64;    ZBIN=zrok2-linux-amd64; VSHA="__SHA_viaduct-linux-amd64__";     ZSHA="__SHA_zrok2-linux-amd64__" ;;
+  armv7l|armv8l)  B=viaduct-linux-arm;      ZBIN="";                VSHA="__SHA_viaduct-linux-arm__";       ZSHA="" ;;
   *) echo "unsupported architecture: $ARCH"; exit 1 ;;
 esac
-echo "[1/5] downloading viaduct ($B) — 12 MB, typically 1-3 minutes; watch the bar..."
-curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct "$BASE/bin/$B"
+echo "[1/5] downloading viaduct ($B) — about 12 MB, typically 1-3 minutes; watch the bar..."
+curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct "$BASE/bin/$B"
+printf '%s  viaduct\n' "$VSHA" | sha256sum -c - >/dev/null 2>&1 || { echo "ERROR: the viaduct download was corrupted; rerun the installer."; exit 1; }
 chmod +x viaduct
 echo "[2/5] enrolling this device (single-use link)..."
-curl -fsS --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"
+curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"
 # Keep the direct relay address as fallback before the payload is destroyed.
 RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' node.json | head -1)"
 echo "[3/5] writing configuration..."
@@ -378,9 +466,10 @@ echo "[3/5] writing configuration..."
 rm -f node.json
 if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
   echo "[4/5] downloading the zrok access leg ($ZBIN)..."
-  if curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2 "$BASE/bin/$ZBIN"; then
-    chmod +x zrok2
-    cat > run-zrok.sh <<ZRLOOP
+  if curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2 "$BASE/bin/$ZBIN"; then
+    if printf '%s  zrok2\n' "$ZSHA" | sha256sum -c - >/dev/null 2>&1; then
+      chmod +x zrok2
+      cat > run-zrok.sh <<ZRLOOP
 #!/bin/sh
 cd "\$(dirname "\$0")"
 while true; do
@@ -388,7 +477,11 @@ while true; do
   sleep 3
 done
 ZRLOOP
-    chmod +x run-zrok.sh
+      chmod +x run-zrok.sh
+    else
+      echo "  zrok2 download corrupted; falling back to the direct relay address."
+      ZROK=""
+    fi
   else
     echo "  zrok2 download failed; falling back to the direct relay address."
     ZROK=""
@@ -436,18 +529,25 @@ set "DIR=%LOCALAPPDATA%\ViaductNode"
 mkdir "%DIR%" 2>nul
 cd /d "%DIR%"
 echo [1/5] downloading viaduct (about 12 MB - takes 1-3 minutes, watch the bar)...
-curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe" || goto :fail
+curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe" || goto :fail
+certutil -hashfile viaduct.exe SHA256 | find /i "__SHA_viaduct-windows-amd64.exe__" >nul || goto :corrupt
 echo [2/5] enrolling this device (single-use link)...
-curl -fsS --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
+curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
 echo [3/5] writing configuration...
 viaduct.exe node-init -config node.json -dir "%DIR%" || goto :fail
 del node.json
 if not "%ZROK%"=="" (
   echo [4/5] downloading the zrok access leg (takes 1-3 minutes, watch the bar)...
-  curl -fL --progress-bar --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
+  curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
   if errorlevel 1 (
     echo   zrok2 download failed; using the direct relay address.
     set "ZROK="
+  ) else (
+    certutil -hashfile zrok2.exe SHA256 | find /i "__SHA_zrok2-windows-amd64.exe__" >nul
+    if errorlevel 1 (
+      echo   zrok2 download corrupted; using the direct relay address.
+      set "ZROK="
+    )
   )
 )
 if "%ZROK%"=="" goto :writerunner
@@ -491,6 +591,13 @@ exit /b 0
 :fail
 echo.
 echo INSTALL FAILED - see messages above. The link can be re-tapped within 10 minutes.
+timeout /t 15 >nul
+exit /b 1
+:corrupt
+echo.
+echo DOWNLOAD CORRUPTED - the file did not survive the transfer intact.
+echo Run w.bat again; the link re-issues for 10 minutes. If it keeps failing,
+echo the relay's upload link is unstable - try again later.
 timeout /t 15 >nul
 exit /b 1
 `

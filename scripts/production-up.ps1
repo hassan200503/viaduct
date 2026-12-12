@@ -30,6 +30,14 @@ param(
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
+# Single-instance guard: two concurrent bring-ups would fight over ports and
+# zrok shares. A second invocation exits immediately (also makes the logon
+# scheduled task safe to fire repeatedly).
+$script:mutex = New-Object System.Threading.Mutex($false, "Global\ViaductProductionUp")
+if (-not $script:mutex.WaitOne([TimeSpan]::FromSeconds(3))) {
+    Write-Output "[prod] another production-up instance holds the lock; exiting."
+    exit 0
+}
 $repo = Resolve-Path (Join-Path $PSScriptRoot "..")
 $prod = Join-Path $repo "run\production"
 $logs = Join-Path $prod "logs"
@@ -130,7 +138,7 @@ if (-not $pubUrl) {
     Note "creating a fresh public wizard share (URL changes; old unused links die)..."
     $env:ZROK_HOME = $ZrokHome
     $pubLog = Join-Path $logs "zrok-public.log"
-    Start-Process -FilePath $Zrok2Exe -ArgumentList "share public --headless 127.0.0.1:18083" -WindowStyle Hidden `
+    Start-Process -FilePath $Zrok2Exe -ArgumentList "share public --headless --open 127.0.0.1:18083" -WindowStyle Hidden `
         -RedirectStandardOutput $pubLog -RedirectStandardError (Join-Path $logs "zrok-public.err.log")
     $pubUrl = $null
     for ($i = 0; $i -lt 30; $i++) {

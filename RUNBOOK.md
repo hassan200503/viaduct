@@ -145,6 +145,39 @@ forever with backoff; unpaired nodes wait in the queue until a slot opens.
   connection wins.
 - Client configs with a node id are rejected: nodes are never clients.
 
+### Wizard integrity and the zrok interstitial (read before supporting friends)
+
+Three zrok/platform facts shape the friend experience on the free hosted
+service; the wizard is built around all three:
+
+- **The wizard URL is ephemeral.** The free zrok service offers no reserved
+  public shares (`zrok2` has no `reserve` command and `share public` takes no
+  share token), so every time the relay restarts or the laptop reboots, the
+  public share comes back on a NEW `*.shares.zrok.io` name. Tokens survive in
+  the enroll store — only the domain changes. The dashboard
+  (`http://127.0.0.1:18799`) always shows the current address
+  (`wizard_base_url` from the relay's `/status`), and the
+  `viaduct-production.cmd` file in the user's Startup folder re-runs
+  `production-up.ps1` at every logon (single-instance guarded), so the stack
+  and a fresh share self-restore after a reboot. Re-send the new link after
+  any restart; old links die with the old share.
+- **zrok shows a one-time interstitial** ("You are about to visit a zrok
+  share… Visit Share") to browser visitors; removing it on the hosted service
+  requires a paid account. Visitors click through once per share. Non-
+  interactive clients bypass it with the `skip_zrok_interstitial` header —
+  the wizard page's auto-download uses `fetch()` with that header, and every
+  `curl` in the install scripts sends it, so nobody downloads the warning
+  page by mistake.
+- **Downloads are integrity-checked.** The wizard renders the SHA-256 of each
+  binary in `bin_dir` into the install scripts: `w.bat` verifies with
+  `certutil -hashfile … | find` and falls back to the direct relay address if
+  the zrok leg is corrupt; `a.sh` uses `sha256sum -c`. Truncated or
+  substituted downloads fail loudly instead of installing a broken node.
+  Script responses carry explicit `Content-Length` and
+  `Content-Disposition: attachment`, so truncation is detectable by the
+  browser itself. If a friend reports a corrupted download, have them rerun
+  the installer — repeated failures mean the relay's upload link is unstable.
+
 ### Verified live (2026-12-11, run/wizard-smoke + production)
 
 Two enrolled nodes: node-2 active, node-3 standby at position 1; killing the
