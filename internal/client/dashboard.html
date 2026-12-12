@@ -319,6 +319,7 @@
   }
   .node-state.active { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.08); }
   .node-state.standby { color: var(--muted); }
+  .node-state.offline { color: var(--faint); border-color: rgba(148, 163, 184, 0.3); background: rgba(148, 163, 184, 0.06); }
   .node-platform { color: var(--muted); font-size: 12px; }
   .node-platform .chip { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
   .node-ips { font-family: var(--mono); font-size: 11px; color: var(--faint); }
@@ -788,7 +789,7 @@
     }
     var wrap = $("nodesWrap");
     if (!nodes.length) {
-      wrap.innerHTML = '<div class="nodes-empty" id="nodesEmpty">no enrolled nodes are connected to the relay</div>';
+      wrap.innerHTML = '<div class="nodes-empty" id="nodesEmpty">no nodes enrolled yet - share the wizard link above</div>';
       $("switchBtn").disabled = true;
       return;
     }
@@ -799,10 +800,14 @@
       var since = n.since ? ago(n.since) : "—";
       var state = n.state === "active"
         ? '<span class="node-state active">active</span>'
-        : '<span class="node-state standby">standby #' + (n.queue_position || "?") + '</span>';
+        : (n.state === "offline"
+          ? '<span class="node-state offline">offline</span>'
+          : '<span class="node-state standby">standby #' + (n.queue_position || "?") + '</span>');
       var action = n.state === "active"
         ? '<span class="node-ips">in use</span>'
-        : '<button class="switch" type="button" data-node="' + esc(n.id) + '">Make active</button>';
+        : (n.state === "offline"
+          ? '<span class="node-ips">waiting for device</span>'
+          : '<button class="switch" type="button" data-node="' + esc(n.id) + '">Make active</button>');
       return '<tr class="' + (n.state === "active" ? "active-row" : "") + '">'
         + '<td class="node-id">' + esc(n.id) + '</td>'
         + '<td>' + state + '</td>'

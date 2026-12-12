@@ -41,7 +41,7 @@ type AgentStats struct {
 // NodeState describes one enrolled node in the relay's queue.
 type NodeState struct {
 	ID            string     `json:"id"`
-	State         string     `json:"state"` // "active" or "standby"
+	State         string     `json:"state"` // "active", "standby" or "offline"
 	Since         *time.Time `json:"since,omitempty"`
 	QueuePosition int        `json:"queue_position,omitempty"`
 	// Self-reported platform info (advisory, dashboard-only).

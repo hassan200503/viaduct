@@ -221,10 +221,12 @@ type nodeKeeper struct {
 func startNodeKeeper(t *testing.T, f *fixture, cfg *enroll.NodeConfig, files tlsFiles) *nodeKeeper {
 	k := &nodeKeeper{cfg: cfg, files: files, f: f, stop: make(chan struct{})}
 	go k.loop(t)
-	// Wait for the node to be registered.
+	// Wait for the node to be registered as CONNECTED (an enrolled-but-
+	// offline node also appears in the registry, so the state must differ
+	// from "offline" here).
 	f.pollStatus(t, func(s status.RelayStatus) bool {
 		for _, n := range s.Nodes {
-			if n.ID == cfg.NodeID {
+			if n.ID == cfg.NodeID && n.State != "offline" {
 				return true
 			}
 		}
@@ -357,10 +359,12 @@ func TestNodeQueueAndFailover(t *testing.T) {
 	cfg1, files1 := f.enrollNode(t, tokens[0])
 	cfg2, files2 := f.enrollNode(t, tokens[1])
 
-	// Node 1 arrives first: it must become ACTIVE.
+	// Node 1 arrives first: it must become ACTIVE. Node 2 is already
+	// enrolled but has never connected: it stays visible as offline.
 	agent1 := dialAgent(t, f, cfg1, files1)
 	st := f.pollStatus(t, func(s status.RelayStatus) bool {
-		return len(s.Nodes) == 1 && s.Nodes[0].ID == "node-1" && s.Nodes[0].State == "active"
+		return s.Nodes[0].ID == "node-1" && s.Nodes[0].State == "active" &&
+			isOffline(s, "node-2")
 	})
 	if !st.AgentConnected {
 		t.Fatal("active node must count as agent_connected")
@@ -375,11 +379,12 @@ func TestNodeQueueAndFailover(t *testing.T) {
 			s.Nodes[1].QueuePosition == 1
 	})
 
-	// The active node goes offline: node 2 must be promoted automatically.
+	// The active node goes offline: node 2 must be promoted automatically,
+	// and node 1 stays visible as offline.
 	_ = agent1.Close()
 	f.pollStatus(t, func(s status.RelayStatus) bool {
-		return len(s.Nodes) == 1 &&
-			s.Nodes[0].ID == "node-2" && s.Nodes[0].State == "active"
+		return s.Nodes[0].ID == "node-2" && s.Nodes[0].State == "active" &&
+			isOffline(s, "node-1")
 	})
 
 	// A client arriving after failover pairs with the PROMOTED node.
@@ -392,10 +397,12 @@ func TestNodeQueueAndFailover(t *testing.T) {
 		t.Fatal("after pairing, agent_connected must be true")
 	}
 
-	// The promoted node going offline leaves the relay with no active node.
+	// The promoted node going offline leaves the relay with no active node;
+	// both enrolled devices stay visible in the registry as offline.
 	_ = agent2.Close()
 	f.pollStatus(t, func(s status.RelayStatus) bool {
-		return len(s.Nodes) == 0 && !s.Paired
+		return !s.Paired && len(s.Nodes) == 2 &&
+			isOffline(s, "node-1") && isOffline(s, "node-2")
 	})
 }
 
@@ -424,9 +431,10 @@ func TestLegacyAnonymousAgentStillReplaces(t *testing.T) {
 		t.Fatalf("legacy dial: %v", err)
 	}
 	defer legacy.Close()
-	// The legacy agent replaced the enrolled active node; the queue is empty.
+	// The legacy agent replaced the enrolled active node; no node is queued,
+	// and the replaced node's enrollment stays visible as offline.
 	f.pollStatus(t, func(s status.RelayStatus) bool {
-		return len(s.Nodes) == 0 && s.AgentConnected
+		return s.AgentConnected && len(s.Nodes) == 1 && isOffline(s, "node-1")
 	})
 }
 
@@ -458,7 +466,8 @@ func TestFailoverReestablishesPairingWithLiveClient(t *testing.T) {
 
 	agent1 := dialAgent(t, f, cfg1, files1)
 	f.pollStatus(t, func(s status.RelayStatus) bool {
-		return len(s.Nodes) == 1 && s.Nodes[0].State == "active"
+		return s.Nodes[0].ID == "node-1" && s.Nodes[0].State == "active" &&
+			isOffline(s, "node-2")
 	})
 	// Node 2 waits in the standby queue while the client is already paired
 	// to node 1 — the exact live-client configuration the dashboard runs in.
@@ -493,7 +502,8 @@ func TestFailoverReestablishesPairingWithLiveClient(t *testing.T) {
 		t.Fatal("client did not receive PEER_READY after automatic failover")
 	}
 	f.pollStatus(t, func(s status.RelayStatus) bool {
-		return s.Paired && len(s.Nodes) == 1 && s.Nodes[0].ID == "node-2" && s.Nodes[0].State == "active"
+		return s.Paired && len(s.Nodes) == 2 && s.Nodes[0].ID == "node-2" &&
+			s.Nodes[0].State == "active" && isOffline(s, "node-1")
 	})
 }
 
@@ -561,6 +571,53 @@ func TestForceSwitchMostRecent(t *testing.T) {
 
 func isActive(s status.RelayStatus, id string) bool {
 	return len(s.Nodes) > 0 && s.Nodes[0].ID == id && s.Nodes[0].State == "active"
+}
+
+func isOffline(s status.RelayStatus, id string) bool {
+	for _, n := range s.Nodes {
+		if n.ID == id && n.State == "offline" {
+			return true
+		}
+	}
+	return false
+}
+
+// TestEnrolledNodesVisibleWhenOffline pins the dashboard-visibility contract:
+// every enrolled device appears in the relay's node registry with an honest
+// state — "offline" while disconnected, its live state once connected, and
+// gone once revoked. Friends' devices must be visible (and their state
+// readable) even when they are not currently running the node.
+func TestEnrolledNodesVisibleWhenOffline(t *testing.T) {
+	f := startRelay(t, true)
+
+	tokens, err := f.svc.Mint(2)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg1, files1 := f.enrollNode(t, tokens[0])
+	_, _ = f.enrollNode(t, tokens[1]) // enrolled, never connected
+
+	// Enrolled but never connected: both devices must be listed as offline.
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 2 && isOffline(s, "node-1") && isOffline(s, "node-2")
+	})
+
+	// A connected node keeps exactly one live row — no duplicate offline row.
+	agent1 := dialAgent(t, f, cfg1, files1)
+	defer agent1.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 2 && s.Nodes[0].ID == "node-1" &&
+			s.Nodes[0].State == "active" && isOffline(s, "node-2")
+	})
+
+	// Revoking an offline device removes it from the registry.
+	ok, err := f.svc.Revoke("node-2")
+	if err != nil || !ok {
+		t.Fatalf("Revoke: ok=%v err=%v", ok, err)
+	}
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return len(s.Nodes) == 1 && s.Nodes[0].State == "active" && !isOffline(s, "node-2")
+	})
 }
 
 func hasStandby(s status.RelayStatus, id string, pos int) bool {

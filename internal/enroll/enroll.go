@@ -285,7 +285,10 @@ type Entry struct {
 	Uses      int        `json:"uses,omitempty"`
 }
 
-// List returns every token with its state.
+// List returns every token with its state. A shared link emits one row for
+// the link itself plus one row per enrolled device (Token empty on the
+// device rows), so every enrolled device is individually visible to the
+// dashboard's node registry and the public queue page.
 func (s *Service) List() []Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -301,6 +304,15 @@ func (s *Service) List() []Entry {
 			e.NodeID = t.Node.ID
 		}
 		out = append(out, e)
+		if len(t.Nodes) > 0 && !t.Revoked {
+			for _, n := range t.Nodes {
+				created := n.CreatedAt
+				out = append(out, Entry{
+					CreatedAt: created, UsedAt: &created,
+					NodeID: n.ID,
+				})
+			}
+		}
 	}
 	return out
 }

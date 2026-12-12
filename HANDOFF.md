@@ -165,6 +165,32 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-12 — node registry shows every enrolled device with its state
+
+- **User-visible change:** the dashboard's Egress-nodes table and the public
+  wizard `/q` page now list EVERY enrolled device — active, standby, and
+  offline — not only the ones currently connected. Friends' devices that
+  installed via the shared link but are not running right now appear with a
+  grey `offline` badge and "waiting for device" instead of being invisible.
+- **Implementation:** relay `snapshot()` merges the enrollment registry into
+  `/status` `nodes` (live rows first: active, standbys, then offline rows;
+  dedup by node id; revoked entries and empty node ids skipped). Shared
+  tokens now emit one `List()` row per enrolled device (token-level row kept
+  for `knownToken`/`findEntry`/CLI compatibility; device rows carry an empty
+  Token so the CLI prints "used by node-X"). `nodeStateFunc` reports
+  "offline" for enrolled-but-disconnected nodes on `/q`.
+- **Verified live:** `/status` shows node-1 active + node-2, node-6…node-12
+  offline (8 enrolled friend devices, shared link at 9/20 uses);
+  `/api/status` passes all 9 rows to the dashboard; dashboard HTML carries
+  the offline badge; tunnel `ok` through SOCKS5; public wizard URL
+  (`https://do591xskc0aa.shares.zrok.io`) unchanged — the zrok share/access
+  processes were NOT restarted, only relay/client/node-1 (surgical redeploy,
+  `scripts/production-up.ps1` full rerun would have minted a new URL).
+- **Tests:** `TestEnrolledNodesVisibleWhenOffline` pins the contract
+  (enrolled-visible-offline, one live row when connected, revoke removes);
+  four stale `len(s.Nodes)` assertions updated to the merged semantics;
+  `go vet` clean, all 20 packages pass.
+
 ### 2026-12-12 morning — download integrity + auto-heal + dashboard link
 
 - **Root cause of the "missing bytes" w.bat found: zrok's once-per-visitor

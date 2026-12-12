@@ -823,6 +823,9 @@ func (s *Server) handleControl(p *peer, req proto.Control) {
 }
 
 func (s *Server) snapshot() status.RelayStatus {
+	// Read the enrollment registry before taking the relay mutex: the
+	// registry reloads from disk under its own lock.
+	enrolled := s.enrolledNodes()
 	s.mu.Lock()
 	var agentSince, clientSince *time.Time
 	if s.agent != nil {
@@ -847,6 +850,23 @@ func (s *Server) snapshot() status.RelayStatus {
 	for i, sp := range s.standbys {
 		t := sp.since
 		nodes = append(nodes, nodeState(sp, "standby", i+1, &t))
+	}
+	// Merge enrolled-but-offline nodes so the dashboard shows every enrolled
+	// device and its state, not only the ones currently connected. Live rows
+	// always win: a node that is active or standby keeps exactly one row, so
+	// the merged list is [active, standbys..., offline...].
+	if len(enrolled) > 0 {
+		seen := make(map[string]bool, len(nodes)+len(enrolled))
+		for _, n := range nodes {
+			seen[n.ID] = true
+		}
+		for _, e := range enrolled {
+			if e.NodeID == "" || e.Revoked || seen[e.NodeID] {
+				continue
+			}
+			seen[e.NodeID] = true
+			nodes = append(nodes, status.NodeState{ID: e.NodeID, State: "offline"})
+		}
 	}
 	s.mu.Unlock()
 	return status.RelayStatus{
@@ -878,6 +898,16 @@ func nodeState(p *peer, state string, pos int, since *time.Time) status.NodeStat
 		ns.IPs = p.info.IPs
 	}
 	return ns
+}
+
+// enrolledNodes snapshots the enrollment registry so snapshot() can list
+// enrolled-but-offline devices. Called without the relay mutex held: the
+// registry serves its own lock and may reload from disk.
+func (s *Server) enrolledNodes() []enroll.Entry {
+	if s.enroll == nil {
+		return nil
+	}
+	return s.enroll.List()
 }
 
 func (s *Server) healthHandler() http.Handler {
@@ -912,9 +942,12 @@ func (s *Server) wizardBase() string {
 	return ""
 }
 
-// nodeStateFunc exposes the live registry state to the wizard page.
+// nodeStateFunc exposes the live registry state to the wizard page. An
+// enrolled device that is not currently connected reports "offline" instead
+// of an empty state, so a friend checking /q sees the honest answer.
 func (s *Server) nodeStateFunc() nodewizard.StateFunc {
 	return func(nodeID string) (string, int) {
+		enrolled := s.enrolledNodes()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.agent != nil && s.agent.nodeID == nodeID {
@@ -923,6 +956,11 @@ func (s *Server) nodeStateFunc() nodewizard.StateFunc {
 		for i, sp := range s.standbys {
 			if sp.nodeID == nodeID {
 				return "standby", i + 1
+			}
+		}
+		for _, e := range enrolled {
+			if e.NodeID == nodeID {
+				return "offline", 0
 			}
 		}
 		return "", 0
