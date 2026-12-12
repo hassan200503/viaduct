@@ -1,14 +1,35 @@
 # Viaduct - Engineering Handoff and Completion Template
 
-> Handoff version: 1.0
-> Date: 2026-12-10 (local, UTC+03:00)
+> Handoff version: 1.1
+> Date: 2026-12-12 (local, UTC+03:00)
 > Repository: `C:\Users\kkc36\viaduct`
 > Module: `github.com/hassan200503/viaduct`
-> Current build: `21e7bc7-dirty` (uncommitted tree)
-> Current verdict: **13/14 virtual-hardware checks PASS + 1 SKIP** (public HTTPS
-> not exercisable without WSL egress; skip-counted-as-pass harness bug fixed
-> 2026-12-10, report rerun pending), full Go suite PASS, 12x5 seeded fault
-> schedules PASS, **24 h soak RUNNING**.
+> Current head: `1e17a13` (main, pushed)
+> Current verdict: **production stack (zrok topology) UP and boot-verified**;
+> virtual-hardware 14/14 PASS (historical); full Go suite PASS; 12x5 seeded
+> fault schedules PASS; **24 h soak INCOMPLETE** (648/1440 samples, host-sleep
+> gaps - no continuous-24h claim; see section 13).
+
+## 0a. State as of 2026-12-12 (read alongside section 4)
+
+- **Production topology is live on this laptop**: relay + zrok public wizard
+  share + zrok private share (`viaduct-relay`) + zrok local access (17445) +
+  client (SOCKS5 11090, dashboard 18799) + local node-1. Current wizard URL is
+  in `run\production\zrok-public.json`; it is EPHEMERAL - it changes whenever
+  the public share is recreated. The dashboard and relay `/status`
+  (`wizard_base_url`) always show the live one.
+- **Boot after reboot is wired and VERIFIED**: the Startup-folder
+  `viaduct-production.cmd` runs `scripts\production-autostart.ps1` at logon
+  (retry x12 / 30 s, `-SkipBuild`, mutex-guarded), which runs
+  `scripts\production-up.ps1`. Verified by killing the entire stack and firing
+  the cmd exactly as logon would: full stack back in ~52 s, tunnel data
+  flowing end to end, installers served byte-perfect from the new URL.
+- **README now carries real screenshots** (`docs/screenshots/`): the operator
+  dashboard and the one-click wizard page (captured through the zrok
+  interstitial by setting the same cookie the "Visit Share" button sets).
+- The w.bat/a.sh "missing bytes" failure mode was root-caused (zrok
+  interstitial) and fixed (header bypass + SHA-256 self-check in installers);
+  see RUNBOOK section 0c.
 
 ---
 
@@ -740,7 +761,14 @@ smoke previously run. Re-run all of these before the final claim.
 ### Current run
 
 - Stamp: `20261210-232003`
-- Start: 2026-12-10T20:20:04Z; end: 2026-12-11T20:20:04Z (24 h).
+- Start: 2026-12-10T20:20:04Z; planned end: 2026-12-11T20:20:04Z (24 h).
+- **OUTCOME (2026-12-12): INCOMPLETE.** The run was interrupted at
+  2026-12-11T17:24:52Z with 648 of ~1440 samples (647 ok, 1 fail: a single
+  curl timeout at 2026-12-10T22:30:57Z that self-recovered; reconnect
+  attempts back to 0 afterwards). Host-sleep gaps make the wall clock ~21 h
+  while only 648 samples landed. `soak-summary.md` was never written. There
+  is **no continuous-24 h endurance claim**; a clean uninterrupted 24 h run
+  remains open work (owner approval pending - it restarts the stack).
 - Probe: 256 KiB `GET http://origin.test:19000/bytes?n=262144` via
   `curl --socks5-hostname 127.0.0.1:11080`, SHA-256 checked every sample.
 - Health gate per sample: payload hash, client `connected`, client

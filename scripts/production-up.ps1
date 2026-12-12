@@ -1,21 +1,27 @@
 # Viaduct production bring-up (Windows host, zrok transport).
 #
-# One command that wires the full production topology:
+# One command that wires the complete production topology and leaves it
+# running — including your own client and the local node, so a rebooted
+# machine returns to a fully working tunnel with no manual steps:
 #
 #   friend devices --zrok(public)--> wizard UI --\
 #   friend nodes   --zrok(private tcpTunnel, share "viaduct-relay")--> relay
-#   your laptop    --127.0.0.1:7443--> relay  (client + dashboard local)
+#   local node     --zrok(access private, 127.0.0.1:17445)--> relay
+#   your laptop    --127.0.0.1:7443--> relay  (client + dashboard + node local)
 #
 # Ports (all disjoint from the soak 17443/17444/18081/18082/19000/11080/18787
 # and the smoke rig 18443/18091/11081/18797/18181-18183):
 #   relay data      127.0.0.1:7443      (zrok private share target)
 #   relay health    127.0.0.1:18083     (wizard front; zrok public share target)
-#   node zrok dial  127.0.0.1:17445     (friend devices' local access bind)
+#   node zrok dial  127.0.0.1:17445     (local zrok access to the private share)
+#   node stats      127.0.0.1:18093     (local node-1 health)
 #   client socks    127.0.0.1:11090
 #   client dash     127.0.0.1:18799
 #
-# Idempotent: re-running reuses the fixture, the public share URL and the
-# running processes when healthy; it never touches WSL or the soak.
+# Idempotent as a bring-up: every rerun performs a clean restart of exactly the
+# processes this script owns (matched by command line), reuses the fixture and
+# the public share URL while it still answers, and never touches WSL or the
+# soak.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\production-up.ps1
@@ -186,6 +192,21 @@ for ($attempt = 1; $attempt -le 6; $attempt++) {
 }
 if (-not $privOk) { Note "WARNING: private share did not confirm; the relay may still be reachable locally. Check $logs\zrok-private.err.log" }
 
+# --- 4b. local access to the private share (what the local node dials) --------
+if (-not (Get-NetTCPConnection -LocalPort 17445 -State Listen -ErrorAction SilentlyContinue)) {
+    Note "starting zrok access private '$RelayShareToken' on 127.0.0.1:17445 (local node path)..."
+    Start-Process -FilePath $Zrok2Exe -ArgumentList "access private $RelayShareToken --headless --bind 127.0.0.1:17445" -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logs "zrok-access.log") -RedirectStandardError (Join-Path $logs "zrok-access.err.log")
+    $accOk = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Seconds 2
+        if (Get-NetTCPConnection -LocalPort 17445 -State Listen -ErrorAction SilentlyContinue) { $accOk = $true; break }
+    }
+    if (-not $accOk) { Note "WARNING: local access on 17445 did not come up; the local node cannot reach the relay until it does. Check $logs\zrok-access.err.log" }
+} else {
+    Note "local access 17445 already listening."
+}
+
 # --- 5b. public wizard gate (needs the relay up behind it) --------------------
 $pubUp = $false
 for ($i = 0; $i -lt 20; $i++) {
@@ -204,15 +225,47 @@ if (-not $ok) { Die "relay health never came up; see $logs\relay.err.log" }
 $zAlive = Get-Process zrok2 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Zrok2Exe }
 if (-not $zAlive) { Note "WARNING: no zrok2 share process visible; check $logs\zrok-private.err.log" }
 
+# --- 5c. your client (SOCKS5 + dashboard) --------------------------------------
+if (Get-NetTCPConnection -LocalPort 18799 -State Listen -ErrorAction SilentlyContinue) {
+    Note "client already running (dashboard listening on 18799)."
+} else {
+    Note "starting client (SOCKS5 127.0.0.1:11090, dashboard http://127.0.0.1:18799)..."
+    Start-Process -FilePath $exe -ArgumentList "client -config `"$clientPath`"" -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logs "client.log") -RedirectStandardError (Join-Path $logs "client.err.log")
+    $cliOk = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Seconds 2
+        if (Get-NetTCPConnection -LocalPort 18799 -State Listen -ErrorAction SilentlyContinue) { $cliOk = $true; break }
+    }
+    if (-not $cliOk) { Note "WARNING: client dashboard did not come up; see $logs\client.err.log" }
+}
+
+# --- 5d. the local node (node-1), so the tunnel works before friends enroll ----
+$nodeCfg = Join-Path $prod "node-sim\agent.json"
+if (Test-Path $nodeCfg) {
+    if (Get-NetTCPConnection -LocalPort 18093 -State Listen -ErrorAction SilentlyContinue) {
+        Note "local node-1 already running (stats on 18093)."
+    } else {
+        Note "starting local node-1 (dials the relay through zrok access 17445)..."
+        Start-Process -FilePath $exe -ArgumentList "agent -config `"$nodeCfg`"" -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $prod "node-sim\agent.log") -RedirectStandardError (Join-Path $prod "node-sim\agent.err")
+        $nodeOk = $false
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 2
+            if (Get-NetTCPConnection -LocalPort 18093 -State Listen -ErrorAction SilentlyContinue) { $nodeOk = $true; break }
+        }
+        if (-not $nodeOk) { Note "WARNING: local node stats never came up; see node-sim\agent.err" }
+    }
+}
+
 # --- 6. mint wizard links -------------------------------------------------------
 Note "minting $Links wizard links..."
 $linksOut = & $exe enroll -config $relayPath -n $Links | Out-String
 Write-Output ""
 Write-Output "================ VIADUCT PRODUCTION IS UP ================"
 Write-Output $linksOut
-Write-Output "Start your client (dashboard with node switching):"
-Write-Output "  $exe client -config `"$clientPath`""
-Write-Output "Dashboard: http://127.0.0.1:18799   SOCKS5: 127.0.0.1:11090"
+Write-Output "Client + dashboard: http://127.0.0.1:18799   SOCKS5: 127.0.0.1:11090"
+Write-Output "Local node-1 stats: http://127.0.0.1:18093/stats"
 Write-Output "Queue status: $pubUrl/q"
 Write-Output "Logs: $logs"
 Write-Output "=========================================================="
