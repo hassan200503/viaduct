@@ -165,6 +165,24 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-12 later — "friend online but node shows offline" root-caused and hardened
+
+- **Diagnosis:** relay + zrok logs prove the friend's node never reaches the
+  relay (zero inbound knocks in a 90 s watch; a healthy node retries every
+  ≤30 s). Cause: the node loop survives while the zrok access forwarder
+  (`run-zrok.bat`, a separate minimized window) is gone — the node then dials
+  a dead local port forever. The agent binary retries internally and never
+  exits, so nothing revived the dead leg.
+- **Fixes (commit b02673a):** Windows `run-node.bat` is now a supervisor that
+  revives BOTH legs every 5 s (node loop split into `run-viaduct.bat`);
+  shell/Termux `run-node.sh` gained a 10 s watchdog for `run-zrok.sh`;
+  relay logs TLS/auth failures at INFO with reasons; `TestInstallerScriptsSelfHeal`
+  pins the contract. Redeployed; live `w.bat` verified to carry the watchdog.
+- **Recovery for already-installed devices:** reboot + log in (the
+  `ViaductNode` scheduled task starts the supervisor), or double-click
+  `run-zrok.bat` in `%LOCALAPPDATA%\ViaductNode` — the running node connects
+  within ~30 s.
+
 ### 2026-12-12 — node registry shows every enrolled device with its state
 
 - **User-visible change:** the dashboard's Egress-nodes table and the public
