@@ -152,6 +152,14 @@ You get:
 | Dashboard | `http://127.0.0.1:18799` |
 | Wizard + public queue | printed by the script (a `*.shares.zrok.io` HTTPS URL) |
 
+![Viaduct operator dashboard — live connection state, session, throughput, SOCKS5 endpoint and the egress-node queue with one-click switching](docs/screenshots/dashboard.png)
+
+The operator dashboard at a glance: mTLS relay link, campus agent pairing and
+the end-to-end AES-256-GCM session all live; SOCKS5 endpoint with copy button;
+the egress-node queue showing every enrolled node's state, host and last-seen
+time; one-click **Switch node**; and the current wizard address ready to copy
+and send to a friend.
+
 Point any browser or application at the SOCKS5 listener ("SOCKS5 with remote
 DNS", e.g. `curl --socks5-hostname 127.0.0.1:11090`), and send the wizard URL
 to anyone whose network you want to borrow.
@@ -211,6 +219,14 @@ single action for their platform:
 
 Each device becomes its own node with its own certificate and token, dials
 the relay forever with backoff, and waits in the queue until it is needed.
+
+![The one-click wizard page a friend sees after opening the shared link — platform detected, installer already downloading, nothing installed until a step is run](docs/screenshots/wizard.png)
+
+The wizard page a friend sees: the platform is detected, the installer starts
+downloading on page open, and the page explains exactly what will happen.
+Nothing is installed until a step is run; the link is shared and each device
+that completes a step becomes its own node.
+
 The wizard and the full enrollment flow are documented in the
 [Node Wizard section of the RUNBOOK](RUNBOOK.md#0c-node-wizard-one-click-enrolled-egress-nodes).
 
