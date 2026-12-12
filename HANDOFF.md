@@ -30,6 +30,15 @@
 - The w.bat/a.sh "missing bytes" failure mode was root-caused (zrok
   interstitial) and fixed (header bypass + SHA-256 self-check in installers);
   see RUNBOOK section 0c.
+- **Installer hardened after a real failed install on a slow link
+  (2026-12-12)**: removed the wizard listener's 10 s WriteTimeout (it severed
+  slow downloads mid-body), made every download a resumable SHA-gated retry
+  loop with a size check (complete-but-corrupt files self-heal), and moved
+  enrollment to step 1/5 so slow links can't fall outside the retry window.
+  The full w.bat flow was executed end-to-end on this machine against a
+  ~48 KB/s zrok drip: both binaries (12 MB + 104 MB) downloaded byte-exact
+  with resumes, the node enrolled, started and joined the standby queue, and
+  was then revoked and cleaned up. go vet + full go test pass.
 
 ---
 

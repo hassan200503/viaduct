@@ -165,13 +165,16 @@ func render(tmpl, base, token string, zrokShare, zrokDial string, binDir string)
 	if err != nil {
 		return out
 	}
-	pairs := make([]string, 0, len(entries)*2)
+	pairs := make([]string, 0, len(entries)*4)
 	for _, e := range entries {
 		if e.IsDir() || !binAllow.MatchString(e.Name()) {
 			continue
 		}
 		if sum := binSHA256(binDir, e.Name()); sum != "" {
 			pairs = append(pairs, "__SHA_"+e.Name()+"__", sum)
+		}
+		if st, err := e.Info(); err == nil {
+			pairs = append(pairs, "__SIZE_"+e.Name()+"__", strconv.FormatInt(st.Size(), 10))
 		}
 	}
 	if len(pairs) == 0 {
@@ -399,7 +402,7 @@ func androidSection(token string) string {
 
 func windowsSection(token string) string {
 	var b strings.Builder
-	b.WriteString(`<h2>Windows</h2><p>The installer is already downloading. Double-click <code>w.bat</code> in your Downloads folder and <b>keep the window open for 2&ndash;4 minutes</b> &mdash; the files are served from the relay over the internet, so progress bars move at its upload speed.</p>`)
+	b.WriteString(`<h2>Windows</h2><p>The installer is already downloading. Double-click <code>w.bat</code> in your Downloads folder and <b>keep the window open until it says NODE INSTALLED</b> &mdash; the files are served from the relay over the internet, so progress bars move at its upload speed. If the transfer drops, the installer resumes it automatically.</p>`)
 	b.WriteString(`<p><a class=btn href="/w.bat?t=` + html.EscapeString(token) + `">Download w.bat again</a></p>`)
 	// Fetch-based download with the zrok interstitial skip header: some
 	// visitors see zrok's once-per-visitor warning page, and a plain
@@ -453,23 +456,53 @@ case "$ARCH" in
   armv7l|armv8l)  B=viaduct-linux-arm;      ZBIN="";                VSHA="__SHA_viaduct-linux-arm__";       ZSHA="" ;;
   *) echo "unsupported architecture: $ARCH"; exit 1 ;;
 esac
-echo "[1/5] downloading viaduct ($B) — about 12 MB, typically 1-3 minutes; watch the bar..."
-curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct "$BASE/bin/$B"
-printf '%s  viaduct\n' "$VSHA" | sha256sum -c - >/dev/null 2>&1 || { echo "ERROR: the viaduct download was corrupted; rerun the installer."; exit 1; }
+# sha_ok <file> <hash>: exit 0 when the file's SHA-256 matches.
+sha_ok() { printf '%s  %s\n' "$2" "$1" | sha256sum -c - >/dev/null 2>&1; }
+# dl <url> <out>: download with resume. Public-share transfers can be cut
+# mid-body by intermediate proxies; curl -C - continues a partial file and
+# the loop retries until the transfer completes or attempts run out.
+dl() {
+  _u="$1"; _o="$2"; _n=0
+  while :; do
+    curl -fL -C - --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o "$_o" "$_u" && return 0
+    _n=$((_n+1))
+    if [ "$_n" -ge 10 ]; then return 1; fi
+    echo "  transfer interrupted - resuming (attempt $_n/10) in 3s..."
+    sleep 3
+  done
+}
+echo "[1/5] enrolling this device (single-use link)..."
+if [ -f node.json ]; then
+  echo "  enrollment already fetched; reusing it."
+else
+  curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN" || { echo "ERROR: the enrollment link is invalid, expired or revoked."; exit 1; }
+fi
+echo "[2/5] downloading viaduct ($B) — about 12 MB, typically 1-3 minutes; watch the bar..."
+VSZ="__SIZE_${B}__"
+FSZ=0; [ -f viaduct ] && FSZ=$(wc -c < viaduct | tr -d ' ')
+if [ "$FSZ" = "$VSZ" ] && sha_ok viaduct "$VSHA"; then
+  echo "  already downloaded and verified; skipping."
+else
+  if [ "$FSZ" = "$VSZ" ]; then
+    echo "  existing download is complete but fails its checksum; restarting it."
+    rm -f viaduct
+  fi
+  dl "$BASE/bin/$B" viaduct || { echo "ERROR: the download kept failing; check the connection and rerun the installer."; exit 1; }
+  sha_ok viaduct "$VSHA" || { echo "ERROR: the viaduct download was corrupted; rerun the installer."; exit 1; }
+fi
 chmod +x viaduct
-echo "[2/5] enrolling this device (single-use link)..."
-curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"
+echo "[3/5] writing configuration..."
 # Keep the direct relay address as fallback before the payload is destroyed.
 RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' node.json | head -1)"
-echo "[3/5] writing configuration..."
 ./viaduct node-init -config node.json -dir "$DIR"
 rm -f node.json
 if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
   echo "[4/5] downloading the zrok access leg ($ZBIN)..."
-  if curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2 "$BASE/bin/$ZBIN"; then
-    if printf '%s  zrok2\n' "$ZSHA" | sha256sum -c - >/dev/null 2>&1; then
-      chmod +x zrok2
-      cat > run-zrok.sh <<ZRLOOP
+  ZSZ="__SIZE_${ZBIN}__"
+  ZF=0; [ -f zrok2 ] && ZF=$(wc -c < zrok2 | tr -d ' ')
+  if { [ "$ZF" = "$ZSZ" ] && sha_ok zrok2 "$ZSHA"; } || { [ "$ZF" != "$ZSZ" ] && dl "$BASE/bin/$ZBIN" zrok2 && sha_ok zrok2 "$ZSHA"; }; then
+    chmod +x zrok2
+    cat > run-zrok.sh <<ZRLOOP
 #!/bin/sh
 cd "\$(dirname "\$0")"
 while true; do
@@ -477,11 +510,7 @@ while true; do
   sleep 3
 done
 ZRLOOP
-      chmod +x run-zrok.sh
-    else
-      echo "  zrok2 download corrupted; falling back to the direct relay address."
-      ZROK=""
-    fi
+    chmod +x run-zrok.sh
   else
     echo "  zrok2 download failed; falling back to the direct relay address."
     ZROK=""
@@ -528,34 +557,69 @@ set "DIAL=__VIADUCT_DIAL__"
 set "DIR=%LOCALAPPDATA%\ViaductNode"
 mkdir "%DIR%" 2>nul
 cd /d "%DIR%"
-echo [1/5] downloading viaduct (about 12 MB - takes 1-3 minutes, watch the bar)...
-curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe" || goto :fail
-certutil -hashfile viaduct.exe SHA256 | find /i "__SHA_viaduct-windows-amd64.exe__" >nul || goto :corrupt
-echo [2/5] enrolling this device (single-use link)...
-curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
+set "VSHA=__SHA_viaduct-windows-amd64.exe__"
+set "VSZ=__SIZE_viaduct-windows-amd64.exe__"
+set "ZSHA=__SHA_zrok2-windows-amd64.exe__"
+set "ZSZ=__SIZE_zrok2-windows-amd64.exe__"
+set /a VTRIES=0
+echo [1/5] enrolling this device (single-use link)...
+if exist node.json (
+  echo   enrollment already fetched; reusing it.
+) else (
+  curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
+)
+echo [2/5] downloading viaduct (about 12 MB - takes 1-3 minutes, watch the bar)...
+rem Resume loop: partial files continue with curl -C -; a complete file with a
+rem wrong checksum is deleted and re-downloaded fresh.
+:dl_v
+set "FSZ=0"
+if exist viaduct.exe for %%A in (viaduct.exe) do set "FSZ=%%~zA"
+if "%FSZ%"=="%VSZ%" (
+  certutil -hashfile viaduct.exe SHA256 2>nul | findstr /i "%VSHA%" >nul && goto :dl_v_ok
+  echo   existing download is complete but fails its checksum; restarting it.
+  del viaduct.exe
+)
+set /a VTRIES+=1
+if %VTRIES% GTR 12 goto :fail
+curl -fL -C - --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe"
+if errorlevel 1 (
+  echo   transfer interrupted - resuming in 3 seconds ^(attempt %VTRIES% of 12^)...
+  %SystemRoot%\System32\timeout.exe /t 3 /nobreak >nul
+)
+goto :dl_v
+:dl_v_ok
 echo [3/5] writing configuration...
 viaduct.exe node-init -config node.json -dir "%DIR%" || goto :fail
 del node.json
-if not "%ZROK%"=="" (
-  echo [4/5] downloading the zrok access leg (takes 1-3 minutes, watch the bar)...
-  curl -fL --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --retry 2 --retry-delay 2 --max-time 600 -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
-  if errorlevel 1 (
-    echo   zrok2 download failed; using the direct relay address.
-    set "ZROK="
-  ) else (
-    certutil -hashfile zrok2.exe SHA256 | find /i "__SHA_zrok2-windows-amd64.exe__" >nul
-    if errorlevel 1 (
-      echo   zrok2 download corrupted; using the direct relay address.
-      set "ZROK="
-    )
-  )
-)
 if "%ZROK%"=="" goto :writerunner
+echo [4/5] downloading the zrok access leg (takes 1-3 minutes, watch the bar)...
+set /a ZTRIES=0
+:dl_z
+set "FSZ=0"
+if exist zrok2.exe for %%A in (zrok2.exe) do set "FSZ=%%~zA"
+if "%FSZ%"=="%ZSZ%" (
+  certutil -hashfile zrok2.exe SHA256 2>nul | findstr /i "%ZSHA%" >nul && goto :dl_z_ok
+  echo   existing download is complete but fails its checksum; restarting it.
+  del zrok2.exe
+)
+set /a ZTRIES+=1
+if %ZTRIES% GTR 12 goto :dl_z_giveup
+curl -fL -C - --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
+if errorlevel 1 (
+  echo   transfer interrupted - resuming in 3 seconds ^(attempt %ZTRIES% of 12^)...
+  %SystemRoot%\System32\timeout.exe /t 3 /nobreak >nul
+)
+goto :dl_z
+:dl_z_giveup
+echo   zrok2 download failed; using the direct relay address.
+set "ZROK="
+goto :writerunner
+:dl_z_ok
 > "%DIR%\run-zrok.bat" (
   echo @echo off
   echo :loop
   echo "%DIR%\zrok2.exe" access private %ZROK% --headless --bind %DIAL% ^>^> "%DIR%\zrok.log" 2^>^&1
-  echo timeout /t 3 /nobreak ^>nul
+  echo %SystemRoot%\System32\timeout.exe /t 3 /nobreak ^>nul
   echo goto loop
 )
 > "%DIR%\run-node.bat" (
@@ -564,7 +628,7 @@ if "%ZROK%"=="" goto :writerunner
   echo start "" /min cmd /c "%DIR%\run-zrok.bat"
   echo :loop
   echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
-  echo timeout /t 5 /nobreak ^>nul
+  echo %SystemRoot%\System32\timeout.exe /t 5 /nobreak ^>nul
   echo goto loop
 )
 goto :startit
@@ -574,7 +638,7 @@ goto :startit
   echo cd /d "%DIR%"
   echo :loop
   echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
-  echo timeout /t 5 /nobreak ^>nul
+  echo %SystemRoot%\System32\timeout.exe /t 5 /nobreak ^>nul
   echo goto loop
 )
 :startit
@@ -586,18 +650,12 @@ start "" /min cmd /c "%DIR%\run-node.bat"
 echo.
 echo NODE INSTALLED. Log: %DIR%\node.log
 echo Queue status: %BASE%/q
-timeout /t 8 >nul
+%SystemRoot%\System32\timeout.exe /t 8 >nul
 exit /b 0
 :fail
 echo.
 echo INSTALL FAILED - see messages above. The link can be re-tapped within 10 minutes.
-timeout /t 15 >nul
-exit /b 1
-:corrupt
-echo.
-echo DOWNLOAD CORRUPTED - the file did not survive the transfer intact.
-echo Run w.bat again; the link re-issues for 10 minutes. If it keeps failing,
-echo the relay's upload link is unstable - try again later.
-timeout /t 15 >nul
+echo Re-running the installer resumes any partial download instead of starting over.
+%SystemRoot%\System32\timeout.exe /t 15 >nul
 exit /b 1
 `

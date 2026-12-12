@@ -177,6 +177,18 @@ service; the wizard is built around all three:
   `Content-Disposition: attachment`, so truncation is detectable by the
   browser itself. If a friend reports a corrupted download, have them rerun
   the installer — repeated failures mean the relay's upload link is unstable.
+- **Downloads are resumable and enroll-first (2026-12-12).** Two hardening
+  rounds came out of a real failed install on a slow link: (1) the relay's
+  wizard listener no longer sets a `WriteTimeout` — the old 10 s cap severed
+  any download slower than 10 s mid-body (curl error 18, megabytes missing);
+  (2) every installer download runs in a resume-retry loop (`curl -C -`, up
+  to 12 attempts) gated by the SHA-256 check, and the rendered scripts carry
+  the expected file size so a complete-but-corrupt file is deleted and
+  re-downloaded instead of looping on HTTP 416. (3) Enrollment moved to step
+  1 of 5: it is a 2 KB request, so even a 40-minute download on a slow link
+  can never push it outside the 10-minute retry window, and an invalid or
+  revoked link fails in seconds instead of after the download. Re-running the
+  installer skips any binary whose hash already verifies.
 
 ### Verified live (2026-12-11, run/wizard-smoke + production)
 

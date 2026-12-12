@@ -139,8 +139,13 @@ func (s *Server) Run(ctx context.Context) error {
 		Handler:           s.healthHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// No WriteTimeout: the health listener also serves the node wizard's
+		// multi-megabyte binaries through the public share. A write timeout
+		// here severed slow (real-world bandwidth) downloads mid-body -
+		// curl error 18 with megabytes missing. The zrok frontend applies
+		// its own timeouts; slow-reader goroutines here are bounded by it.
+		WriteTimeout: 0,
+		IdleTimeout:  60 * time.Second,
 	}
 	go func() {
 		if err := healthSrv.Serve(healthLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
