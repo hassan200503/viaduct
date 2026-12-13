@@ -4,13 +4,16 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +42,7 @@ type Agent struct {
 	activeChans   atomic.Int64
 	bytesIn       atomic.Uint64
 	bytesOut      atomic.Uint64
+	lastPing      atomic.Int64 // unix seconds of the last reachability report
 
 	mu     sync.Mutex
 	tunnel *tunnel
@@ -108,6 +112,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			delay := backoff.Duration(attempt)
 			attempt++
 			a.log.Warn("relay connection failed", "err", err, "retry_in", delay.Round(time.Millisecond))
+			go a.reportUnreachable(err)
 			if !backoff.Sleep(delay, ctx.Done()) {
 				break
 			}
@@ -173,4 +178,37 @@ func (a *Agent) statsHandler() http.Handler {
 		_ = json.NewEncoder(w).Encode(a.snapshot())
 	})
 	return mux
+}
+
+// reportUnreachable tells the relay's public node-ping path that the data
+// path is down, so the owner's dashboard can distinguish a dark device from
+// one that is trying and failing. Throttled to at most one report every 4
+// minutes (the relay throttles per node as well) and strictly best-effort:
+// any failure here is silently ignored and dialing continues on schedule.
+func (a *Agent) reportUnreachable(dialErr error) {
+	if a.cfg.PingURL == "" || a.cfg.NodeID == "" || dialErr == nil {
+		return
+	}
+	now := time.Now().Unix()
+	last := a.lastPing.Load()
+	if last != 0 && now-last < 240 {
+		return
+	}
+	if !a.lastPing.CompareAndSwap(last, now) {
+		return
+	}
+	body, err := json.Marshal(map[string]string{
+		"node_id": a.cfg.NodeID,
+		"token":   base64.RawURLEncoding.EncodeToString(a.token),
+		"error":   dialErr.Error(),
+	})
+	if err != nil {
+		return
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Post(strings.TrimRight(a.cfg.PingURL, "/")+"/node-ping", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	_ = resp.Body.Close()
 }

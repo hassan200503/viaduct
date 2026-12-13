@@ -807,6 +807,10 @@
       var since = n.state === "offline"
         ? (n.last_seen ? "last seen " + ago(n.last_seen) : "never seen")
         : (n.since ? ago(n.since) : "—");
+      if (n.state === "offline" && n.last_attempt) {
+        var terr = n.last_error ? ": " + (n.last_error.length > 70 ? n.last_error.slice(0, 70) + "…" : n.last_error) : "";
+        since += " · device tried " + ago(n.last_attempt) + terr;
+      }
       var state = n.state === "active"
         ? '<span class="node-state active">active</span>'
         : (n.state === "offline"

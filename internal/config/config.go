@@ -63,7 +63,12 @@ type AgentConfig struct {
 	StatsListen string   `json:"stats_listen"`
 	DNSServer   string   `json:"dns_server,omitempty"`
 	NodeID      string   `json:"node_id,omitempty"`
-	LogLevel    string   `json:"log_level"`
+	// PingURL is the public wizard base URL. When the agent cannot reach the
+	// relay through the data path, it reports that here so the dashboard can
+	// distinguish a dark device from one that is trying and failing. Empty
+	// disables the reporting (legacy configs).
+	PingURL  string `json:"ping_url,omitempty"`
+	LogLevel string `json:"log_level"`
 }
 
 // ClientConfig configures the client role.

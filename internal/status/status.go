@@ -62,6 +62,12 @@ type NodeState struct {
 	// the zrok share), so an empty value simply renders as "-".
 	PublicIP string `json:"public_ip,omitempty"`
 	Location string `json:"location,omitempty"`
+	// LastAttempt/LastError carry the node's most recent reachability
+	// report from the public node-ping path: when an enrolled device cannot
+	// reach the data path, it says so here, letting the dashboard
+	// distinguish a dark device from one that is trying and failing.
+	LastAttempt *time.Time `json:"last_attempt,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
 }
 
 // RelayStatus is the relay's view of the world. It is safe to expose on the

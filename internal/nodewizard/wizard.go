@@ -51,10 +51,16 @@ func binDigest(path string) (string, int64, error) {
 // "standby", or "" when the node is not currently connected.
 type StateFunc func(nodeID string) (state string, pos int)
 
+// PingFunc records a node's reachability report. It verifies the node's
+// token against the enroll registry and rate-limits reports; it returns
+// false for unknown nodes, bad tokens, or throttled reports.
+type PingFunc func(nodeID, token, errMsg string) bool
+
 var binAllow = regexp.MustCompile(`^(viaduct-[a-z0-9-]+|zrok2-[a-z0-9-]+)(\.exe)?$`)
 
-// Handler serves all wizard routes on the given mux.
-func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state StateFunc) {
+// Handler serves all wizard routes on the given mux. ping may be nil, which
+// leaves the node-ping route rejecting every report.
+func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state StateFunc, ping PingFunc) {
 	mux.HandleFunc("/wizard", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -68,9 +74,48 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 			http.Error(w, enrollErrText(err), http.StatusForbidden)
 			return
 		}
+		// The node reports reachability failures back over this public
+		// path - a different zrok route than the private data share - so
+		// the dashboard can see a device that is trying but failing.
+		cfg.PingURL = requestBase(r)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, cfg)
+	})
+	// node-ping: an enrolled node that cannot reach the relay's data path
+	// reports that here. Authenticated with the node's own token against
+	// the enroll registry, rate-limited to one accepted report per node
+	// every few minutes, and strictly advisory: it only annotates the
+	// dashboard's offline rows.
+	mux.HandleFunc("/node-ping", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		var p struct {
+			NodeID string `json:"node_id"`
+			Token  string `json:"token"`
+			Error  string `json:"error"`
+		}
+		if json.Unmarshal(body, &p) != nil || p.NodeID == "" || len(p.NodeID) > 64 {
+			http.Error(w, "bad payload", http.StatusBadRequest)
+			return
+		}
+		if len(p.Error) > 200 {
+			p.Error = p.Error[:200]
+		}
+		if ping == nil || !ping(p.NodeID, p.Token, p.Error) {
+			// Unknown node, wrong token, or rate-limited: do not confirm
+			// which one to an unauthenticated caller.
+			http.Error(w, "not accepted", http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/a.sh", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
@@ -126,6 +171,14 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 		if b.Len() == 0 {
 			http.Error(w, "no binaries built", http.StatusNotFound)
 			return
+		}
+		// Publish the public wizard base so self-updating nodes installed
+		// before reachability reporting existed can retrofit ping_url into
+		// their agent.json with no manual step.
+		if svc != nil {
+			if base := svc.BaseURL(); base != "" {
+				fmt.Fprintf(&b, "wizard_base %s\n", base)
+			}
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -599,6 +652,12 @@ if [ -n "\$NSHA" ] && [ "\$NSHA" != "\$CSHA" ]; then
     mv viaduct.new viaduct
     chmod +x viaduct
     echo "\$NSHA" > viaduct.sha
+    # Retrofit reachability reporting NOW: the new binary accepts
+    # ping_url, so patching agent.json is safe (the old would reject).
+    WBASE=\$(awk '/^wizard_base /{print \$2}' manifest.new 2>/dev/null)
+    if [ -n "\$WBASE" ] && ! grep -q ping_url agent.json 2>/dev/null; then
+      awk -v w="\$WBASE" 'BEGIN{q=sprintf("%c",34)} !d && /[{]/ { print "{"; print "  " q "ping_url" q ": " q w q ","; d=1; next } { print }' agent.json > agent.json.new && mv agent.json.new agent.json
+    fi
   else
     rm -f viaduct.new
   fi
@@ -742,6 +801,11 @@ rem parens in the generated text can never break the installer's parser.
 >> "%DIR%\update-node.bat" echo %SystemRoot%\System32\taskkill.exe /IM viaduct.exe /F ^>nul 2^>^&1
 >> "%DIR%\update-node.bat" echo echo %%VSHA_NEW%%^>viaduct.sha
 >> "%DIR%\update-node.bat" echo echo [update] node binary updated; restarting on the new build.
+>> "%DIR%\update-node.bat" echo rem Retrofit reachability reporting NOW: the new binary accepts ping_url,
+>> "%DIR%\update-node.bat" echo rem so patching agent.json is safe (the old one would reject the field).
+>> "%DIR%\update-node.bat" echo set "WBASE="
+>> "%DIR%\update-node.bat" echo for /f "tokens=2" %%%%W in ('%SystemRoot%\System32\findstr.exe /b /c:"wizard_base " manifest.new') do set "WBASE=%%%%W"
+>> "%DIR%\update-node.bat" echo if defined WBASE %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "$c=Get-Content -Raw agent.json | ConvertFrom-Json; if (-not $c.ping_url) { $c | Add-Member -NotePropertyName ping_url -NotePropertyValue '%%WBASE%%' -Force; $c | ConvertTo-Json -Depth 8 | Set-Content -Encoding ASCII agent.json }"
 >> "%DIR%\update-node.bat" echo goto :cleanup
 >> "%DIR%\update-node.bat" echo :u_bad
 >> "%DIR%\update-node.bat" echo del viaduct.exe.new ^>nul 2^>^&1

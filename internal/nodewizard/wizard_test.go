@@ -3,6 +3,7 @@ package nodewizard
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hassan200503/viaduct/internal/certgen"
+	"github.com/hassan200503/viaduct/internal/enroll"
 )
 
 // TestBinRangeServing locks in the contract the installers depend on:
@@ -28,7 +32,7 @@ func TestBinRangeServing(t *testing.T) {
 	}
 
 	mux := http.NewServeMux()
-	Handler(mux, nil, binDir, nil)
+	Handler(mux, nil, binDir, nil, nil)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -141,4 +145,148 @@ func TestInstallerScriptsSelfHeal(t *testing.T) {
 			t.Errorf("shell installer missing %q", want)
 		}
 	}
+}
+
+// TestNodePingEndpoint locks in the reachability-report contract: an
+// enrolled node's agent POSTs here when its relay dial fails, the report is
+// forwarded to the relay's PingFunc, a rejected report (duplicate or bad
+// token) is answered 429 so the agent backs off, and malformed requests fail
+// closed.
+func TestNodePingEndpoint(t *testing.T) {
+	svc := newEnrollService(t)
+	toks, err := svc.MintShared(5, 1)
+	if err != nil {
+		t.Fatalf("MintShared: %v", err)
+	}
+	tok := toks[0]
+
+	var pingCalls []string
+	accept := true
+	ping := func(nodeID, token, errMsg string) bool {
+		pingCalls = append(pingCalls, nodeID+"|"+token)
+		accepted := accept
+		accept = false // second report in a row is always rate-limited
+		return accepted
+	}
+
+	mux := http.NewServeMux()
+	Handler(mux, svc, "", nil, ping)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Enrollment must hand the node its own public base URL as ping_url.
+	cfg := getJSON(t, srv.URL+"/enroll?t="+tok)
+	if !strings.Contains(cfg, `"ping_url":"http://`) {
+		t.Fatalf("enroll response missing ping_url: %s", cfg)
+	}
+	nodeID := decodeField(t, cfg, "node_id")
+	nodeTok := decodeField(t, cfg, "token")
+
+	post := func(body string) int {
+		resp, err := http.Post(srv.URL+"/node-ping", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+
+	// First report: accepted.
+	body := `{"node_id":"` + nodeID + `","token":"` + nodeTok + `","error":"dial tcp: timeout"}`
+	if code := post(body); code != http.StatusNoContent {
+		t.Fatalf("first ping = %d, want 204", code)
+	}
+	if len(pingCalls) != 1 || !strings.HasPrefix(pingCalls[0], nodeID+"|"+nodeTok) {
+		t.Fatalf("ping not recorded as sent: %v", pingCalls)
+	}
+	// Second immediate report: rate-limited by the stub -> 429.
+	if code := post(body); code != http.StatusTooManyRequests {
+		t.Fatalf("duplicate ping = %d, want 429", code)
+	}
+	// Bad token: rejected (stub sees it, returns false).
+	if code := post(`{"node_id":"` + nodeID + `","token":"wrong","error":""}`); code != http.StatusTooManyRequests {
+		t.Fatalf("bad-token ping = %d, want 429", code)
+	}
+	// Malformed JSON: 400 before the stub is consulted.
+	before := len(pingCalls)
+	if code := post(`{not json`); code != http.StatusBadRequest {
+		t.Fatalf("malformed ping = %d, want 400", code)
+	}
+	if len(pingCalls) != before {
+		t.Fatal("malformed body reached PingFunc")
+	}
+	// GET is not allowed.
+	resp, err := http.Get(srv.URL + "/node-ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /node-ping = %d, want 405", resp.StatusCode)
+	}
+	_ = io.Discard
+}
+
+// newEnrollService builds a real enroll.Service backed by a temp state file
+// so /enroll and /node-ping exercise the actual token registry.
+func newEnrollService(t *testing.T) *enroll.Service {
+	t.Helper()
+	dir := t.TempDir()
+	ca, err := certgen.NewCA("viaduct-wizard-test")
+	if err != nil {
+		t.Fatalf("NewCA: %v", err)
+	}
+	caCert := filepath.Join(dir, "ca.pem")
+	caKey := filepath.Join(dir, "ca-key.pem")
+	if err := os.WriteFile(caCert, ca.CertPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caKey, ca.KeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := enroll.New(enroll.EnrollOptions{
+		BaseURL:    "https://wiz.example.test",
+		RelayAddr:  "127.0.0.1:7443",
+		ServerName: "viaduct-relay",
+		CACertPath: caCert,
+		CAKeyPath:  caKey,
+		E2EKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		StateFile:  filepath.Join(dir, "tokens.json"),
+		MaxNodes:   4,
+	})
+	if err != nil {
+		t.Fatalf("enroll.New: %v", err)
+	}
+	return svc
+}
+
+func getJSON(t *testing.T, url string) string {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d: %s", url, resp.StatusCode, b)
+	}
+	return string(b)
+}
+
+func decodeField(t *testing.T, body, field string) string {
+	t.Helper()
+	var m map[string]string
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("decode %s: %v", field, err)
+	}
+	v := m[field]
+	if v == "" {
+		t.Fatalf("field %s empty in %s", field, body)
+	}
+	return v
 }

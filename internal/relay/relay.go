@@ -6,6 +6,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,10 +77,21 @@ type Server struct {
 	// guards geoCache (that stays under mu) and is never held across I/O.
 	geoMu      sync.Mutex
 	geoPending map[string]bool
+	// lastAttempt records each node's most recent reachability report from
+	// the /node-ping public path (guarded by mu). It answers the question
+	// the data path cannot: is an offline device dark, or trying and
+	// failing? In-memory only; resets with the relay.
+	lastAttempt map[string]attemptRec
 
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
 	wg     sync.WaitGroup
+}
+
+// attemptRec is one accepted node-ping report.
+type attemptRec struct {
+	at  time.Time
+	err string
 }
 
 type peer struct {
@@ -113,16 +125,17 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:        cfg,
-		log:        logger,
-		tlsCfg:     tlsCfg,
-		agentToken: agentToken,
-		clientTok:  clientToken,
-		start:      time.Now(),
-		conns:      make(map[net.Conn]struct{}),
-		lastSeen:   make(map[string]time.Time),
-		nodeMeta:   make(map[string]*proto.NodeInfo),
-		geoCache:   make(map[string]string),
+		cfg:         cfg,
+		log:         logger,
+		tlsCfg:      tlsCfg,
+		agentToken:  agentToken,
+		clientTok:   clientToken,
+		start:       time.Now(),
+		conns:       make(map[net.Conn]struct{}),
+		lastSeen:    make(map[string]time.Time),
+		nodeMeta:    make(map[string]*proto.NodeInfo),
+		geoCache:    make(map[string]string),
+		lastAttempt: make(map[string]attemptRec),
 	}
 	if cfg.Enroll != nil {
 		svc, err := enroll.New(enroll.EnrollOptions{
@@ -948,6 +961,14 @@ func (s *Server) snapshot() status.RelayStatus {
 					row.Location = s.geoCache[row.PublicIP]
 				}
 			}
+			// And its last reachability report, if the device is new enough
+			// to send one: "device tried 2m ago: dial timeout" versus a
+			// device that has been silent since the relay started.
+			if la, ok := s.lastAttempt[e.NodeID]; ok {
+				at := la.at
+				row.LastAttempt = &at
+				row.LastError = la.err
+			}
 			nodes = append(nodes, row)
 		}
 	}
@@ -1038,6 +1059,41 @@ func (s *Server) lookupGeo(ip string) {
 	s.log.Debug("node location resolved", "ip", ip, "location", label)
 }
 
+// recordNodePing accepts a node's reachability report from the public
+// node-ping path. The report is authenticated against the enroll registry
+// (node id + per-node token), and rate-limited to one accepted report per
+// node every 4 minutes so a crash-looping device cannot spam the registry.
+// Returns false for unknown nodes, wrong tokens, or throttled reports.
+func (s *Server) recordNodePing(nodeID, token, errMsg string) bool {
+	if nodeID == "" || token == "" {
+		return false
+	}
+	if s.enroll == nil {
+		return false
+	}
+	valid := false
+	for _, nt := range s.enroll.NodeTokens() {
+		if nt.NodeID == nodeID && base64.RawURLEncoding.EncodeToString(nt.Token) == token {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.lastAttempt[nodeID]; ok && time.Since(rec.at) < 4*time.Minute {
+		return false
+	}
+	if s.lastAttempt == nil {
+		s.lastAttempt = make(map[string]attemptRec)
+	}
+	s.lastAttempt[nodeID] = attemptRec{at: time.Now().UTC(), err: errMsg}
+	s.log.Info("node reachability report", "node", nodeID, "err", errMsg)
+	return true
+}
+
 // enrolledNodes snapshots the enrollment registry so snapshot() can list
 // enrolled-but-offline devices. Called without the relay mutex held: the
 // registry serves its own lock and may reload from disk.
@@ -1066,7 +1122,7 @@ func (s *Server) healthHandler() http.Handler {
 	if s.enroll != nil {
 		// Node Wizard: one-click enrollment, install scripts, node binaries
 		// and the live queue. Served on the public HTTPS front-end (zrok).
-		nodewizard.Handler(mux, s.enroll, s.cfg.Enroll.BinDir, s.nodeStateFunc())
+		nodewizard.Handler(mux, s.enroll, s.cfg.Enroll.BinDir, s.nodeStateFunc(), s.recordNodePing)
 	}
 	return mux
 }

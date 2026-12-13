@@ -76,6 +76,10 @@ type NodeConfig struct {
 	// 127.0.0.1:17445); when set, the agent dials Dial instead of Relay.
 	ZrokShare string `json:"zrok_share,omitempty"`
 	Dial      string `json:"dial,omitempty"`
+	// PingURL is the public wizard base: when the data path is down the
+	// agent reports diagnostics to <ping_url>/node-ping so the owner's
+	// dashboard can tell a dark device from one that is trying and failing.
+	PingURL   string `json:"ping_url,omitempty"`
 	CA        string `json:"ca"`
 	Cert      string `json:"cert"`
 	Key       string `json:"key"`
@@ -434,6 +438,13 @@ func (s *Service) LookupNodeTokenBytes(token []byte) (string, bool) {
 type NodeToken struct {
 	NodeID string
 	Token  []byte
+}
+
+// BaseURL returns the public wizard base URL recorded at construction
+// time. The self-update manifest publishes it so already-deployed nodes
+// can learn where to report reachability diagnostics.
+func (s *Service) BaseURL() string {
+	return s.cfg.BaseURL
 }
 
 // NodeTokens returns decoded per-node tokens for every enrolled, non-revoked

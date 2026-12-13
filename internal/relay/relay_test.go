@@ -658,3 +658,49 @@ func controlSwitch(t *testing.T, conn *link.Conn, nodeID string) proto.ControlRe
 		return reply
 	}
 }
+
+// TestNodePingAnnotatesOfflineRow: an enrolled node that never connects but
+// POSTs a reachability report must show up in /status with last_attempt and
+// last_error set; bad tokens and rapid duplicates are rejected.
+func TestNodePingAnnotatesOfflineRow(t *testing.T) {
+	f := startRelay(t, true)
+
+	tokens, err := f.svc.Mint(1)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg, _ := f.enrollNode(t, tokens[0])
+	nodeID := cfg.NodeID
+	nodeTok := cfg.Token // tokens are base64 RawURL strings on the wire
+
+	// Bad token: rejected, nothing recorded.
+	if f.srv.recordNodePing(nodeID, "wrong-token", "dial timeout") {
+		t.Fatal("bad token accepted")
+	}
+	// Valid report: accepted.
+	if !f.srv.recordNodePing(nodeID, nodeTok, "dial tcp 127.0.0.1:7443: i/o timeout") {
+		t.Fatal("valid report rejected")
+	}
+	// Immediate duplicate: rate-limited.
+	if f.srv.recordNodePing(nodeID, nodeTok, "again") {
+		t.Fatal("duplicate report accepted within window")
+	}
+	// A different enrolled node is independent.
+	tokens2, err := f.svc.Mint(1)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg2, _ := f.enrollNode(t, tokens2[0])
+	if !f.srv.recordNodePing(cfg2.NodeID, cfg2.Token, "x") {
+		t.Fatal("node-2's ping with node-2 token rejected")
+	}
+
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		for _, n := range s.Nodes {
+			if n.ID == nodeID {
+				return n.State == "offline" && n.LastAttempt != nil && n.LastError != ""
+			}
+		}
+		return false
+	})
+}

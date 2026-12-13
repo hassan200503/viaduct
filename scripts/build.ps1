@@ -14,6 +14,8 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $targets = @(
   @{ os = "linux";   arch = "amd64" },
   @{ os = "linux";   arch = "arm64" },
+  @{ os = "linux";   arch = "arm"; goarm = "7" },
+  @{ os = "android"; arch = "arm64" },
   @{ os = "windows"; arch = "amd64" }
 )
 
@@ -22,6 +24,7 @@ try {
   foreach ($t in $targets) {
     $env:GOOS = $t.os
     $env:GOARCH = $t.arch
+    $env:GOARM = if ($t.goarm) { $t.goarm } else { "" }
     $env:CGO_ENABLED = "0"
     $ext = if ($t.os -eq "windows") { ".exe" } else { "" }
     $name = "viaduct-$($t.os)-$($t.arch)$ext"

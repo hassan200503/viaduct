@@ -21,6 +21,7 @@ type nodePayload struct {
 	ServerName string `json:"server_name"`
 	ZrokShare  string `json:"zrok_share,omitempty"`
 	Dial       string `json:"dial,omitempty"`
+	PingURL    string `json:"ping_url,omitempty"`
 	CA         string `json:"ca"`
 	Cert       string `json:"cert"`
 	Key        string `json:"key"`
@@ -106,9 +107,10 @@ func runNodeInit(args []string) int {
   "token": %q,
   "e2e_key": %q,
   "stats_listen": %q,
+  "ping_url": %q,
   "log_level": "info"
 }`,
-		agentRelay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey, *stats)
+		agentRelay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey, *stats, np.PingURL)
 	agentPath := filepath.Join(*dir, "agent.json")
 	if err := writeSecret(agentPath, []byte(agentJSON)); err != nil {
 		return failNodeInit(err)
