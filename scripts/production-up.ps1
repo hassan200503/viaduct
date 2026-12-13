@@ -141,10 +141,15 @@ if (Test-Path $pubFile) {
     }
 }
 if (-not $pubUrl) {
-    Note "creating a fresh public wizard share (URL changes; old unused links die)..."
+    # The wizard share is PINNED to its zrok name (public:do591xskc0aa): the
+    # name is released from any backendless share, re-reserved, and a fresh
+    # share is bound under the SAME name, so the URL never changes.
+    Note "republishing the pinned public wizard share (URL is preserved)..."
     $env:ZROK_HOME = $ZrokHome
     $pubLog = Join-Path $logs "zrok-public.log"
-    Start-Process -FilePath $Zrok2Exe -ArgumentList "share public --headless --open 127.0.0.1:18083" -WindowStyle Hidden `
+    & $Zrok2Exe delete share public:do591xskc0aa 2>&1 | Out-Null
+    & $Zrok2Exe create name do591xskc0aa 2>&1 | Out-Null
+    Start-Process -FilePath $Zrok2Exe -ArgumentList "share public -n public:do591xskc0aa --headless --open 127.0.0.1:18083" -WindowStyle Hidden `
         -RedirectStandardOutput $pubLog -RedirectStandardError (Join-Path $logs "zrok-public.err.log")
     $pubUrl = $null
     for ($i = 0; $i -lt 30; $i++) {
@@ -212,6 +217,74 @@ if errorlevel 1 (
 goto loop
 "@ -replace "`r`n", "`r`n")
     Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$accBat`"" -WindowStyle Hidden
+}
+
+# --- 4c. shares watchdog (revives the private + public zrok legs) -------------
+# Windows DNS hiccups drop the ziti router channels and can kill both share
+# processes; run-shares.ps1 restarts the private share and re-publishes the
+# public one under its pinned name (so the wizard URL never changes). One
+# window owns the watchdog, so reruns never stack duplicate loops.
+$shrPs1 = Join-Path $prod "run-shares.ps1"
+if (-not (Test-Path $shrPs1)) {
+    Write-NoBom $shrPs1 (@'
+# Viaduct shares watchdog (one pass; looped by run-shares.bat).
+#
+# Revives the two zrok share legs that die when Windows DNS hiccups drop the
+# ziti router connections:
+#   - private data-path share  (token "viaduct-relay" -> 127.0.0.1:7443)
+#   - public wizard share      (name "do591xskc0aa" -> 127.0.0.1:18083)
+#
+# zrok2 cannot re-attach a backend to an existing public share (no
+# "share public -s"), so a crashed public share is RE-PUBLISHED: the name is
+# released from its dead share, re-reserved, and bound to a fresh share under
+# the SAME name. The wizard URL therefore never changes:
+#   https://do591xskc0aa.shares.zrok.io
+$ErrorActionPreference = 'SilentlyContinue'
+$zrok    = 'C:\Users\kkc36\viaduct-deploy\windows\zrok2.exe'
+$zrokHome = "$env:USERPROFILE\.zrok2"
+$logs    = 'C:\Users\kkc36\viaduct\run\production\logs'
+$env:ZROK_HOME = $zrokHome
+
+$procs  = @(Get-CimInstance Win32_Process -Filter "Name='zrok2.exe'")
+$hasPriv = $procs | Where-Object { $_.CommandLine -like '*share private -s viaduct-relay*' }
+$hasPub  = $procs | Where-Object { $_.CommandLine -like '*share public -n public:do591xskc0aa*' }
+
+if (-not $hasPriv) {
+    Start-Process -FilePath $zrok `
+        -ArgumentList 'share private -s viaduct-relay --headless 127.0.0.1:7443' `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput "$logs\zrok-private.log" `
+        -RedirectStandardError "$logs\zrok-private.err.log"
+    Add-Content "$logs\run-shares.log" ("{0}: restarted private share (viaduct-relay)" -f (Get-Date -Format o))
+}
+
+if (-not $hasPub) {
+    # Release the wizard name from its backendless share, re-reserve it, and
+    # republish a fresh share bound to the same name (same public URL).
+    & $zrok delete share public:do591xskc0aa 2>&1 | Out-Null
+    & $zrok create name do591xskc0aa 2>&1 | Out-Null
+    Start-Process -FilePath $zrok `
+        -ArgumentList 'share public -n public:do591xskc0aa --headless --open 127.0.0.1:18083' `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput "$logs\zrok-public.log" `
+        -RedirectStandardError "$logs\zrok-public.err.log"
+    Add-Content "$logs\run-shares.log" ("{0}: republished public share do591xskc0aa" -f (Get-Date -Format o))
+}
+'@)
+    $shrBat = Join-Path $prod "run-shares.bat"
+    Write-NoBom $shrBat (@"
+@echo off
+:loop
+powershell -NoProfile -ExecutionPolicy Bypass -File "$prod\run-shares.ps1" >> "$logs\run-shares.log" 2>&1
+%SystemRoot%\System32\timeout.exe /t 10 /nobreak >nul
+goto loop
+"@)
+}
+$shrWD = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
+    Where-Object { $_.CommandLine -like '*run-shares.bat*' }
+if (-not $shrWD) {
+    Note "starting zrok shares watchdog (run-shares.bat)..."
+    Start-Process cmd -ArgumentList "/c", (Join-Path $prod "run-shares.bat") -WindowStyle Hidden
 }
 if (-not (Get-NetTCPConnection -LocalPort 17445 -State Listen -ErrorAction SilentlyContinue)) {
     $accOk = $false
