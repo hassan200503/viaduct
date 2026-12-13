@@ -317,3 +317,41 @@ func TestSharedLinkRespectsNodeLimit(t *testing.T) {
 		t.Fatalf("want ErrTooManyNodes, got %v", err)
 	}
 }
+
+// TestLiveReloadAfterExternalRevoke reproduces the production failure where
+// the relay (service A) kept serving a node the enroll CLI (service B) had
+// revoked: A's List() must see B's file write on the next call.
+func TestLiveReloadAfterExternalRevoke(t *testing.T) {
+	svcA := testService(t)
+	tokens, err := svcA.MintShared(5, 1)
+	if err != nil {
+		t.Fatalf("MintShared: %v", err)
+	}
+	cfg, err := svcA.Enroll(tokens[0])
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	// Service B = the CLI: its own instance over the same state file.
+	svcB, err := New(EnrollOptions{
+		StateFile:  svcA.cfg.StateFile,
+		CACertPath: svcA.cfg.CACertPath,
+		CAKeyPath:  svcA.cfg.CAKeyPath,
+		E2EKey:     svcA.cfg.E2EKey,
+		ServerName: svcA.cfg.ServerName,
+		RelayAddr:  svcA.cfg.RelayAddr,
+		MaxNodes:   8,
+	})
+	if err != nil {
+		t.Fatalf("New(B): %v", err)
+	}
+	ok, err := svcB.Revoke(cfg.NodeID)
+	if err != nil || !ok {
+		t.Fatalf("Revoke: ok=%v err=%v", ok, err)
+	}
+	// Service A must now drop the revoked node from its device rows.
+	for _, e := range svcA.List() {
+		if e.NodeID == cfg.NodeID {
+			t.Fatalf("service A still serves revoked %s after external write", cfg.NodeID)
+		}
+	}
+}

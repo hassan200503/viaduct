@@ -125,7 +125,7 @@ if (-not $relay.enroll.ca_cert) {
 $relay.enroll | Add-Member -NotePropertyName e2e_key -NotePropertyValue $cli.e2e_key -Force
 $relay.enroll | Add-Member -NotePropertyName bin_dir -NotePropertyValue $bin -Force
 $relay.enroll | Add-Member -NotePropertyName state_file -NotePropertyValue (Join-Path $prod "tokens.json") -Force
-$relay.enroll | Add-Member -NotePropertyName max_nodes -NotePropertyValue 12 -Force
+$relay.enroll | Add-Member -NotePropertyName max_nodes -NotePropertyValue 40 -Force
 Write-NoBom $relayPath ($relay | ConvertTo-Json -Depth 8)
 
 # --- 3. public wizard share (stable across reruns while it stays up) ---------
@@ -193,10 +193,27 @@ for ($attempt = 1; $attempt -le 6; $attempt++) {
 if (-not $privOk) { Note "WARNING: private share did not confirm; the relay may still be reachable locally. Check $logs\zrok-private.err.log" }
 
 # --- 4b. local access to the private share (what the local node dials) --------
+# The access forwarder is owned by a watchdog loop (run-access.bat): while
+# 17445 listens it idles; when the access dies it restarts it. One window
+# owns the access, so reruns never stack duplicate forwarders.
+$accWD = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
+    Where-Object { $_.CommandLine -like '*run-access.bat*' }
+if (-not $accWD) {
+    Note "starting zrok access watchdog (run-access.bat, $RelayShareToken -> 127.0.0.1:17445)..."
+    $accBat = Join-Path $prod "run-access.bat"
+    Write-NoBom $accBat (@"
+@echo off
+:loop
+%SystemRoot%\System32\netstat.exe -ano | %SystemRoot%\System32\find.exe /C /I ":17445 " >nul 2>&1
+if errorlevel 1 (
+  "$Zrok2Exe" access private $RelayShareToken --headless --bind 127.0.0.1:17445 >> "$logs\zrok-access.log" 2>&1
+)
+%SystemRoot%\System32\timeout.exe /t 5 /nobreak >nul
+goto loop
+"@ -replace "`r`n", "`r`n")
+    Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$accBat`"" -WindowStyle Hidden
+}
 if (-not (Get-NetTCPConnection -LocalPort 17445 -State Listen -ErrorAction SilentlyContinue)) {
-    Note "starting zrok access private '$RelayShareToken' on 127.0.0.1:17445 (local node path)..."
-    Start-Process -FilePath $Zrok2Exe -ArgumentList "access private $RelayShareToken --headless --bind 127.0.0.1:17445" -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $logs "zrok-access.log") -RedirectStandardError (Join-Path $logs "zrok-access.err.log")
     $accOk = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Seconds 2

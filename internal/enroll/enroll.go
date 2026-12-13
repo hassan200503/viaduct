@@ -139,12 +139,18 @@ func (s *Service) load() error {
 	if err != nil {
 		return fmt.Errorf("enroll: read state: %w", err)
 	}
-	if err := json.Unmarshal(data, &s.state); err != nil {
+	// Decode into a FRESH store and assign: json.Unmarshal merges into the
+	// target, so fields absent from the file (omitempty drops emptied slices,
+	// e.g. a node spliced by a revoke in another process) would otherwise
+	// keep their stale in-process values and resurrect deleted nodes.
+	var fresh store
+	if err := json.Unmarshal(data, &fresh); err != nil {
 		return fmt.Errorf("enroll: parse state %s: %w", s.cfg.StateFile, err)
 	}
-	if s.state.NextNode < 1 {
-		s.state.NextNode = 1
+	if fresh.NextNode < 1 {
+		fresh.NextNode = 1
 	}
+	s.state = fresh
 	if st, err := os.Stat(s.cfg.StateFile); err == nil {
 		s.lastLoad, s.haveStat = st.ModTime(), true
 	}

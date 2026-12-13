@@ -165,6 +165,32 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-13 — friend's enroll 403 root-caused: node pool full + a state-merge bug
+
+- **The 403:** `/enroll` returns 403 for every enroll error; the node pool
+  was FULL (max_nodes=12, node-1..node-12 allocated; revocation does not
+  recycle the counter). Raised to 40 (relay.json + production-up.ps1).
+- **Installer diagnostics:** the Windows/shell enroll steps now print the
+  SERVER'S REASON on failure (refetch without -f), retry once after 5 s, and
+  delete a partial node.json so a rerun cannot "reuse" a corrupt enrollment.
+- **Critical state bug fixed (`enroll.load()`):** json.Unmarshal MERGES into
+  the target — fields absent from the file (omitempty drops an emptied
+  `nodes` slice after another process revokes a node) kept their stale
+  in-process values, so a revoked node RESURRECTED in the relay's memory and
+  was even written back into the file by the next save. load() now decodes
+  into a fresh store and assigns. Repro test:
+  `TestLiveReloadAfterExternalRevoke`.
+- **Local zrok access watchdog:** the production access forwarder (17445)
+  died mid-session and node-1 went dark — the same failure mode as friends'
+  installs. production-up.ps1 now owns the access via run-access.bat (one
+  hidden window: idles while 17445 listens, restarts the access when it
+  dies); started live on this machine.
+- **Verified live:** friend's device enrolled successfully as node-14
+  (shared link 2/20); node-13 (my capacity test) revoked and gone; node-1
+  active, paired, session active, tunnel ok through SOCKS5; public URL
+  unchanged. The friend must RE-DOWNLOAD w.bat from the link (the old copy
+  lacks the stale-window kill + watchdog) — reinstall is safe by design.
+
 ### 2026-12-12 later — "friend online but node shows offline" root-caused and hardened
 
 - **Diagnosis:** relay + zrok logs prove the friend's node never reaches the

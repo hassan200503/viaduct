@@ -475,7 +475,19 @@ echo "[1/5] enrolling this device (single-use link)..."
 if [ -f node.json ]; then
   echo "  enrollment already fetched; reusing it."
 else
-  curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN" || { echo "ERROR: the enrollment link is invalid, expired or revoked."; exit 1; }
+  if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
+    rm -f node.json
+    echo "  the server refused the enrollment. Its reason:"
+    curl -sS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 "$BASE/enroll?t=$TOKEN" || true
+    echo ""
+    echo "  retrying once in 5 seconds..."
+    sleep 5
+    if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
+      rm -f node.json
+      echo "ERROR: enrollment failed twice - see the server's reason above."
+      exit 1
+    fi
+  fi
 fi
 echo "[2/5] downloading viaduct ($B) — about 12 MB, typically 1-3 minutes; watch the bar..."
 VSZ="__SIZE_${B}__"
@@ -581,11 +593,24 @@ set "VSZ=__SIZE_viaduct-windows-amd64.exe__"
 set "ZSHA=__SHA_zrok2-windows-amd64.exe__"
 set "ZSZ=__SIZE_zrok2-windows-amd64.exe__"
 set /a VTRIES=0
-echo [1/5] enrolling this device (single-use link)...
+echo [1/5] enrolling this device (enrollment link)...
 if exist node.json (
   echo   enrollment already fetched; reusing it.
 ) else (
-  curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%" || goto :fail
+  curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%"
+  if errorlevel 1 (
+    del node.json >nul 2>&1
+    echo   the server refused the enrollment. Its reason:
+    curl -sS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 "%BASE%/enroll?t=%TOKEN%"
+    echo.
+    echo   retrying once in 5 seconds...
+    %SystemRoot%\System32\timeout.exe /t 5 /nobreak >nul
+    curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%"
+    if errorlevel 1 (
+      del node.json >nul 2>&1
+      goto :fail
+    )
+  )
 )
 echo [2/5] downloading viaduct (about 12 MB - takes 1-3 minutes, watch the bar)...
 rem Resume loop: partial files continue with curl -C -; a complete file with a
