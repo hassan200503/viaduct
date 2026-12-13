@@ -136,3 +136,36 @@ recovery) on emulated hardware. Real-world confidence remains **unproven**
 until the RUNBOOK protocol is executed on the actual VPS, Pi, campus Wi-Fi and
 home network. This file will be updated with those measurements when they
 exist.
+
+## Production deployment status (2026-12-13)
+
+The zrok-backed production stack runs on the owner's Windows PC: relay
+(127.0.0.1:7443, wizard on 18083), Windows client (SOCKS5 11090, dashboard
+18799), local node, a private data-path zrok share (token `viaduct-relay`)
+and a public wizard share pinned to the name behind
+`https://do591xskc0aa.shares.zrok.io`. Friend devices enroll through that one
+link and queue; the active node serves while standbys wait.
+
+Self-healing in place:
+
+- A watchdog pass every 10 s revives the private share, the public share
+  (re-published under its pinned name, so the URL never changes), the relay,
+  the client and the local node if any of them dies.
+- The zrok access forwarder has its own watchdog; the stack restarts at
+  every logon (`viaduct-production.cmd` in the Startup folder); PC sleep and
+  hibernate are disabled on AC power.
+- The relay records when each node last disconnected; the dashboard shows
+  "last seen <ago>" for offline devices instead of a bare "offline".
+
+Known ceilings, stated honestly:
+
+- **zrok free tier is 5 GB/day (rolling 24 h) per account.** All tunnel
+  traffic between the client and remote nodes crosses zrok's cloud. Exceeding
+  the quota disables the running shares until the window drains — light
+  browsing, AI tools and chat fit comfortably; sustained video streaming does
+  not. The relay byte counters on the dashboard measure what is consumed.
+- Everything still runs on one physical machine: a power cut or OS-level
+  failure of that PC takes the whole tunnel down until it returns.
+- A node only shows online while its device is powered, unlocked enough for
+  background execution and permitted by its OS to keep the process alive;
+  the per-node last-seen time is the diagnostic for the rest.

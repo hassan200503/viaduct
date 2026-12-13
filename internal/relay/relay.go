@@ -56,6 +56,9 @@ type Server struct {
 	agentStats  *status.AgentStats
 	bytesAgent  atomic.Uint64
 	bytesClient atomic.Uint64
+	// lastSeen records when each node last dropped its connection, keyed by
+	// node ID. In-memory diagnostics only: it resets when the relay restarts.
+	lastSeen map[string]time.Time
 
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -100,6 +103,7 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		clientTok:  clientToken,
 		start:      time.Now(),
 		conns:      make(map[net.Conn]struct{}),
+		lastSeen:   make(map[string]time.Time),
 	}
 	if cfg.Enroll != nil {
 		svc, err := enroll.New(enroll.EnrollOptions{
@@ -551,6 +555,14 @@ func (s *Server) drop(p *peer) {
 			}
 		}
 	}
+	if p.role == "agent" && p.nodeID != "" && wasConnected {
+		// Diagnostics: remember when this device went dark so the dashboard
+		// can say "last seen 2h ago" instead of a bare "offline".
+		if s.lastSeen == nil {
+			s.lastSeen = make(map[string]time.Time)
+		}
+		s.lastSeen[p.nodeID] = time.Now()
+	}
 	s.mu.Unlock()
 	if !wasConnected {
 		return
@@ -871,7 +883,12 @@ func (s *Server) snapshot() status.RelayStatus {
 				continue
 			}
 			seen[e.NodeID] = true
-			nodes = append(nodes, status.NodeState{ID: e.NodeID, State: "offline"})
+			row := status.NodeState{ID: e.NodeID, State: "offline"}
+			if t, ok := s.lastSeen[e.NodeID]; ok {
+				tt := t
+				row.LastSeen = &tt
+			}
+			nodes = append(nodes, row)
 		}
 	}
 	s.mu.Unlock()

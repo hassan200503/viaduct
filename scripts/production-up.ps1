@@ -82,6 +82,12 @@ foreach ($p in $stale) {
     Note ("stopping stale pid " + $p.ProcessId)
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
 }
+# Pause the stack watchdog for the duration of bring-up: it revives exactly
+# the processes this script is about to kill and restart, and racing it would
+# double-start them. Section 4c starts a fresh loop at the end.
+Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
+    Where-Object { $_.CommandLine -like '*run-shares.bat*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # --- 1. build ----------------------------------------------------------------
 if (-not $SkipBuild) {
@@ -227,12 +233,13 @@ goto loop
 $shrPs1 = Join-Path $prod "run-shares.ps1"
 if (-not (Test-Path $shrPs1)) {
     Write-NoBom $shrPs1 (@'
-# Viaduct shares watchdog (one pass; looped by run-shares.bat).
+# Viaduct stack watchdog (one pass; looped by run-shares.bat).
 #
-# Revives the two zrok share legs that die when Windows DNS hiccups drop the
-# ziti router connections:
+# Revives every long-running production leg that a crash or a Windows DNS
+# hiccup can take down:
 #   - private data-path share  (token "viaduct-relay" -> 127.0.0.1:7443)
 #   - public wizard share      (name "do591xskc0aa" -> 127.0.0.1:18083)
+#   - relay, client and the local node (viaduct-windows-amd64.exe)
 #
 # zrok2 cannot re-attach a backend to an existing public share (no
 # "share public -s"), so a crashed public share is RE-PUBLISHED: the name is
@@ -240,14 +247,21 @@ if (-not (Test-Path $shrPs1)) {
 # the SAME name. The wizard URL therefore never changes:
 #   https://do591xskc0aa.shares.zrok.io
 $ErrorActionPreference = 'SilentlyContinue'
-$zrok    = 'C:\Users\kkc36\viaduct-deploy\windows\zrok2.exe'
+$zrok     = 'C:\Users\kkc36\viaduct-deploy\windows\zrok2.exe'
+$exe      = 'C:\Users\kkc36\viaduct\dist\viaduct-windows-amd64.exe'
+$prod     = 'C:\Users\kkc36\viaduct\run\production'
 $zrokHome = "$env:USERPROFILE\.zrok2"
-$logs    = 'C:\Users\kkc36\viaduct\run\production\logs'
+$logs     = "$prod\logs"
 $env:ZROK_HOME = $zrokHome
 
-$procs  = @(Get-CimInstance Win32_Process -Filter "Name='zrok2.exe'")
-$hasPriv = $procs | Where-Object { $_.CommandLine -like '*share private -s viaduct-relay*' }
-$hasPub  = $procs | Where-Object { $_.CommandLine -like '*share public -n public:do591xskc0aa*' }
+$zprocs = @(Get-CimInstance Win32_Process -Filter "Name='zrok2.exe'")
+$vprocs = @(Get-CimInstance Win32_Process -Filter "Name='viaduct-windows-amd64.exe'")
+
+$hasPriv   = $zprocs | Where-Object { $_.CommandLine -like '*share private -s viaduct-relay*' }
+$hasPub    = $zprocs | Where-Object { $_.CommandLine -like '*share public -n public:do591xskc0aa*' }
+$hasRelay  = $vprocs | Where-Object { $_.CommandLine -like '*relay -config*' -and $_.CommandLine -like '*run\production*' }
+$hasClient = $vprocs | Where-Object { $_.CommandLine -like '*client -config*' -and $_.CommandLine -like '*run\production*' }
+$hasNode1  = $vprocs | Where-Object { $_.CommandLine -like '*agent -config*' -and $_.CommandLine -like '*node-sim*' }
 
 if (-not $hasPriv) {
     Start-Process -FilePath $zrok `
@@ -255,7 +269,7 @@ if (-not $hasPriv) {
         -WindowStyle Hidden `
         -RedirectStandardOutput "$logs\zrok-private.log" `
         -RedirectStandardError "$logs\zrok-private.err.log"
-    Add-Content "$logs\run-shares.log" ("{0}: restarted private share (viaduct-relay)" -f (Get-Date -Format o))
+    Write-Output ("{0}: restarted private share (viaduct-relay)" -f (Get-Date -Format o))
 }
 
 if (-not $hasPub) {
@@ -268,7 +282,34 @@ if (-not $hasPub) {
         -WindowStyle Hidden `
         -RedirectStandardOutput "$logs\zrok-public.log" `
         -RedirectStandardError "$logs\zrok-public.err.log"
-    Add-Content "$logs\run-shares.log" ("{0}: republished public share do591xskc0aa" -f (Get-Date -Format o))
+    Write-Output ("{0}: republished public share do591xskc0aa" -f (Get-Date -Format o))
+}
+
+if (-not $hasRelay) {
+    Start-Process -FilePath $exe `
+        -ArgumentList ('relay -config "{0}\relay.json"' -f $prod) `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput "$logs\relay.log" `
+        -RedirectStandardError "$logs\relay.err.log"
+    Write-Output ("{0}: restarted relay" -f (Get-Date -Format o))
+}
+
+if (-not $hasClient) {
+    Start-Process -FilePath $exe `
+        -ArgumentList ('client -config "{0}\client.json"' -f $prod) `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput "$logs\client.log" `
+        -RedirectStandardError "$logs\client.err.log"
+    Write-Output ("{0}: restarted client" -f (Get-Date -Format o))
+}
+
+if (-not $hasNode1) {
+    Start-Process -FilePath $exe `
+        -ArgumentList ('agent -config "{0}\node-sim\agent.json"' -f $prod) `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput "$prod\node-sim\agent.log" `
+        -RedirectStandardError "$prod\node-sim\agent.err"
+    Write-Output ("{0}: restarted node-1" -f (Get-Date -Format o))
 }
 '@)
     $shrBat = Join-Path $prod "run-shares.bat"

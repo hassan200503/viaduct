@@ -797,7 +797,9 @@
       var platform = [n.os, n.arch].filter(Boolean).join("/");
       var host = n.hostname || "unknown host";
       var ips = (n.ips && n.ips.length) ? n.ips.join(", ") : "no reported address";
-      var since = n.since ? ago(n.since) : "—";
+      var since = n.state === "offline"
+        ? (n.last_seen ? "last seen " + ago(n.last_seen) : "never seen")
+        : (n.since ? ago(n.since) : "—");
       var state = n.state === "active"
         ? '<span class="node-state active">active</span>'
         : (n.state === "offline"

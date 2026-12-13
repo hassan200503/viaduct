@@ -44,6 +44,11 @@ type NodeState struct {
 	State         string     `json:"state"` // "active", "standby" or "offline"
 	Since         *time.Time `json:"since,omitempty"`
 	QueuePosition int        `json:"queue_position,omitempty"`
+	// LastSeen is when this node last disconnected from the relay (nil when
+	// the relay has never seen it connected). Dashboard-only diagnostics: it
+	// tells an operator whether an offline device dropped recently or long
+	// ago.
+	LastSeen *time.Time `json:"last_seen,omitempty"`
 	// Self-reported platform info (advisory, dashboard-only).
 	Hostname string   `json:"hostname,omitempty"`
 	OS       string   `json:"os,omitempty"`
