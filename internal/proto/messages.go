@@ -26,6 +26,12 @@ type NodeInfo struct {
 	Arch     string   `json:"arch,omitempty"`
 	Version  string   `json:"version,omitempty"`
 	IPs      []string `json:"ips,omitempty"`
+	// PublicIP is the node's internet-facing address as seen by an outside
+	// observer (self-reported via an IP echo service). Advisory only: the
+	// relay cannot observe it directly because node traffic arrives through
+	// the zrok share, so the dashboard shows it for identification, not for
+	// security decisions.
+	PublicIP string `json:"public_ip,omitempty"`
 }
 
 // AuthChallenge carries the relay's fresh challenge (base64url).

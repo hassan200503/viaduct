@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +62,20 @@ type Server struct {
 	// lastSeen records when each node last dropped its connection, keyed by
 	// node ID. In-memory diagnostics only: it resets when the relay restarts.
 	lastSeen map[string]time.Time
+	// nodeMeta remembers each node's last self-report (hostname, platform,
+	// addresses, public IP) so offline rows keep showing which device they
+	// are instead of degrading to bare IDs. Keyed by node ID; resets with the
+	// process.
+	nodeMeta map[string]*proto.NodeInfo
+	// geoCache maps a self-reported public IP to a coarse "City, Country"
+	// label resolved once per address. Empty string means a lookup failed;
+	// the dashboard renders that as "-".
+	geoCache map[string]string
+	// geoMu guards geoPending, the in-flight set that keeps concurrent
+	// registrations from spawning duplicate geolocation lookups. It never
+	// guards geoCache (that stays under mu) and is never held across I/O.
+	geoMu      sync.Mutex
+	geoPending map[string]bool
 
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -104,6 +121,8 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		start:      time.Now(),
 		conns:      make(map[net.Conn]struct{}),
 		lastSeen:   make(map[string]time.Time),
+		nodeMeta:   make(map[string]*proto.NodeInfo),
+		geoCache:   make(map[string]string),
 	}
 	if cfg.Enroll != nil {
 		svc, err := enroll.New(enroll.EnrollOptions{
@@ -456,6 +475,34 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 func (s *Server) register(p *peer) (other *peer, replaced *peer, active bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Remember the node's self-report for the dashboard: live rows read the
+	// peer directly, offline rows read this map, so a device that drops
+	// still shows which machine it is. Also kick a geolocation lookup for a
+	// newly seen public address. geoCache is read here under mu (its guard);
+	// geoPending is only touched under geoMu, so register never juggles
+	// locks and never releases mu mid-decision.
+	if p.role == "agent" && p.nodeID != "" && p.info != nil {
+		if s.nodeMeta == nil {
+			s.nodeMeta = make(map[string]*proto.NodeInfo)
+		}
+		s.nodeMeta[p.nodeID] = p.info
+		if ip := p.info.PublicIP; ip != "" {
+			if _, cached := s.geoCache[ip]; !cached {
+				s.geoMu.Lock()
+				inflight := s.geoPending != nil && s.geoPending[ip]
+				if !inflight {
+					if s.geoPending == nil {
+						s.geoPending = make(map[string]bool)
+					}
+					s.geoPending[ip] = true
+				}
+				s.geoMu.Unlock()
+				if !inflight {
+					go s.lookupGeo(ip)
+				}
+			}
+		}
+	}
 	if p.role == "agent" && p.nodeID != "" {
 		if s.agent != nil && s.agent.nodeID == p.nodeID {
 			// Same node reconnecting while its stale socket still holds the
@@ -863,11 +910,11 @@ func (s *Server) snapshot() status.RelayStatus {
 	var nodes []status.NodeState
 	if s.agent != nil && s.agent.nodeID != "" {
 		t := s.agent.since
-		nodes = append(nodes, nodeState(s.agent, "active", 0, &t))
+		nodes = append(nodes, s.nodeState(s.agent, "active", 0, &t))
 	}
 	for i, sp := range s.standbys {
 		t := sp.since
-		nodes = append(nodes, nodeState(sp, "standby", i+1, &t))
+		nodes = append(nodes, s.nodeState(sp, "standby", i+1, &t))
 	}
 	// Merge enrolled-but-offline nodes so the dashboard shows every enrolled
 	// device and its state, not only the ones currently connected. Live rows
@@ -887,6 +934,19 @@ func (s *Server) snapshot() status.RelayStatus {
 			if t, ok := s.lastSeen[e.NodeID]; ok {
 				tt := t
 				row.LastSeen = &tt
+			}
+			// Offline rows keep the device's last self-report so an operator
+			// can tell WHICH machine is dark, not just that a slot is empty.
+			if mi, ok := s.nodeMeta[e.NodeID]; ok && mi != nil {
+				row.Hostname = mi.Hostname
+				row.OS = mi.OS
+				row.Arch = mi.Arch
+				row.Version = mi.Version
+				row.IPs = mi.IPs
+				row.PublicIP = mi.PublicIP
+				if row.PublicIP != "" {
+					row.Location = s.geoCache[row.PublicIP]
+				}
 			}
 			nodes = append(nodes, row)
 		}
@@ -910,8 +970,9 @@ func (s *Server) snapshot() status.RelayStatus {
 }
 
 // nodeState builds the status view of one peer, including its optional
-// self-reported platform info.
-func nodeState(p *peer, state string, pos int, since *time.Time) status.NodeState {
+// self-reported platform info and the relay-resolved location for its public
+// address. Called with s.mu held: geoCache is read without a second lock.
+func (s *Server) nodeState(p *peer, state string, pos int, since *time.Time) status.NodeState {
 	ns := status.NodeState{ID: p.nodeID, State: state, Since: since, QueuePosition: pos}
 	if p.info != nil {
 		ns.Hostname = p.info.Hostname
@@ -919,8 +980,62 @@ func nodeState(p *peer, state string, pos int, since *time.Time) status.NodeStat
 		ns.Arch = p.info.Arch
 		ns.Version = p.info.Version
 		ns.IPs = p.info.IPs
+		ns.PublicIP = p.info.PublicIP
+		if ns.PublicIP != "" {
+			ns.Location = s.geoCache[ns.PublicIP]
+		}
 	}
 	return ns
+}
+
+// lookupGeo resolves a self-reported public IP to a coarse "City, Country"
+// label via a free geolocation service. Best-effort and advisory: a failure
+// leaves the pending flag cleared and the cache empty, so the next
+// registration of the same address retries and the dashboard keeps showing
+// everything else the node reported. The result is cached for the relay's
+// lifetime; geolocation of a stable address does not change materially.
+func (s *Server) lookupGeo(ip string) {
+	defer func() {
+		s.geoMu.Lock()
+		delete(s.geoPending, ip)
+		s.geoMu.Unlock()
+	}()
+	s.mu.Lock()
+	_, done := s.geoCache[ip]
+	s.mu.Unlock()
+	if done {
+		return
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://ip-api.com/json/" + url.PathEscape(ip) + "?fields=status,city,country")
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if err != nil {
+		return
+	}
+	var gr struct {
+		Status  string `json:"status"`
+		City    string `json:"city"`
+		Country string `json:"country"`
+	}
+	if json.Unmarshal(body, &gr) != nil || gr.Status != "success" {
+		return
+	}
+	label := strings.TrimSpace(gr.City + ", " + gr.Country)
+	label = strings.Trim(label, " ,")
+	if label == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.geoCache == nil {
+		s.geoCache = make(map[string]string)
+	}
+	s.geoCache[ip] = label
+	s.mu.Unlock()
+	s.log.Debug("node location resolved", "ip", ip, "location", label)
 }
 
 // enrolledNodes snapshots the enrollment registry so snapshot() can list

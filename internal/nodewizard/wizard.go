@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,25 @@ import (
 	"github.com/hassan200503/viaduct/internal/enroll"
 	"github.com/hassan200503/viaduct/internal/version"
 )
+
+// binDigest returns the hex SHA-256 and byte size of a served binary so
+// node supervisors can verify downloads before swapping them in.
+func binDigest(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), st.Size(), nil
+}
 
 // StateFunc reports the live registry state for a node id: "active",
 // "standby", or "" when the node is not currently connected.
@@ -80,6 +100,36 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 		w.Header().Set("Content-Length", strconv.Itoa(len(buf)))
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(buf)
+	})
+	mux.HandleFunc("/bin/manifest.txt", func(w http.ResponseWriter, r *http.Request) {
+		entries, err := os.ReadDir(binDir)
+		if err != nil {
+			http.Error(w, "no binary dir", http.StatusNotFound)
+			return
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() && binAllow.MatchString(e.Name()) {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		var b strings.Builder
+		for _, name := range names {
+			p := filepath.Join(binDir, name)
+			sum, size, err := binDigest(p)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(&b, "%s %d %s\n", name, size, sum)
+		}
+		if b.Len() == 0 {
+			http.Error(w, "no binaries built", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(b.String()))
 	})
 	mux.HandleFunc("/bin/", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/bin/")
@@ -532,6 +582,31 @@ if [ -z "$ZROK" ] || [ -z "$ZBIN" ]; then
   # No zrok leg: point the agent straight at the relay (LAN/public deployments).
   sed -i.bak "s#\"relay\": *\"[^\"]*\"#\"relay\": \"$RELAY_DIRECT\"#" agent.json && rm -f agent.json.bak
 fi
+cat > update-node.sh <<UPD
+#!/bin/sh
+# Viaduct node self-update, run after the node process exits. Baked in at
+# install time: relay base "$BASE", binary "$B", build sha "$VSHA".
+cd "\$(dirname "\$0")"
+curl -fsS --connect-timeout 15 --max-time 60 -o manifest.new "$BASE/bin/manifest.txt" 2>/dev/null || { rm -f manifest.new; exit 0; }
+NSHA=\$(awk '/^$B /{print \$3}' manifest.new)
+CSHA=\$(cat viaduct.sha 2>/dev/null)
+[ -n "\$CSHA" ] || CSHA="$VSHA"
+if [ -n "\$NSHA" ] && [ "\$NSHA" != "\$CSHA" ]; then
+  curl -fL --connect-timeout 15 --max-time 900 -o viaduct.new "$BASE/bin/$B" 2>/dev/null
+  if [ -f viaduct.new ] && sha256sum viaduct.new 2>/dev/null | awk '{print \$1}' | grep -qi "\$NSHA"; then
+    rm -f viaduct.old
+    mv viaduct viaduct.old 2>/dev/null
+    mv viaduct.new viaduct
+    chmod +x viaduct
+    echo "\$NSHA" > viaduct.sha
+  else
+    rm -f viaduct.new
+  fi
+fi
+rm -f manifest.new
+exit 0
+UPD
+chmod +x update-node.sh
 cat > run-node.sh <<'LOOP'
 #!/bin/sh
 cd "$(dirname "$0")"
@@ -561,6 +636,8 @@ fi
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 while true; do
   ./viaduct agent -config agent.json >> node.log 2>&1
+  # Node process exited: opportunistically self-update before restarting.
+  [ -f update-node.sh ] && ./update-node.sh >/dev/null 2>&1
   sleep 5
 done
 LOOP
@@ -635,6 +712,43 @@ goto :dl_v
 echo [3/5] writing configuration...
 viaduct.exe node-init -config node.json -dir "%DIR%" || goto :fail
 del node.json
+rem Self-update script: written line-by-line (no parenthesized block) so
+rem parens in the generated text can never break the installer's parser.
+> "%DIR%\update-node.bat" echo @echo off
+>> "%DIR%\update-node.bat" echo rem Viaduct node self-update, called by run-node.bat every ~30 minutes.
+>> "%DIR%\update-node.bat" echo rem When the relay's manifest differs from the installed build: rename the
+>> "%DIR%\update-node.bat" echo rem running exe aside - allowed while running - rename the new one in,
+>> "%DIR%\update-node.bat" echo rem kill the old process, and let the supervisor restart the new build.
+>> "%DIR%\update-node.bat" echo cd /d "%DIR%"
+>> "%DIR%\update-node.bat" echo set "CURSHA=__SHA_viaduct-windows-amd64.exe__"
+>> "%DIR%\update-node.bat" echo if exist viaduct.sha set /p CURSHA=^<viaduct.sha
+>> "%DIR%\update-node.bat" echo curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o manifest.new "%BASE%/bin/manifest.txt" 2^>nul
+>> "%DIR%\update-node.bat" echo if errorlevel 1 goto :cleanup
+>> "%DIR%\update-node.bat" echo set "VSHA_NEW="
+>> "%DIR%\update-node.bat" echo for /f "tokens=3" %%%%S in ('%SystemRoot%\System32\findstr.exe /b /c:"viaduct-windows-amd64.exe " manifest.new') do set "VSHA_NEW=%%%%S"
+>> "%DIR%\update-node.bat" echo if not defined VSHA_NEW goto :cleanup
+>> "%DIR%\update-node.bat" echo if /i "%%VSHA_NEW%%"=="%%CURSHA%%" goto :cleanup
+>> "%DIR%\update-node.bat" echo del viaduct.exe.old ^>nul 2^>^&1
+>> "%DIR%\update-node.bat" echo set /a UTRIES=0
+>> "%DIR%\update-node.bat" echo :u_dl
+>> "%DIR%\update-node.bat" echo set /a UTRIES+=1
+>> "%DIR%\update-node.bat" echo if %%UTRIES%% GTR 12 goto :cleanup
+>> "%DIR%\update-node.bat" echo curl -fL -C - --connect-timeout 15 --max-time 900 -o viaduct.exe.new "%BASE%/bin/viaduct-windows-amd64.exe" 2^>nul
+>> "%DIR%\update-node.bat" echo if errorlevel 1 goto :u_dl
+>> "%DIR%\update-node.bat" echo %SystemRoot%\System32\certutil.exe -hashfile viaduct.exe.new SHA256 ^| %SystemRoot%\System32\findstr.exe /i "%%VSHA_NEW%%" ^>nul
+>> "%DIR%\update-node.bat" echo if errorlevel 1 goto :u_bad
+>> "%DIR%\update-node.bat" echo ren viaduct.exe viaduct.exe.old ^>nul 2^>^&1
+>> "%DIR%\update-node.bat" echo ren viaduct.exe.new viaduct.exe ^>nul 2^>^&1
+>> "%DIR%\update-node.bat" echo %SystemRoot%\System32\taskkill.exe /IM viaduct.exe /F ^>nul 2^>^&1
+>> "%DIR%\update-node.bat" echo echo %%VSHA_NEW%%^>viaduct.sha
+>> "%DIR%\update-node.bat" echo echo [update] node binary updated; restarting on the new build.
+>> "%DIR%\update-node.bat" echo goto :cleanup
+>> "%DIR%\update-node.bat" echo :u_bad
+>> "%DIR%\update-node.bat" echo del viaduct.exe.new ^>nul 2^>^&1
+>> "%DIR%\update-node.bat" echo goto :cleanup
+>> "%DIR%\update-node.bat" echo :cleanup
+>> "%DIR%\update-node.bat" echo del manifest.new ^>nul 2^>^&1
+>> "%DIR%\update-node.bat" echo exit /b 0
 if "%ZROK%"=="" goto :writerunner
 echo [4/5] downloading the zrok access leg (takes 1-3 minutes, watch the bar)...
 set /a ZTRIES=0
@@ -677,14 +791,20 @@ goto :writerunner
 > "%DIR%\run-node.bat" (
   echo @echo off
   echo cd /d "%DIR%"
+  echo set /a TICKS=0
   echo start "viaduct-zrok" /min cmd /c "%DIR%\run-zrok.bat"
   echo start "viaduct-node" /min cmd /c "%DIR%\run-viaduct.bat"
   echo :loop
+  echo set /a TICKS+=1
+  echo if %%TICKS%% GEQ 360 ^(
+  echo   set "TICKS=0"
+  echo   call "%DIR%\update-node.bat"
+  echo ^)
   echo %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq zrok2.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "zrok2.exe" ^>nul
   echo if errorlevel 1 start "viaduct-zrok" /min cmd /c "%DIR%\run-zrok.bat"
   echo %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq viaduct.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "viaduct.exe" ^>nul
   echo if errorlevel 1 start "viaduct-node" /min cmd /c "%DIR%\run-viaduct.bat"
-  echo %SystemRoot%\System32\timeout.exe /t 5 /nobreak ^>nul
+  echo %%%%SystemRoot%%%%\System32\timeout.exe /t 5 /nobreak ^>nul
   echo goto loop
 )
 goto :startit
@@ -694,7 +814,9 @@ goto :startit
   echo cd /d "%DIR%"
   echo :loop
   echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
-  echo %SystemRoot%\System32\timeout.exe /t 5 /nobreak ^>nul
+  echo rem node process exited: check for a new build before restarting it.
+  echo call "%DIR%\update-node.bat"
+  echo %%%%SystemRoot%%%%\System32\timeout.exe /t 5 /nobreak ^>nul
   echo goto loop
 )
 :startit

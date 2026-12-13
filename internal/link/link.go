@@ -8,9 +8,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -210,9 +213,10 @@ func (c *Conn) Close() error { return c.conn.Close() }
 // to collect any field is fine: the info is dashboard-only, never load-bearing.
 func selfInfo() *proto.NodeInfo {
 	ni := &proto.NodeInfo{
-		OS:      runtime.GOOS,
-		Arch:    runtime.GOARCH,
-		Version: version.Version,
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		Version:  version.Version,
+		PublicIP: publicIP(),
 	}
 	if h, err := os.Hostname(); err == nil {
 		ni.Hostname = h
@@ -230,4 +234,41 @@ func selfInfo() *proto.NodeInfo {
 		}
 	}
 	return ni
+}
+
+// pubIPCache remembers the last successfully observed public address so a
+// reconnecting node does not hammer the echo service during network flaps.
+var pubIPCache struct {
+	mu sync.Mutex
+	ip string
+	at time.Time
+}
+
+// publicIP best-effort fetches this machine's internet-facing address from an
+// IP echo service. Every failure is non-fatal: the field is advisory and the
+// relay renders an empty address as "-", so a node behind a blocked egress
+// still registers with everything else it knows about itself. A stale value
+// from a previous successful fetch is preferred over an empty one.
+func publicIP() string {
+	pubIPCache.mu.Lock()
+	defer pubIPCache.mu.Unlock()
+	if pubIPCache.ip != "" && time.Since(pubIPCache.at) < time.Hour {
+		return pubIPCache.ip
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("https://api.ipify.org")
+	if err != nil {
+		return pubIPCache.ip
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil {
+		return pubIPCache.ip
+	}
+	ip := strings.TrimSpace(string(body))
+	if net.ParseIP(ip) == nil {
+		return pubIPCache.ip
+	}
+	pubIPCache.ip, pubIPCache.at = ip, time.Now()
+	return ip
 }

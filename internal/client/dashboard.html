@@ -796,7 +796,14 @@
     var rows = nodes.map(function (n) {
       var platform = [n.os, n.arch].filter(Boolean).join("/");
       var host = n.hostname || "unknown host";
-      var ips = (n.ips && n.ips.length) ? n.ips.join(", ") : "no reported address";
+      var ver = n.version ? ' <span class="chip">' + esc(n.version) + '</span>' : '';
+      var addr;
+      if (n.public_ip) {
+        addr = '<span class="addr-pub">' + esc(n.public_ip) + '</span>'
+          + (n.location ? ' <span class="chip">' + esc(n.location) + '</span>' : '');
+      } else {
+        addr = (n.ips && n.ips.length) ? n.ips.join(", ") : "no reported address";
+      }
       var since = n.state === "offline"
         ? (n.last_seen ? "last seen " + ago(n.last_seen) : "never seen")
         : (n.since ? ago(n.since) : "—");
@@ -813,8 +820,8 @@
       return '<tr class="' + (n.state === "active" ? "active-row" : "") + '">'
         + '<td class="node-id">' + esc(n.id) + '</td>'
         + '<td>' + state + '</td>'
-        + '<td class="node-platform">' + esc(host) + (platform ? ' <span class="chip">' + esc(platform) + '</span>' : '') + '</td>'
-        + '<td class="node-ips">' + esc(ips) + '</td>'
+        + '<td class="node-platform">' + esc(host) + (platform ? ' <span class="chip">' + esc(platform) + '</span>' : '') + ver + '</td>'
+        + '<td class="node-ips">' + addr + '</td>'
         + '<td class="node-ips">' + esc(since) + '</td>'
         + '<td style="text-align:right">' + action + '</td>'
         + '</tr>';

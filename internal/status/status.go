@@ -55,6 +55,13 @@ type NodeState struct {
 	Arch     string   `json:"arch,omitempty"`
 	Version  string   `json:"version,omitempty"`
 	IPs      []string `json:"ips,omitempty"`
+	// PublicIP is the node's self-reported internet-facing address and
+	// Location its coarse geolocation ("City, Country") resolved relay-side
+	// from that address. Both are dashboard-only identification aids: the
+	// relay never sees node source addresses directly (traffic arrives via
+	// the zrok share), so an empty value simply renders as "-".
+	PublicIP string `json:"public_ip,omitempty"`
+	Location string `json:"location,omitempty"`
 }
 
 // RelayStatus is the relay's view of the world. It is safe to expose on the
