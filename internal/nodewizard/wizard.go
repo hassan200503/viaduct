@@ -65,7 +65,7 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 		t := r.URL.Query().Get("t")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(wizardPage(svc, t, state, r.UserAgent())))
+		_, _ = w.Write([]byte(wizardPage(svc, t, state, r.UserAgent(), requestBase(r))))
 	})
 	mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
@@ -378,7 +378,7 @@ func pickPlatform(ua string) string {
 // (no external assets) so it works on any phone browser. The visitor's
 // platform is auto-detected from the User-Agent: the matching flow is shown
 // as one primary action and the page starts the Windows installer by itself.
-func wizardPage(svc *enroll.Service, token string, state StateFunc, ua string) string {
+func wizardPage(svc *enroll.Service, token string, state StateFunc, ua string, base string) string {
 	platform := pickPlatform(ua)
 	var b strings.Builder
 	b.WriteString("<!doctype html><html><head><meta charset=utf-8>")
@@ -387,7 +387,7 @@ func wizardPage(svc *enroll.Service, token string, state StateFunc, ua string) s
 	b.WriteString(`body{font-family:system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem;line-height:1.5;color:#111}
 code,pre{background:#f2f2f2;border-radius:6px;padding:2px 6px;overflow-x:auto;display:block;white-space:pre-wrap;word-break:break-all}
 .btn{display:inline-block;background:#0a7d4f;color:#fff;padding:.7rem 1.1rem;border-radius:8px;text-decoration:none;font-weight:600}
-ol li{margin:.4rem 0}h2{margin-top:1.6rem}.muted{color:#666;font-size:.9rem}`)
+ol li{margin:.4rem 0}h2{margin-top:1.6rem}.muted{color:#666;font-size:.9rem}.cmd{user-select:all;-webkit-user-select:all;font-weight:600;padding:.7rem;cursor:pointer}`)
 	b.WriteString("</style></head><body>")
 	b.WriteString(`<h1>Viaduct node setup</h1>`)
 	b.WriteString(`<p class=muted>Viaduct v` + html.EscapeString(version.Version) +
@@ -413,7 +413,7 @@ ol li{margin:.4rem 0}h2{margin-top:1.6rem}.muted{color:#666;font-size:.9rem}`)
 		} else {
 			b.WriteString(`<p><b>Shared link</b> — every device that sets up with it becomes its own node. ` +
 				fmt.Sprint(left) + ` of ` + fmt.Sprint(entry.MaxUses) + ` device slots left.</p>`)
-			writeFlows(&b, platform, token)
+			writeFlows(&b, platform, token, base)
 			b.WriteString(`<h2>What this does</h2><ol>`)
 			b.WriteString(`<li>Downloads the Viaduct node software for your device.</li>`)
 			b.WriteString(`<li>Exchanges this link for this device's own credentials.</li>`)
@@ -422,7 +422,7 @@ ol li{margin:.4rem 0}h2{margin-top:1.6rem}.muted{color:#666;font-size:.9rem}`)
 		}
 	case entry.NodeID == "":
 		b.WriteString(`<p>This link is <b>unused</b> and works on this device once.</p>`)
-		writeFlows(&b, platform, token)
+		writeFlows(&b, platform, token, base)
 		b.WriteString(`<h2>What this does</h2><ol>`)
 		b.WriteString(`<li>Downloads the Viaduct node software for your device.</li>`)
 		b.WriteString(`<li>Exchanges this single-use link for device credentials.</li>`)
@@ -442,42 +442,61 @@ ol li{margin:.4rem 0}h2{margin-top:1.6rem}.muted{color:#666;font-size:.9rem}`)
 			}
 		}
 	}
+	b.WriteString(`<script>
+function copyCmd(btn, id){
+  var t=document.getElementById(id).textContent.trim();
+  function ok(){btn.textContent="Copied - paste it in Termux (or a terminal), press enter";}
+  function fail(){btn.textContent="Long-press the command box above, choose Select all, then Copy";}
+  function legacy(){
+    var ta=document.createElement("textarea");ta.value=t;
+    ta.style.position="fixed";ta.style.opacity="0";
+    document.body.appendChild(ta);ta.focus();ta.select();
+    var done=false;
+    try{done=document.execCommand("copy");}catch(e){}
+    ta.remove();
+    if(done){ok();}else{fail();}
+  }
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(t).then(ok,legacy);
+  } else { legacy(); }
+}
+</script>`)
 	b.WriteString(`</body></html>`)
 	return b.String()
 }
 
 // writeFlows renders the platform-matched setup flow as the primary action,
 // with the other platforms folded away.
-func writeFlows(b *strings.Builder, platform, token string) {
+func writeFlows(b *strings.Builder, platform, token, base string) {
 	switch platform {
 	case "android":
-		b.WriteString(androidSection(token))
-		b.WriteString(otherPlatform(`<details><summary>Not Android? Windows / Linux / Mac</summary>`, token, `</details>`))
+		b.WriteString(androidSection(base, token))
+		b.WriteString(otherPlatform(`<details><summary>Not Android? Windows / Linux / Mac</summary>`, token, `</details>`, base))
 	case "windows":
 		b.WriteString(windowsSection(token))
-		b.WriteString(otherPlatform(`<details><summary>Not Windows? Android / Linux / Mac</summary>`, token, `</details>`))
+		b.WriteString(otherPlatform(`<details><summary>Not Windows? Android / Linux / Mac</summary>`, token, `</details>`, base))
 	case "ios":
 		b.WriteString(`<p><b>iPhone / iPad:</b> iOS does not allow background relay apps. Use this link on an Android phone, a Windows PC or a Linux/Mac machine instead — any of them can host a node for you.</p>`)
-		b.WriteString(otherPlatform(`<details><summary>Set up on another device</summary>`, token, `</details>`))
+		b.WriteString(otherPlatform(`<details><summary>Set up on another device</summary>`, token, `</details>`, base))
 	case "mac":
-		b.WriteString(linuxSection(token))
-		b.WriteString(otherPlatform(`<details><summary>Not Mac? Android / Windows</summary>`, token, `</details>`))
+		b.WriteString(linuxSection(base, token))
+		b.WriteString(otherPlatform(`<details><summary>Not Mac? Android / Windows</summary>`, token, `</details>`, base))
 	case "linux":
-		b.WriteString(linuxSection(token))
-		b.WriteString(otherPlatform(`<details><summary>Not Linux? Android / Windows / Mac</summary>`, token, `</details>`))
+		b.WriteString(linuxSection(base, token))
+		b.WriteString(otherPlatform(`<details><summary>Not Linux? Android / Windows / Mac</summary>`, token, `</details>`, base))
 	default:
-		b.WriteString(androidSection(token))
+		b.WriteString(androidSection(base, token))
 		b.WriteString(windowsSection(token))
-		b.WriteString(linuxSection(token))
+		b.WriteString(linuxSection(base, token))
 	}
 }
 
-func otherPlatform(open, token, close string) string {
+func otherPlatform(open, token, close, base string) string {
 	var b strings.Builder
 	b.WriteString(open)
-	b.WriteString(androidSection(token))
+	b.WriteString(androidSection(base, token))
 	b.WriteString(windowsSection(token))
-	b.WriteString(linuxSection(token))
+	b.WriteString(linuxSection(base, token))
 	b.WriteString(close)
 	return b.String()
 }
@@ -492,12 +511,17 @@ func findEntry(svc *enroll.Service, token string) *enroll.Entry {
 	return nil
 }
 
-func androidSection(token string) string {
+func androidSection(base, token string) string {
 	var b strings.Builder
+	cmd := `curl -fsSL "` + base + `/a.sh?t=` + html.EscapeString(token) + `" | sh`
 	b.WriteString(`<h2>Android (Termux)</h2><ol>`)
 	b.WriteString(`<li>Install <a href="https://f-droid.org/en/packages/com.termux/">Termux</a> once (F-Droid), if you don't have it. <a href="https://f-droid.org/F-Droid.apk">Direct APK</a>.</li>`)
 	b.WriteString(`<li>Open Termux, paste the command, press enter:</li></ol>`)
-	b.WriteString(`<p><button class=btn onclick="navigator.clipboard.writeText(new URL('/a.sh?t=` + html.EscapeString(token) + `', location.href).href).then(()=>this.textContent='Copied — open Termux, paste, press enter').catch(()=>this.textContent='Long-press this button to copy')">Copy the setup command</button></p>`)
+	// The command is always visible and one tap selects it whole
+	// (user-select:all): mobile browsers often refuse the clipboard API,
+	// so manual long-press copy must work with zero extra steps.
+	b.WriteString(`<pre id=cmd-android class=cmd>` + html.EscapeString(cmd) + `</pre>`)
+	b.WriteString(`<p><button class=btn onclick="copyCmd(this,'cmd-android')">Copy the setup command</button></p>`)
 	b.WriteString(`<p class=muted>Android does not let a web page run commands inside Termux, so copy-paste is the one step. The installer does everything else, keeps the node alive (wake lock) and restarts it if it ever stops.</p>`)
 	b.WriteString(`<p class=muted>Android 12+ may stop background apps: run <code>adb shell settings put global settings_enable_monitor_phantom_procs false</code> once from a computer, or keep the Termux app open. Termux:Boot (F-Droid) adds full autostart.</p>`)
 	return b.String()
@@ -530,11 +554,12 @@ func windowsSection(token string) string {
 	return b.String()
 }
 
-func linuxSection(token string) string {
+func linuxSection(base, token string) string {
 	var b strings.Builder
+	cmd := `curl -fsSL "` + base + `/a.sh?t=` + html.EscapeString(token) + `" | sh`
 	b.WriteString(`<h2>Linux / Mac</h2><p>Open a terminal, paste, press enter:</p>`)
-	b.WriteString(`<p><button class=btn onclick="navigator.clipboard.writeText(new URL('/a.sh?t=` + html.EscapeString(token) + `', location.href).href).then(()=>this.textContent='Copied — paste in a terminal, press enter').catch(()=>this.textContent='Long-press this button to copy')">Copy the setup command</button></p>`)
-	b.WriteString(`<pre>curl -fsSL "<b>the a.sh link</b>" | sh</pre>`)
+	b.WriteString(`<pre id=cmd-linux class=cmd>` + html.EscapeString(cmd) + `</pre>`)
+	b.WriteString(`<p><button class=btn onclick="copyCmd(this,'cmd-linux')">Copy the setup command</button></p>`)
 	return b.String()
 }
 
