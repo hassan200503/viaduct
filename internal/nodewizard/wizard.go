@@ -579,9 +579,9 @@ mkdir -p "$DIR"
 cd "$DIR"
 ARCH="$(uname -m)"
 case "$ARCH" in
-  aarch64|arm64)  B=viaduct-android-arm64;  ZBIN=zrok2-linux-arm64; VSHA="__SHA_viaduct-android-arm64__"; ZSHA="__SHA_zrok2-linux-arm64__" ;;
-  x86_64|amd64)   B=viaduct-linux-amd64;    ZBIN=zrok2-linux-amd64; VSHA="__SHA_viaduct-linux-amd64__";     ZSHA="__SHA_zrok2-linux-amd64__" ;;
-  armv7l|armv8l)  B=viaduct-linux-arm;      ZBIN="";                VSHA="__SHA_viaduct-linux-arm__";       ZSHA="" ;;
+  aarch64|arm64)  B=viaduct-android-arm64;  VSZ="__SIZE_viaduct-android-arm64__";  ZBIN=zrok2-linux-arm64; ZSZ="__SIZE_zrok2-linux-arm64__";  VSHA="__SHA_viaduct-android-arm64__";  ZSHA="__SHA_zrok2-linux-arm64__"  ;;
+  x86_64|amd64)   B=viaduct-linux-amd64;    VSZ="__SIZE_viaduct-linux-amd64__";    ZBIN=zrok2-linux-amd64; ZSZ="__SIZE_zrok2-linux-amd64__";  VSHA="__SHA_viaduct-linux-amd64__";    ZSHA="__SHA_zrok2-linux-amd64__"  ;;
+  armv7l|armv8l)  B=viaduct-linux-arm;      VSZ="__SIZE_viaduct-linux-arm__";      ZBIN="";                ZSZ="";                            VSHA="__SHA_viaduct-linux-arm__";      ZSHA=""                           ;;
   *) echo "unsupported architecture: $ARCH"; exit 1 ;;
 esac
 # sha_ok <file> <hash>: exit 0 when the file's SHA-256 matches.
@@ -617,18 +617,39 @@ else
     fi
   fi
 fi
-echo "[2/5] downloading viaduct ($B) — about 12 MB, typically 1-3 minutes; watch the bar..."
-VSZ="__SIZE_${B}__"
+echo "[2/5] downloading viaduct ($B) — about 9 MB, typically 1-3 minutes; watch the bar..."
 FSZ=0; [ -f viaduct ] && FSZ=$(wc -c < viaduct | tr -d ' ')
 if [ "$FSZ" = "$VSZ" ] && sha_ok viaduct "$VSHA"; then
   echo "  already downloaded and verified; skipping."
 else
+  # A partial left by an earlier run of a DIFFERENT build must never be
+  # resumed: old bytes glued to this build's tail can never verify. The
+  # sidecar records which build a partial belongs to.
+  if [ "$FSZ" != "$VSZ" ] && { [ ! -f .viaduct.meta ] || [ "$(cat .viaduct.meta 2>/dev/null)" != "$VSHA" ]; }; then
+    echo "  removing a partial left by a different build; starting fresh."
+    rm -f viaduct .viaduct.meta
+  fi
   if [ "$FSZ" = "$VSZ" ]; then
     echo "  existing download is complete but fails its checksum; restarting it."
-    rm -f viaduct
+    rm -f viaduct .viaduct.meta
   fi
-  dl "$BASE/bin/$B" viaduct || { echo "ERROR: the download kept failing; check the connection and rerun the installer."; exit 1; }
-  sha_ok viaduct "$VSHA" || { echo "ERROR: the viaduct download was corrupted; rerun the installer."; exit 1; }
+  VOK=0
+  for VATTEMPT in 1 2; do
+    echo "$VSHA" > .viaduct.meta
+    if dl "$BASE/bin/$B" viaduct && sha_ok viaduct "$VSHA"; then VOK=1; break; fi
+    if [ "$VATTEMPT" = 1 ]; then
+      echo "  download did not verify; restarting it fresh in 10s..."
+      rm -f viaduct .viaduct.meta
+      sleep 10
+    fi
+  done
+  if [ "$VOK" != 1 ]; then
+    rm -f viaduct .viaduct.meta
+    echo "ERROR: the download kept failing or arriving corrupted; check the"
+    echo "connection and rerun the installer."
+    exit 1
+  fi
+  rm -f .viaduct.meta
 fi
 chmod +x viaduct
 echo "[3/5] writing configuration..."
@@ -638,39 +659,49 @@ RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' 
 rm -f node.json
 if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
   echo "[4/5] downloading the zrok access leg ($ZBIN)..."
-  ZSZ="__SIZE_${ZBIN}__"
   ZF=0; [ -f zrok2 ] && ZF=$(wc -c < zrok2 | tr -d ' ')
-  if { [ "$ZF" = "$ZSZ" ] && sha_ok zrok2 "$ZSHA"; } || { [ "$ZF" != "$ZSZ" ] && dl "$BASE/bin/$ZBIN" zrok2 && sha_ok zrok2 "$ZSHA"; }; then
-    chmod +x zrok2
-    cat > run-zrok.sh <<ZRLOOP
-#!/bin/sh
-cd "\$(dirname "\$0")"
-while true; do
-  ./zrok2 access private "$ZROK" --headless --bind "$DIAL" >> zrok.log 2>&1
-  sleep 3
-done
-ZRLOOP
-    chmod +x run-zrok.sh
+  if [ "$ZF" = "$ZSZ" ] && sha_ok zrok2 "$ZSHA"; then
+    echo "  access leg already downloaded and verified."
   else
-    echo "  zrok2 download failed; retrying in 10s (the access leg is required)..."
-    sleep 10
-    if dl "$BASE/bin/$ZBIN" zrok2 && sha_ok zrok2 "$ZSHA"; then
-    cat > run-zrok.sh <<ZRLOOP
-#!/bin/sh
-cd "\$(dirname "\$0")"
-while true; do
-  ./zrok2 access private "$ZROK" --headless --bind "$DIAL" >> zrok.log 2>&1
-  sleep 3
-done
-ZRLOOP
-    chmod +x run-zrok.sh
-    else
+    # Same rule as the main binary: never resume a partial from a
+    # different build; the sidecar records which build it belongs to.
+    if [ "$ZF" != "$ZSZ" ] && { [ ! -f .zrok.meta ] || [ "$(cat .zrok.meta 2>/dev/null)" != "$ZSHA" ]; }; then
+      echo "  removing a stale access-leg partial; starting fresh."
+      rm -f zrok2 .zrok.meta
+    fi
+    if [ "$ZF" = "$ZSZ" ]; then
+      echo "  existing access-leg download is complete but fails its checksum; restarting it."
+      rm -f zrok2 .zrok.meta
+    fi
+    ZOK=0
+    for ZATTEMPT in 1 2; do
+      echo "$ZSHA" > .zrok.meta
+      if dl "$BASE/bin/$ZBIN" zrok2 && sha_ok zrok2 "$ZSHA"; then ZOK=1; break; fi
+      if [ "$ZATTEMPT" = 1 ]; then
+        echo "  access-leg download did not verify; restarting it fresh in 10s..."
+        rm -f zrok2 .zrok.meta
+        sleep 10
+      fi
+    done
+    if [ "$ZOK" != 1 ]; then
+      rm -f zrok2 .zrok.meta
       echo "ERROR: the access-leg download kept failing. Without it this"
       echo "device cannot reach the relay, so no node was started."
       echo "Nothing is broken - rerun the installer on a stable connection."
       exit 1
     fi
+    rm -f .zrok.meta
   fi
+  chmod +x zrok2
+    cat > run-zrok.sh <<ZRLOOP
+#!/bin/sh
+cd "\$(dirname "\$0")"
+while true; do
+  ./zrok2 access private "$ZROK" --headless --bind "$DIAL" >> zrok.log 2>&1
+  sleep 3
+done
+ZRLOOP
+  chmod +x run-zrok.sh
 fi
 if [ -z "$ZROK" ] || [ -z "$ZBIN" ]; then
   # No zrok leg: point the agent straight at the relay (LAN/public deployments).
@@ -795,13 +826,25 @@ rem wrong checksum is deleted and re-downloaded fresh.
 :dl_v
 set "FSZ=0"
 if exist viaduct.exe for %%A in (viaduct.exe) do set "FSZ=%%~zA"
+rem A partial left by an earlier run of a DIFFERENT build must never be
+rem resumed: old bytes glued to this build's tail can never verify. The
+rem sidecar records which build a partial belongs to.
+if not "%FSZ%"=="%VSZ%" if exist viaduct.exe (
+  set "RESUME_OK="
+  if exist viaduct.meta for /f "usebackq delims=" %%M in ("viaduct.meta") do if /i "%%M"=="%VSHA%" set "RESUME_OK=1"
+  if not defined RESUME_OK (
+    echo   removing a partial left by a different build; starting fresh.
+    del viaduct.exe viaduct.meta 2>nul
+  )
+)
 if "%FSZ%"=="%VSZ%" (
   certutil -hashfile viaduct.exe SHA256 2>nul | findstr /i "%VSHA%" >nul && goto :dl_v_ok
   echo   existing download is complete but fails its checksum; restarting it.
-  del viaduct.exe
+  del viaduct.exe viaduct.meta 2>nul
 )
 set /a VTRIES+=1
 if %VTRIES% GTR 12 goto :fail
+>"viaduct.meta" echo %VSHA%
 curl -fL -C - --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o viaduct.exe "%BASE%/bin/viaduct-windows-amd64.exe"
 if errorlevel 1 (
   echo   transfer interrupted - resuming in 3 seconds ^(attempt %VTRIES% of 12^)...
@@ -809,6 +852,7 @@ if errorlevel 1 (
 )
 goto :dl_v
 :dl_v_ok
+del viaduct.meta 2>nul
 echo [3/5] writing configuration...
 viaduct.exe node-init -config node.json -dir "%DIR%" || goto :fail
 del node.json
@@ -860,13 +904,22 @@ set /a ZTRIES=0
 :dl_z
 set "FSZ=0"
 if exist zrok2.exe for %%A in (zrok2.exe) do set "FSZ=%%~zA"
+if not "%FSZ%"=="%ZSZ%" if exist zrok2.exe (
+  set "ZRESUME_OK="
+  if exist zrok2.meta for /f "usebackq delims=" %%M in ("zrok2.meta") do if /i "%%M"=="%ZSHA%" set "ZRESUME_OK=1"
+  if not defined ZRESUME_OK (
+    echo   removing a stale access-leg partial; starting fresh.
+    del zrok2.exe zrok2.meta 2>nul
+  )
+)
 if "%FSZ%"=="%ZSZ%" (
   certutil -hashfile zrok2.exe SHA256 2>nul | findstr /i "%ZSHA%" >nul && goto :dl_z_ok
   echo   existing download is complete but fails its checksum; restarting it.
-  del zrok2.exe
+  del zrok2.exe zrok2.meta 2>nul
 )
 set /a ZTRIES+=1
 if %ZTRIES% GTR 12 goto :dl_z_giveup
+>"zrok2.meta" echo %ZSHA%
 curl -fL -C - --progress-bar -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o zrok2.exe "%BASE%/bin/zrok2-windows-amd64.exe"
 if errorlevel 1 (
   echo   transfer interrupted - resuming in 3 seconds ^(attempt %ZTRIES% of 12^)...
@@ -886,6 +939,7 @@ echo reach the relay, so the node was NOT started. Nothing is broken -
 echo run w.bat again on a stable connection.
 goto :fail
 :dl_z_ok
+del zrok2.meta 2>nul
 > "%DIR%\run-zrok.bat" (
   echo @echo off
   echo :loop
