@@ -15,13 +15,14 @@ $targets = @(
   @{ os = "linux";   arch = "amd64" },
   @{ os = "linux";   arch = "arm64" },
   @{ os = "linux";   arch = "arm"; goarm = "7" },
-  # Phone binary: GOOS=linux (fully static ET_EXEC, no PT_INTERP). GOOS=android
-  # emits a PIE with PT_INTERP=/system/bin/linker64; some OEM bionic linkers
-  # mangle argv (program sees its own path as the first argument), so the
-  # kernel must load the binary directly. Static linux/arm64 is the standard
-  # Termux-compatible form. Output keeps the -android- name so installers,
-  # manifests and self-update paths stay unchanged.
-  @{ os = "linux";   arch = "arm64"; outname = "viaduct-android-arm64" },
+  # Phone binary: GOOS=android (PIE, e_type 3) is the ONLY ELF form Android
+  # executes: fully static ET_EXEC binaries are refused ("unexpected
+  # e_type: 2") and a linux PIE's glibc interp path does not exist on
+  # Android. Some devices mangle argv for such binaries (the program sees
+  # its own path as the first argument); the binary itself compensates for
+  # that in cmd/viaduct.normalizeArgs, and the installer preflight
+  # self-reports the device's argv through /install-diag.
+  @{ os = "android"; arch = "arm64" },
   @{ os = "windows"; arch = "amd64" }
 )
 

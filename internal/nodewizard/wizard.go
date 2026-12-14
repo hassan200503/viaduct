@@ -721,12 +721,23 @@ echo "[3/5] writing configuration..."
 # Keep the direct relay address as fallback before the payload is destroyed.
 RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' node.json | head -1)"
 # Preflight: the binary must be able to run at all on this device before
-# anything depends on it.
+# anything depends on it. The argv probe reports exactly what the device's
+# exec layer delivered, so a distant failure can be diagnosed remotely.
 if ! VOUT=$(./viaduct version 2>&1); then
-  echo "ERROR: the viaduct binary cannot run on this device. Its output:"
-  echo "$VOUT" | head -5
-  diag "preflight: ./viaduct version failed on $(uname -m): $VOUT"
-  exit 1
+  AV=$(./viaduct argv 2>&1 | head -c 400)
+  echo "  direct exec failed; retrying with the Termux exec hook cleared..."
+  if VOUT2=$(LD_PRELOAD= ./viaduct version 2>&1); then
+    : > .clear-preload
+    diag "preflight: plain exec failed but LD_PRELOAD= works; argv probe: $AV"
+    echo "  works with LD_PRELOAD cleared; the node will start that way."
+  else
+    echo "ERROR: the viaduct binary cannot run on this device. Its output:"
+    echo "$VOUT" | head -5
+    diag "preflight: ./viaduct version failed on $(uname -m): $VOUT; argv probe: $AV"
+    exit 1
+  fi
+else
+  diag "install preflight ok on $(uname -m); argv probe: $(./viaduct argv 2>&1 | head -c 400)"
 fi
 # Materialize the node files directly from the enrollment payload. This is
 # the same transform as "viaduct node-init", done in the shell so the
@@ -878,6 +889,9 @@ fi
 ) &
 # Keep the node alive with the screen off (Termux builtin; no-op elsewhere).
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
+# Some devices exec this binary correctly only with the Termux LD_PRELOAD
+# hook out of the way; the installer records that proof in .clear-preload.
+[ -f .clear-preload ] && unset LD_PRELOAD
 while true; do
   ./viaduct agent -config agent.json >> node.log 2>&1
   # The node process exited. Self-report the log tail to the relay

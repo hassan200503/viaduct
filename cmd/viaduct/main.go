@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -21,7 +22,32 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(run(normalizeArgs(os.Args[1:], os.Args[0])))
+}
+
+// knownCommands is the set of first tokens run() dispatches on.
+var knownCommands = map[string]bool{
+	"relay": true, "agent": true, "client": true, "init": true,
+	"node-init": true, "enroll": true, "version": true, "argv": true,
+	"help": true, "-version": true, "--version": true, "-h": true, "--help": true,
+}
+
+// normalizeArgs compensates for exec layers that insert a token ahead of the
+// real command line. Some Android devices hand a freshly downloaded binary an
+// argv of [argv0, binaryPath, realArgs...] — the exec chain duplicates the
+// program path into the first argument slot, so "viaduct version" arrives as
+// if the user had typed the binary path as the subcommand. When the first
+// token is not a known command, looks like a path, and the second token is a
+// known command, the inserted token is dropped. On healthy systems the first
+// token is always a command (or absent), so this is a no-op there; a typo
+// like "viaduct agnet client" is still rejected because "agnet" is not a
+// path.
+func normalizeArgs(args []string, self string) []string {
+	if len(args) >= 2 && !knownCommands[args[0]] && knownCommands[args[1]] &&
+		(strings.ContainsAny(args[0], "/\\") || args[0] == self) {
+		return args[1:]
+	}
+	return args
 }
 
 func run(args []string) int {
@@ -44,6 +70,8 @@ func run(args []string) int {
 		return runEnroll(args[1:])
 	case "version", "-version", "--version":
 		return runVersion(args[1:])
+	case "argv":
+		return runArgv(args[1:])
 	case "help", "-h", "--help":
 		usage()
 		return 0
@@ -216,6 +244,20 @@ func runVersion(args []string) int {
 		return 0
 	}
 	fmt.Printf("viaduct %s (commit %s, built %s)\n", version.Version, version.Commit, version.BuildDate)
+	return 0
+}
+
+// runArgv prints the process argv as JSON. It is a Node Wizard diagnostic:
+// some Android exec layers insert the binary path into the argument list, and
+// this command lets the install script report exactly what the device
+// delivered before anything depends on argument parsing.
+func runArgv(_ []string) int {
+	b, err := json.Marshal(map[string]any{"argv": os.Args, "pid": os.Getpid()})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "viaduct: argv encode failed: %v\n", err)
+		return 2
+	}
+	fmt.Println(string(b))
 	return 0
 }
 
