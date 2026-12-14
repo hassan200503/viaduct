@@ -8,6 +8,7 @@
 package nodewizard
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -58,9 +59,20 @@ type PingFunc func(nodeID, token, errMsg string) bool
 
 var binAllow = regexp.MustCompile(`^(viaduct-[a-z0-9-]+|zrok2-[a-z0-9-]+)(\.exe)?$`)
 
+// Install-diagnostics ingest: one accepted report per token per minute so
+// a crash loop cannot become a write loop.
+var (
+	diagMu   sync.Mutex
+	diagLast = map[string]time.Time{}
+)
+
 // Handler serves all wizard routes on the given mux. ping may be nil, which
 // leaves the node-ping route rejecting every report.
 func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state StateFunc, ping PingFunc) {
+	diagPath := ""
+	if binDir != "" {
+		diagPath = filepath.Join(filepath.Dir(binDir), "install-diag.log")
+	}
 	mux.HandleFunc("/wizard", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -114,6 +126,51 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 			// which one to an unauthenticated caller.
 			http.Error(w, "not accepted", http.StatusTooManyRequests)
 			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	// install-diag: an installer or node supervisor uploads a short report
+	// (preflight failures, config errors, crash-log tails). Authenticated
+	// with a live wizard token, rate-limited, size-capped, and strictly
+	// additive: reports append to a file the operator reads on the relay
+	// host. This is what makes a remote phone debuggable from the relay.
+	mux.HandleFunc("/install-diag", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		t := r.URL.Query().Get("t")
+		if t == "" || !svc.Valid(t) {
+			http.Error(w, "not accepted", http.StatusForbidden)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<10))
+		if err != nil || len(bytes.TrimSpace(body)) == 0 {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		diagMu.Lock()
+		if time.Since(diagLast[t]) < time.Minute {
+			diagMu.Unlock()
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		diagLast[t] = time.Now()
+		diagMu.Unlock()
+		if diagPath != "" {
+			prefix := t
+			if len(prefix) > 8 {
+				prefix = prefix[:8]
+			}
+			entry := fmt.Sprintf("=== %s token %s... ===\n", time.Now().UTC().Format(time.RFC3339), prefix)
+			f, err := os.OpenFile(diagPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			if err == nil {
+				_, _ = f.WriteString(entry)
+				_, _ = f.Write(body)
+				_, _ = f.WriteString("\n")
+				_ = f.Close()
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -580,6 +637,11 @@ cd "$DIR"
 # Hold a wake lock for the whole install so Android cannot kill the
 # downloads when the screen turns off (no-op outside Termux).
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null || true
+# diag: best-effort report to the relay operator. The server validates
+# the wizard token and rate-limits to one report per minute.
+diag() {
+  curl -fsS --connect-timeout 10 --max-time 20 -X POST --data-binary "$1" "$BASE/install-diag?t=$TOKEN" >/dev/null 2>&1 || true
+}
 ARCH="$(uname -m)"
 case "$ARCH" in
   aarch64|arm64)  B=viaduct-android-arm64;  VSZ="__SIZE_viaduct-android-arm64__";  ZBIN=zrok2-linux-arm64; ZSZ="__SIZE_zrok2-linux-arm64__";  VSHA="__SHA_viaduct-android-arm64__";  ZSHA="__SHA_zrok2-linux-arm64__"  ;;
@@ -658,7 +720,52 @@ chmod +x viaduct
 echo "[3/5] writing configuration..."
 # Keep the direct relay address as fallback before the payload is destroyed.
 RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' node.json | head -1)"
-./viaduct node-init -config node.json -dir "$DIR"
+# Preflight: the binary must be able to run at all on this device before
+# anything depends on it.
+if ! VOUT=$(./viaduct version 2>&1); then
+  echo "ERROR: the viaduct binary cannot run on this device. Its output:"
+  echo "$VOUT" | head -5
+  diag "preflight: ./viaduct version failed on $(uname -m): $VOUT"
+  exit 1
+fi
+# Materialize the node files directly from the enrollment payload. This is
+# the same transform as "viaduct node-init", done in the shell so the
+# install never depends on exec quirks of the freshly downloaded binary.
+# Relative TLS paths are resolved against the directory that holds
+# agent.json itself, so plain filenames are correct here.
+jget() { grep -o "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$1" | head -1 | sed "s/^\"$2\"[[:space:]]*:[[:space:]]*\"//; s/\"\$//"; }
+NID=$(jget node.json node_id);  SNAME=$(jget node.json server_name)
+TOK=$(jget node.json token);    E2E=$(jget node.json e2e_key)
+PURL=$(jget node.json ping_url); DIALV=$(jget node.json dial)
+ARELAY=$DIALV; [ -n "$ARELAY" ] || ARELAY=$RELAY_DIRECT
+printf '%b' "$(jget node.json ca)" > ca.pem
+printf '%b' "$(jget node.json cert)" > agent.pem
+printf '%b' "$(jget node.json key)" > agent-key.pem
+MOK=1
+for f in ca.pem agent.pem agent-key.pem; do
+  { [ -s "$f" ] && grep -q "BEGIN" "$f"; } || MOK=0
+done
+if [ "$MOK" != 1 ] || [ -z "$NID" ] || [ -z "$TOK" ] || [ -z "$E2E" ] || [ -z "$ARELAY" ]; then
+  echo "ERROR: the enrollment payload could not be turned into a node config."
+  diag "materialize failed: nid=${NID:-none} relay=${ARELAY:-none} ca_bytes=$(wc -c < ca.pem 2>/dev/null || echo 0)"
+  exit 1
+fi
+umask 077
+cat > agent.json <<EOJ
+{
+  "role": "agent",
+  "relay": "$ARELAY",
+  "server_name": "$SNAME",
+  "node_id": "$NID",
+  "tls": {"ca": "ca.pem", "cert": "agent.pem", "key": "agent-key.pem"},
+  "token": "$TOK",
+  "e2e_key": "$E2E",
+  "stats_listen": "127.0.0.1:18082",
+  "ping_url": "$PURL",
+  "log_level": "info"
+}
+EOJ
+printf '%s' "$NID" > node-id.txt
 rm -f node.json
 if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
   ZMB=$((ZSZ / 1048576))
@@ -773,7 +880,19 @@ fi
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 while true; do
   ./viaduct agent -config agent.json >> node.log 2>&1
-  # Node process exited: opportunistically self-update before restarting.
+  # The node process exited. Self-report the log tail to the relay
+  # operator (best-effort, throttled to one report per 10 minutes) so a
+  # remote device is debuggable without hands on it.
+  DURL=$(cat .diagurl 2>/dev/null)
+  if [ -s node.log ] && [ -f .token ] && [ -n "$DURL" ] && command -v curl >/dev/null 2>&1; then
+    now=$(date +%s); last=$(cat .last-diag 2>/dev/null || echo 0)
+    if [ $((now - last)) -ge 600 ]; then
+      echo $(date +%s) > .last-diag
+      { echo "--- agent exited on $(uname -m), node.log tail ---"; tail -c 2500 node.log; } | \
+        curl -fsS --connect-timeout 10 --max-time 20 -X POST --data-binary @- "$DURL?t=$(cat .token)" >/dev/null 2>&1 || true
+    fi
+  fi
+  # Opportunistically self-update before restarting.
   [ -f update-node.sh ] && ./update-node.sh >/dev/null 2>&1
   sleep 5
 done
@@ -804,6 +923,9 @@ BOOTSH
 fi
 pkill -f "viaduct agent -config" 2>/dev/null || true
 pkill -f "zrok2 access private" 2>/dev/null || true
+# Credentials for the supervisor self-reporting endpoint.
+printf '%s' "$TOKEN" > .token
+printf '%s' "$BASE/install-diag" > .diagurl
 echo "[5/5] starting the node..."
 nohup ./run-node.sh >/dev/null 2>&1 &
 echo $! > node.pid

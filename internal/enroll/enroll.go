@@ -173,6 +173,21 @@ func (s *Service) reloadIfNeeded() {
 	}
 }
 
+// Valid reports whether a wizard token exists and is not revoked, without
+// consuming a use. The install-diagnostics endpoint uses it to accept
+// reports only from devices that hold a real link.
+func (s *Service) Valid(token string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	for i := range s.state.Tokens {
+		if s.state.Tokens[i].Token == token {
+			return !s.state.Tokens[i].Revoked
+		}
+	}
+	return false
+}
+
 func (s *Service) save() error {
 	if err := os.MkdirAll(filepath.Dir(s.cfg.StateFile), 0o700); err != nil {
 		return fmt.Errorf("enroll: create state dir: %w", err)
