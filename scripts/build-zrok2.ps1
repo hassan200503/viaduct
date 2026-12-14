@@ -5,9 +5,12 @@
 #   1. cmd\zrok2\modifyName.go - the viaduct2 adaptation layer.
 #   2. cmd\zrok2\main.go - normalizeZrokArgs: some Android exec layers insert
 #      the binary path between argv[0] and the real command line, so cobra
-#      sees the path as the subcommand. The shim drops that token when the
-#      first argument is a path and the second is a known subcommand. This is
-#      the same defense as cmd\viaduct\normalizeArgs.
+#      sees the path as the subcommand. The shim drops a path-like first
+#      argument or the program's own path. It deliberately does NOT use a
+#      hardcoded subcommand list: the first version did, missed enable and
+#      disable, and every phone install failed at "zrok2 enable --headless".
+#      scripts\zrok2-main.go is the pinned copy applied below, so a vendored
+#      source refresh cannot silently reintroduce the list-based shim.
 #
 # Target formats matter on Android: the phone build MUST be GOOS=android
 # (PIE, e_type 3). A GOOS=linux static ET_EXEC is refused outright by
@@ -22,6 +25,12 @@ $src = Join-Path $PSScriptRoot "..\run\zrok-build\_zrok2-src"
 if (-not (Test-Path (Join-Path $src "cmd\zrok2"))) {
   throw "vendored zrok2 source not found at $src - restore it before building"
 }
+$pinned = Join-Path $PSScriptRoot "zrok2-main.go"
+if (-not (Test-Path $pinned)) {
+  throw "pinned zrok2 main.go not found at $pinned"
+}
+Copy-Item -LiteralPath $pinned -Destination (Join-Path $src "cmd\zrok2\main.go") -Force
+Write-Output "applied pinned cmd/zrok2/main.go (argv shim)"
 $sha = (git -C $src rev-parse --short=12 HEAD 2>$null)
 if (-not $?) { $sha = "unknown" }
 
@@ -42,6 +51,14 @@ try {
   go build -trimpath -ldflags "-s -w" -o "..\zrok2-windows-amd64.exe" ./cmd/zrok2
   if ($LASTEXITCODE -ne 0) { throw "zrok2 windows/amd64 build failed" }
   Write-Output "built zrok2-windows-amd64.exe"
+  # The relay serves /bin and computes manifest hashes from these files.
+  $bin = Join-Path $PSScriptRoot "..\run\production\bin"
+  if (Test-Path $bin) {
+    foreach ($n in @('zrok2-linux-arm64', 'zrok2-linux-amd64', 'zrok2-windows-amd64.exe')) {
+      Copy-Item (Join-Path (Join-Path $PSScriptRoot "..\run\zrok-build") $n) (Join-Path $bin $n) -Force
+      Write-Output "installed $n into production bin"
+    }
+  }
 } finally {
   Pop-Location
 }
