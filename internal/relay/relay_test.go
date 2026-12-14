@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,17 +51,38 @@ type fixture struct {
 	healthURL  string
 	clientTok  []byte
 	cancel     context.CancelFunc
+	done       chan error
+	stopOnce   sync.Once
 	dir        string
 	svc        *enroll.Service
 	clientCert struct{ ca, cert, key string }
 	agentCert  struct{ ca, cert, key string }
 }
 
+// stop shuts the relay down and waits for its final flush (including
+// presence diagnostics) to complete. Safe to call more than once and from
+// test cleanup.
+func (f *fixture) stop() {
+	f.stopOnce.Do(func() {
+		f.cancel()
+		select {
+		case <-f.done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+}
+
 // startRelay builds a full relay (mTLS + enrollment + wizard) on ephemeral
 // ports and runs it in the background.
 func startRelay(t *testing.T, withEnroll bool) *fixture {
 	t.Helper()
-	dir := t.TempDir()
+	return startRelayAt(t, t.TempDir(), withEnroll)
+}
+
+// startRelayAt is startRelay with a caller-owned state directory, so a test
+// can restart the relay on the same state (tokens.json, presence.json).
+func startRelayAt(t *testing.T, dir string, withEnroll bool) *fixture {
+	t.Helper()
 	ca, err := certgen.NewCA("viaduct-test")
 	if err != nil {
 		t.Fatalf("NewCA: %v", err)
@@ -109,7 +132,7 @@ func startRelay(t *testing.T, withEnroll bool) *fixture {
 			CAKey:      caKey,
 			E2EKey:     auth.Encode(make([]byte, 32)),
 			StateFile:  filepath.Join(dir, "tokens.json"),
-			MaxNodes:   8,
+			MaxNodes:   16,
 			BinDir:     filepath.Join(dir, "bin"),
 		}
 	}
@@ -128,6 +151,7 @@ func startRelay(t *testing.T, withEnroll bool) *fixture {
 		healthURL: fmt.Sprintf("http://127.0.0.1:%d", healthPort),
 		clientTok: clientShared,
 		cancel:    cancel,
+		done:      done,
 		dir:       dir,
 	}
 	if withEnroll {
@@ -150,13 +174,7 @@ func startRelay(t *testing.T, withEnroll bool) *fixture {
 	f.agentCert.cert = write("agent.pem", agentLeaf.CertPEM)
 	f.agentCert.key = write("agent-key.pem", agentLeaf.KeyPEM)
 
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
-	})
+	t.Cleanup(func() { f.stop() })
 	return f
 }
 
@@ -699,6 +717,142 @@ func TestNodePingAnnotatesOfflineRow(t *testing.T) {
 		for _, n := range s.Nodes {
 			if n.ID == nodeID {
 				return n.State == "offline" && n.LastAttempt != nil && n.LastError != ""
+			}
+		}
+		return false
+	})
+}
+
+// TestPresenceSurvivesRelayRestart pins the diagnostics-persistence contract:
+// an enrolled device that was seen online and later reported its reachability
+// failure must keep its last_seen, last_attempt and last_error after the relay
+// process is replaced. Without persistence every restart reset the whole
+// enrolled fleet to "never seen".
+func TestPresenceSurvivesRelayRestart(t *testing.T) {
+	dir := t.TempDir()
+	f := startRelayAt(t, dir, true)
+
+	tokens, err := f.svc.Mint(1)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg, files := f.enrollNode(t, tokens[0])
+	agent1 := dialAgent(t, f, cfg, files)
+	f.pollStatus(t, func(s status.RelayStatus) bool { return isActive(s, cfg.NodeID) })
+	_ = agent1.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		for _, n := range s.Nodes {
+			if n.ID == cfg.NodeID {
+				return n.State == "offline" && n.LastSeen != nil
+			}
+		}
+		return false
+	})
+	if !f.srv.recordNodePing(cfg.NodeID, cfg.Token, "dial tcp 127.0.0.1:17445: connect: connection refused") {
+		t.Fatal("valid reachability report rejected")
+	}
+	f.stop()
+
+	data, err := os.ReadFile(filepath.Join(dir, "presence.json"))
+	if err != nil {
+		t.Fatalf("presence.json not written: %v", err)
+	}
+	if !bytes.Contains(data, []byte(cfg.NodeID)) || !bytes.Contains(data, []byte("last_attempt")) {
+		t.Fatalf("presence.json missing node diagnostics: %s", data)
+	}
+
+	f2 := startRelayAt(t, dir, true)
+	st := f2.pollStatus(t, func(s status.RelayStatus) bool {
+		for _, n := range s.Nodes {
+			if n.ID == cfg.NodeID {
+				return n.State == "offline" && n.LastSeen != nil && n.LastAttempt != nil && n.LastError != ""
+			}
+		}
+		return false
+	})
+	for _, n := range st.Nodes {
+		if n.ID != cfg.NodeID {
+			continue
+		}
+		if !strings.Contains(n.LastError, "refused") {
+			t.Fatalf("restored last_error = %q", n.LastError)
+		}
+	}
+}
+
+// TestRevokedOnlineNodeEvicted pins the revocation contract for connected
+// nodes: after the enroll registry marks a node revoked, the relay closes its
+// live connection and removes its row without waiting for the device to
+// reconnect or the relay to restart.
+func TestRevokedOnlineNodeEvicted(t *testing.T) {
+	f := startRelay(t, true)
+
+	tokens, err := f.svc.Mint(1)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg, files := f.enrollNode(t, tokens[0])
+	agent1 := dialAgent(t, f, cfg, files)
+	defer agent1.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool { return isActive(s, cfg.NodeID) })
+
+	ok, err := f.svc.Revoke(cfg.NodeID)
+	if err != nil || !ok {
+		t.Fatalf("Revoke: ok=%v err=%v", ok, err)
+	}
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		return !s.AgentConnected && len(s.Nodes) == 0
+	})
+}
+
+// TestOfflineNodesSortedNumerically pins the dashboard row order for offline
+// devices: enrollment order is not stable when shared links mint nodes in
+// batches, so the registry sorts offline rows by natural node number
+// (node-2 before node-10, never node-12 first).
+func TestOfflineNodesSortedNumerically(t *testing.T) {
+	f := startRelay(t, true)
+
+	const total = 12
+	tokens, err := f.svc.Mint(total)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	// Enroll in reverse token order so the registry's token order yields
+	// node ids out of natural order (node-12 first, node-1 last).
+	for i := total - 1; i >= 0; i-- {
+		f.enrollNode(t, tokens[i])
+	}
+	st := f.pollStatus(t, func(s status.RelayStatus) bool { return len(s.Nodes) == total })
+	for i, n := range st.Nodes {
+		want := fmt.Sprintf("node-%d", i+1)
+		if n.ID != want || n.State != "offline" {
+			t.Fatalf("node[%d] = %s (%s), want %s offline", i, n.ID, n.State, want)
+		}
+	}
+}
+
+// TestSuccessfulConnectClearsReachabilityError pins the recovery transition:
+// once a device reaches the relay, its old "device tried ... refused" note
+// must disappear, so a later disconnect shows an honest last-seen instead of
+// an out-of-date failure.
+func TestSuccessfulConnectClearsReachabilityError(t *testing.T) {
+	f := startRelay(t, true)
+
+	tokens, err := f.svc.Mint(1)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg, files := f.enrollNode(t, tokens[0])
+	if !f.srv.recordNodePing(cfg.NodeID, cfg.Token, "dial tcp 127.0.0.1:17445: connect: connection refused") {
+		t.Fatal("valid reachability report rejected")
+	}
+	agent1 := dialAgent(t, f, cfg, files)
+	f.pollStatus(t, func(s status.RelayStatus) bool { return isActive(s, cfg.NodeID) })
+	_ = agent1.Close()
+	f.pollStatus(t, func(s status.RelayStatus) bool {
+		for _, n := range s.Nodes {
+			if n.ID == cfg.NodeID {
+				return n.State == "offline" && n.LastSeen != nil && n.LastAttempt == nil && n.LastError == ""
 			}
 		}
 		return false

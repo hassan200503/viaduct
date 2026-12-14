@@ -43,6 +43,7 @@ type EnrollConfig struct {
 	RelayAddr  string `json:"relay_addr"`           // public host:port agents dial for the data plane
 	ZrokShare  string `json:"zrok_share,omitempty"` // private share nodes consume account-free
 	ZrokDial   string `json:"zrok_dial,omitempty"`  // local bind the node's zrok access forwards to
+	ZrokToken  string `json:"zrok_token,omitempty"` // account token nodes use for the one-time zrok enable
 	ServerName string `json:"server_name"`          // TLS server name agents verify
 	CACert     string `json:"ca_cert"`              // CA certificate PEM (leaf signing)
 	CAKey      string `json:"ca_key"`               // CA private key PEM
@@ -157,6 +158,24 @@ func validateEnroll(e *EnrollConfig) error {
 	}
 	if !strings.HasPrefix(e.BaseURL, "https://") {
 		return fmt.Errorf("config: enroll.base_url must be https:// (wizard links carry secrets)")
+	}
+	// The zrok access leg is all-or-nothing: installers bake the private
+	// share, the local dial address and the account token together. A relay
+	// with a share but no account token would hand every new node an
+	// installer that cannot enable zrok and therefore cannot connect.
+	if e.ZrokShare != "" || e.ZrokDial != "" || e.ZrokToken != "" {
+		if e.ZrokShare == "" {
+			return fmt.Errorf("config: enroll.zrok_share is required when enroll.zrok_dial or enroll.zrok_token is set")
+		}
+		if e.ZrokDial == "" {
+			return fmt.Errorf("config: enroll.zrok_dial is required when enroll.zrok_share is set")
+		}
+		if _, _, err := net.SplitHostPort(e.ZrokDial); err != nil {
+			return fmt.Errorf("config: enroll.zrok_dial %q: must be host:port", e.ZrokDial)
+		}
+		if e.ZrokToken == "" {
+			return fmt.Errorf("config: enroll.zrok_token is required when enroll.zrok_share is set (nodes need it for the one-time zrok enable)")
+		}
 	}
 	// The E2E key is handed to every enrolled node; it must be a valid
 	// 32-byte envelope or every minted node would be rejected at startup.

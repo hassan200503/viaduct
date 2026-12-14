@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -200,15 +201,58 @@ func (a *Agent) reportUnreachable(dialErr error) {
 	body, err := json.Marshal(map[string]string{
 		"node_id": a.cfg.NodeID,
 		"token":   base64.RawURLEncoding.EncodeToString(a.token),
-		"error":   dialErr.Error(),
+		"error":   a.describeDialError(dialErr),
 	})
 	if err != nil {
+		a.lastPing.Store(0)
 		return
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Post(strings.TrimRight(a.cfg.PingURL, "/")+"/node-ping", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost,
+		strings.TrimRight(a.cfg.PingURL, "/")+"/node-ping", bytes.NewReader(body))
 	if err != nil {
+		a.lastPing.Store(0)
 		return
 	}
+	req.Header.Set("Content-Type", "application/json")
+	// zrok's public share answers a request without this header with its
+	// HTML interstitial (HTTP 200), so the report would never reach the
+	// relay and the dashboard would keep calling the device dark.
+	req.Header.Set("skip_zrok_interstitial", "1")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		a.lastPing.Store(0)
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
+	// 204 means the relay recorded it; 429 means the relay throttled it.
+	// Both prove the report reached the relay, so keep the local throttle.
+	// Anything else (interstitial HTML, proxy error, 5xx) did not, and the
+	// next dial failure should be allowed to try again immediately.
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusTooManyRequests {
+		a.lastPing.Store(0)
+	}
+}
+
+// describeDialError labels the most common remote-install failure in the
+// report the owner sees: the device's local zrok access leg is not running,
+// so 127.0.0.1:<dial> refuses the agent's transport connection even though
+// the device itself is online. The raw error is preserved as the suffix.
+func (a *Agent) describeDialError(dialErr error) string {
+	msg := dialErr.Error()
+	host, _, err := net.SplitHostPort(a.cfg.Relay)
+	if err == nil && isLoopbackHost(host) && strings.Contains(strings.ToLower(msg), "refused") {
+		return "local zrok access leg is not running (dial " + a.cfg.Relay +
+			" refused); rerun the node installer: " + msg
+	}
+	return msg
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

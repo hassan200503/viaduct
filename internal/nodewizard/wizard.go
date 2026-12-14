@@ -178,12 +178,12 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 	})
 	mux.HandleFunc("/a.sh", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
-		zs, zd := svc.ZrokInfo()
+		zs, zd, zt := svc.ZrokInfo()
 		if !knownToken(svc, t) {
 			// Anonymous fetch: never leak the private share leg.
-			zs, zd = "", ""
+			zs, zd, zt = "", "", ""
 		}
-		buf := []byte(render(androidScript, requestBase(r), t, zs, zd, binDir))
+		buf := []byte(render(androidScript, requestBase(r), t, zs, zd, zt, binDir))
 		// Attachment + explicit length: the browser saves the exact bytes
 		// and a truncated transfer is detectable instead of silent.
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
@@ -194,11 +194,11 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 	})
 	mux.HandleFunc("/w.bat", func(w http.ResponseWriter, r *http.Request) {
 		t := r.URL.Query().Get("t")
-		zs, zd := svc.ZrokInfo()
+		zs, zd, zt := svc.ZrokInfo()
 		if !knownToken(svc, t) {
-			zs, zd = "", ""
+			zs, zd, zt = "", "", ""
 		}
-		buf := []byte(render(windowsScript, requestBase(r), t, zs, zd, binDir))
+		buf := []byte(render(windowsScript, requestBase(r), t, zs, zd, zt, binDir))
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", `attachment; filename="w.bat"`)
 		w.Header().Set("Content-Length", strconv.Itoa(len(buf)))
@@ -299,25 +299,27 @@ func requestBase(r *http.Request) string {
 	if r.TLS == nil {
 		scheme = "http"
 	}
-	if fh := r.Header.Get("X-Forwarded-Host"); fh != "" {
-		return scheme + "://" + fh
-	}
 	if fp := r.Header.Get("X-Forwarded-Proto"); fp != "" {
-		scheme = fp
+		scheme = strings.TrimSpace(strings.Split(fp, ",")[0])
 	}
-	return scheme + "://" + r.Host
+	host := r.Host
+	if fh := r.Header.Get("X-Forwarded-Host"); fh != "" {
+		host = strings.TrimSpace(strings.Split(fh, ",")[0])
+	}
+	return scheme + "://" + host
 }
 
 // render substitutes the base URL, token, zrok leg and per-binary SHA-256
 // hashes into a script template. Any "__SHA_<binname>__" placeholder in the
 // template becomes the hex SHA-256 of binDir/<binname> (empty when the file
 // does not exist), letting install scripts verify their downloads.
-func render(tmpl, base, token string, zrokShare, zrokDial string, binDir string) string {
+func render(tmpl, base, token string, zrokShare, zrokDial, zrokToken string, binDir string) string {
 	r := strings.NewReplacer(
 		"__VIADUCT_BASE__", base,
 		"__VIADUCT_TOKEN__", token,
 		"__VIADUCT_ZROK__", zrokShare,
 		"__VIADUCT_DIAL__", zrokDial,
+		"__VIADUCT_ZTOKEN__", zrokToken,
 	)
 	out := r.Replace(tmpl)
 	if binDir == "" {
@@ -572,7 +574,7 @@ func findEntry(svc *enroll.Service, token string) *enroll.Entry {
 
 func androidSection(base, token string) string {
 	var b strings.Builder
-	cmd := `curl -fsSL "` + base + `/a.sh?t=` + html.EscapeString(token) + `" | sh`
+	cmd := `curl -fsSL -H "skip_zrok_interstitial: 1" "` + base + `/a.sh?t=` + html.EscapeString(token) + `" | sh`
 	b.WriteString(`<h2>Android (Termux)</h2><ol>`)
 	b.WriteString(`<li>Install <a href="https://f-droid.org/en/packages/com.termux/">Termux</a> once (F-Droid), if you don't have it. <a href="https://f-droid.org/F-Droid.apk">Direct APK</a>.</li>`)
 	b.WriteString(`<li>Open Termux, paste the command, press enter:</li></ol>`)
@@ -615,7 +617,7 @@ func windowsSection(token string) string {
 
 func linuxSection(base, token string) string {
 	var b strings.Builder
-	cmd := `curl -fsSL "` + base + `/a.sh?t=` + html.EscapeString(token) + `" | sh`
+	cmd := `curl -fsSL -H "skip_zrok_interstitial: 1" "` + base + `/a.sh?t=` + html.EscapeString(token) + `" | sh`
 	b.WriteString(`<h2>Linux / Mac</h2><p>Open a terminal, paste, press enter:</p>`)
 	b.WriteString(`<pre id=cmd-linux class=cmd>` + html.EscapeString(cmd) + `</pre>`)
 	b.WriteString(`<p><button class=btn onclick="copyCmd(this,'cmd-linux')">Copy the setup command</button></p>`)
@@ -633,16 +635,19 @@ BASE="__VIADUCT_BASE__"
 TOKEN="__VIADUCT_TOKEN__"
 ZROK="__VIADUCT_ZROK__"
 DIAL="__VIADUCT_DIAL__"
+ZTOKEN="__VIADUCT_ZTOKEN__"
 DIR="$HOME/.viaduct-node"
 mkdir -p "$DIR"
 cd "$DIR"
+# Node secrets are created below; never let them land world-readable.
+umask 077
 # Hold a wake lock for the whole install so Android cannot kill the
 # downloads when the screen turns off (no-op outside Termux).
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null || true
 # diag: best-effort report to the relay operator. The server validates
 # the wizard token and rate-limits to one report per minute.
 diag() {
-  curl -fsS --connect-timeout 10 --max-time 20 -X POST --data-binary "$1" "$BASE/install-diag?t=$TOKEN" >/dev/null 2>&1 || true
+  curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 10 --max-time 20 -X POST --data-binary "$1" "$BASE/install-diag?t=$TOKEN" >/dev/null 2>&1 || true
 }
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -666,29 +671,31 @@ dl() {
     sleep 3
   done
 }
-echo "[1/5] enrolling this device (single-use link)..."
-jget() { grep -o "\\\"$2\\\"[[:space:]]*:[[:space:]]*\\\"[^\\\"]*\\\"" "$1" | head -1 | sed "s/^\\\"$2\\\"[[:space:]]*:[[:space:]]*\\\"//; s/\\\"\\$//"; }
-NEED_ENROLL=1
-if [ -f node.json ]; then
-  # A cached enrollment from an older installer may predate fields the
-  # current flow depends on (the zrok dial, reachability reporting). When
-  # anything modern is missing, refresh the enrollment from the same link;
-  # the link token covers many devices and re-issues cleanly.
-  if [ -n "$(jget node.json ping_url 2>/dev/null)" ] && [ -n "$(jget node.json dial 2>/dev/null)" ]; then
-    echo "  enrollment already fetched; reusing it."
-    NEED_ENROLL=0
-  else
-    echo "  cached enrollment predates reachability reporting; refreshing it..."
-    mv node.json node.json.old
-  fi
+# jget <file> <field>: pull one top-level JSON string field. Enrollment
+# payloads are flat and machine-generated, so a grep/sed extractor is enough.
+jget() { grep -o "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$1" | head -1 | sed "s/^\"$2\"[[:space:]]*:[[:space:]]*\"//; s/\"\$//"; }
+# Identity reuse: an installed node already has everything it needs to keep
+# its place in the queue. Re-running this installer must NEVER exchange the
+# link for a new node - that is how duplicate/burned nodes appeared. Only a
+# device with no usable identity fetches (or reuses) an enrollment payload.
+HAVE_ID=0
+if [ -s agent.json ] && [ -s node-id.txt ] && [ -s ca.pem ] && [ -s agent.pem ] && [ -s agent-key.pem ] \
+   && [ -n "$(jget agent.json node_id)" ] && [ -n "$(jget agent.json token)" ] \
+   && [ -n "$(jget agent.json e2e_key)" ]; then
+  HAVE_ID=1
+  echo "[1/5] existing node identity found; reusing it - this device keeps its node."
 fi
-if [ "$NEED_ENROLL" = 1 ]; then
-  if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
-    if [ -f node.json.old ]; then
-      mv node.json.old node.json
-      echo "  re-enrollment failed; keeping the cached enrollment."
-      NEED_ENROLL=0
-    else
+ENROLL_SRC=""
+if [ "$HAVE_ID" = 0 ]; then
+  if [ -s node.json ] && [ -n "$(jget node.json node_id)" ]; then
+    ENROLL_SRC=node.json
+    echo "[1/5] cached enrollment found; reusing it."
+  elif [ -s enrollment.json ] && [ -n "$(jget enrollment.json node_id)" ]; then
+    ENROLL_SRC=enrollment.json
+    echo "[1/5] cached enrollment found; reusing it."
+  else
+    echo "[1/5] enrolling this device (single-use link)..."
+    if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
       echo "  the server refused the enrollment. Its reason:"
       curl -sS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 "$BASE/enroll?t=$TOKEN" || true
       echo ""
@@ -700,11 +707,10 @@ if [ "$NEED_ENROLL" = 1 ]; then
         exit 1
       fi
     fi
-  else
-    diag "enrollment refreshed: cached copy predates dial/ping_url fields"
+    ENROLL_SRC=node.json
+    diag "enrollment completed for a new device"
   fi
 fi
-rm -f node.json.old
 echo "[2/5] downloading viaduct ($B) — about 9 MB, typically 1-3 minutes; watch the bar..."
 FSZ=0; [ -f viaduct ] && FSZ=$(wc -c < viaduct | tr -d ' ')
 if [ "$FSZ" = "$VSZ" ] && sha_ok viaduct "$VSHA"; then
@@ -741,8 +747,15 @@ else
 fi
 chmod +x viaduct
 echo "[3/5] writing configuration..."
-# Keep the direct relay address as fallback before the payload is destroyed.
-RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' node.json | head -1)"
+# Keep the direct relay address as fallback before any cached payload is
+# renamed. Prefer a payload's relay (public/LAN address); fall back to the
+# address an existing agent config already dials.
+RELAY_DIRECT=""
+for f in enrollment.json node.json agent.json; do
+  [ -s "$f" ] || continue
+  RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -1)"
+  [ -n "$RELAY_DIRECT" ] && break
+done
 # Preflight: the binary must be able to run at all on this device before
 # anything depends on it. The argv probe reports exactly what the device's
 # exec layer delivered, so a distant failure can be diagnosed remotely.
@@ -765,23 +778,31 @@ fi
 # Materialize the node files directly from the enrollment payload. This is
 # the same transform as "viaduct node-init", done in the shell so the
 # install never depends on exec quirks of the freshly downloaded binary.
-# Relative TLS paths are resolved against the directory that holds
-# agent.json itself, so plain filenames are correct here.
-jget() { grep -o "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$1" | head -1 | sed "s/^\"$2\"[[:space:]]*:[[:space:]]*\"//; s/\"\$//"; }
-NID=$(jget node.json node_id);  SNAME=$(jget node.json server_name)
-TOK=$(jget node.json token);    E2E=$(jget node.json e2e_key)
-PURL=$(jget node.json ping_url); DIALV=$(jget node.json dial)
-ARELAY=$DIALV; [ -n "$ARELAY" ] || ARELAY=$RELAY_DIRECT
-printf '%b' "$(jget node.json ca)" > ca.pem
-printf '%b' "$(jget node.json cert)" > agent.pem
-printf '%b' "$(jget node.json key)" > agent-key.pem
+# An existing identity is kept verbatim (certs, node id, token, e2e key);
+# only the transport fields (relay/ping_url) are refreshed to the current
+# relay configuration. Relative TLS paths resolve against the directory
+# that holds agent.json itself, so plain filenames are correct here.
+if [ "$HAVE_ID" = 0 ]; then
+  printf '%b' "$(jget "$ENROLL_SRC" ca)" > ca.pem
+  printf '%b' "$(jget "$ENROLL_SRC" cert)" > agent.pem
+  printf '%b' "$(jget "$ENROLL_SRC" key)" > agent-key.pem
+  NID=$(jget "$ENROLL_SRC" node_id); SNAME=$(jget "$ENROLL_SRC" server_name)
+  TOK=$(jget "$ENROLL_SRC" token);    E2E=$(jget "$ENROLL_SRC" e2e_key)
+else
+  NID=$(jget agent.json node_id); SNAME=$(jget agent.json server_name)
+  TOK=$(jget agent.json token);    E2E=$(jget agent.json e2e_key)
+fi
+PURL="$BASE"
+ARELAY=""
+if [ -n "$ZROK" ] && [ -n "$DIAL" ]; then ARELAY="$DIAL"; fi
+[ -n "$ARELAY" ] || ARELAY="$RELAY_DIRECT"
 MOK=1
 for f in ca.pem agent.pem agent-key.pem; do
   { [ -s "$f" ] && grep -q "BEGIN" "$f"; } || MOK=0
 done
-if [ "$MOK" != 1 ] || [ -z "$NID" ] || [ -z "$TOK" ] || [ -z "$E2E" ] || [ -z "$ARELAY" ]; then
-  echo "ERROR: the enrollment payload could not be turned into a node config."
-  diag "materialize failed: nid=${NID:-none} relay=${ARELAY:-none} ca_bytes=$(wc -c < ca.pem 2>/dev/null || echo 0)"
+if [ "$MOK" != 1 ] || [ -z "$NID" ] || [ -z "$TOK" ] || [ -z "$E2E" ] || [ -z "$SNAME" ] || [ -z "$ARELAY" ]; then
+  echo "ERROR: the enrollment material could not be turned into a node config."
+  diag "materialize failed: have_id=$HAVE_ID nid=${NID:-none} relay=${ARELAY:-none} ca_bytes=$(wc -c < ca.pem 2>/dev/null || echo 0)"
   exit 1
 fi
 umask 077
@@ -800,7 +821,13 @@ cat > agent.json <<EOJ
 }
 EOJ
 printf '%s' "$NID" > node-id.txt
-rm -f node.json
+# Keep the enrollment payload for audit/recovery. Future installer runs
+# reuse the identity above and never exchange a link for a new node.
+if [ -n "$ENROLL_SRC" ] && [ "$ENROLL_SRC" != "enrollment.json" ]; then
+  mv -f "$ENROLL_SRC" enrollment.json
+fi
+chmod 600 enrollment.json 2>/dev/null || true
+rm -f node.json.old
 if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
   ZMB=$((ZSZ / 1048576))
   echo "[4/5] downloading the zrok access leg ($ZBIN, about ${ZMB} MB)..."
@@ -841,11 +868,59 @@ if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
   fi
   chmod +x zrok2
   diag "access leg verified ($ZSZ bytes)"
+  # zrok private access requires a one-time environment enable on this
+  # device (it provisions the local identity the access uses). --headless
+  # is mandatory: without it the command opens a TUI that never completes
+  # in Termux. Skipped when an environment already exists; run-zrok.sh
+  # re-enables a missing or revoked environment at runtime.
+  if [ ! -f "$HOME/.zrok2/environment.json" ]; then
+    if [ -z "$ZTOKEN" ]; then
+      echo "ERROR: this relay has no zrok account token configured, so the"
+      echo "access leg cannot be enabled on this device."
+      diag "zrok2 enable skipped: relay has no zrok_token configured"
+      exit 1
+    fi
+    echo "  enabling the zrok environment (one-time)..."
+    if ! ./zrok2 enable --headless "$ZTOKEN" >> zrok.log 2>&1; then
+      echo "ERROR: the zrok environment could not be enabled; without it the"
+      echo "node cannot reach the relay. Rerun the installer to retry."
+      diag "zrok2 enable failed on $(uname -m): $(tail -c 300 zrok.log 2>/dev/null | tr '\n' ' ')"
+      exit 1
+    fi
+    echo "  zrok environment enabled."
+    diag "zrok2 environment enabled on $(uname -m)"
+  fi
+  # Supervisor for the access leg. It cannot rely on the installer's
+  # one-time enable: environments go missing after app updates and can be
+  # revoked server-side. Re-enable when absent, and after repeated
+  # failures replace the local environment so the device recovers on its
+  # own instead of silently dialing a dead local port forever.
   cat > run-zrok.sh <<ZRLOOP
 #!/bin/sh
 cd "\$(dirname "\$0")"
+FAILS=0
 while true; do
+  if [ ! -f "\$HOME/.zrok2/environment.json" ]; then
+    if [ -n "$ZTOKEN" ]; then
+      ./zrok2 enable --headless "$ZTOKEN" >> zrok.log 2>&1 || sleep 10
+    fi
+  fi
   ./zrok2 access private "$ZROK" --headless --bind "$DIAL" >> zrok.log 2>&1
+  RC=\$?
+  if [ "\$RC" -eq 0 ]; then
+    FAILS=0
+    sleep 3
+    continue
+  fi
+  FAILS=\$((FAILS + 1))
+  if [ "\$FAILS" -ge 3 ]; then
+    FAILS=0
+    if [ -n "$ZTOKEN" ]; then
+      ./zrok2 disable >> zrok.log 2>&1
+      rm -f "\$HOME/.zrok2/environment.json"
+      ./zrok2 enable --headless "$ZTOKEN" >> zrok.log 2>&1 || sleep 5
+    fi
+  fi
   sleep 3
 done
 ZRLOOP
@@ -860,12 +935,12 @@ cat > update-node.sh <<UPD
 # Viaduct node self-update, run after the node process exits. Baked in at
 # install time: relay base "$BASE", binary "$B", build sha "$VSHA".
 cd "\$(dirname "\$0")"
-curl -fsS --connect-timeout 15 --max-time 60 -o manifest.new "$BASE/bin/manifest.txt" 2>/dev/null || { rm -f manifest.new; exit 0; }
+curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o manifest.new "$BASE/bin/manifest.txt" 2>/dev/null || { rm -f manifest.new; exit 0; }
 NSHA=\$(awk '/^$B /{print \$3}' manifest.new)
 CSHA=\$(cat viaduct.sha 2>/dev/null)
 [ -n "\$CSHA" ] || CSHA="$VSHA"
 if [ -n "\$NSHA" ] && [ "\$NSHA" != "\$CSHA" ]; then
-  curl -fL --connect-timeout 15 --max-time 900 -o viaduct.new "$BASE/bin/$B" 2>/dev/null
+  curl -fL -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o viaduct.new "$BASE/bin/$B" 2>/dev/null
   if [ -f viaduct.new ] && sha256sum viaduct.new 2>/dev/null | awk '{print \$1}' | grep -qi "\$NSHA"; then
     rm -f viaduct.old
     mv viaduct viaduct.old 2>/dev/null
@@ -889,9 +964,19 @@ chmod +x update-node.sh
 cat > run-node.sh <<'LOOP'
 #!/bin/sh
 cd "$(dirname "$0")"
+# Start the access supervisor only when one is not already running; a
+# reinstall must never leave two supervisors competing for the local port.
 if [ -f run-zrok.sh ]; then
-  nohup ./run-zrok.sh >/dev/null 2>&1 &
-  echo $! > zrok.pid
+  ZRUN=0
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -f "run-zrok.sh" >/dev/null 2>&1 && ZRUN=1
+  elif [ -f zrok.pid ] && kill -0 "$(cat zrok.pid 2>/dev/null)" 2>/dev/null; then
+    ZRUN=1
+  fi
+  if [ "$ZRUN" = 0 ]; then
+    nohup ./run-zrok.sh >/dev/null 2>&1 &
+    echo $! > zrok.pid
+  fi
 fi
 # Watchdog: the OS (Termux background limits, device sleep) can kill the
 # zrok access supervisor while this loop survives. Revive it every 10s so
@@ -901,7 +986,7 @@ fi
     sleep 10
     [ -f run-zrok.sh ] || continue
     if command -v pgrep >/dev/null 2>&1; then
-      pgrep -f "zrok2 access private" >/dev/null 2>&1 && continue
+      pgrep -f "run-zrok.sh" >/dev/null 2>&1 && continue
     elif [ -f zrok.pid ]; then
       kill -0 "$(cat zrok.pid 2>/dev/null)" 2>/dev/null && continue
     else
@@ -927,7 +1012,7 @@ while true; do
     if [ $((now - last)) -ge 600 ]; then
       echo $(date +%s) > .last-diag
       { echo "--- agent exited on $(uname -m), node.log tail ---"; tail -c 2500 node.log; } | \
-        curl -fsS --connect-timeout 10 --max-time 20 -X POST --data-binary @- "$DURL?t=$(cat .token)" >/dev/null 2>&1 || true
+        curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 10 --max-time 20 -X POST --data-binary @- "$DURL?t=$(cat .token)" >/dev/null 2>&1 || true
     fi
   fi
   # Opportunistically self-update before restarting.
@@ -959,6 +1044,12 @@ if { [ -n "${PREFIX:-}" ] && [ "${PREFIX#*com.termux}" != "$PREFIX" ]; } || [ -d
 sh "$HOME/.viaduct-node/start-node.sh"
 BOOTSH
 fi
+# Stop every old loop before starting the new one. Killing the supervisor
+# scripts first stops them from reviving the children mid-upgrade; otherwise
+# a duplicate run-node.sh/watchdog can spawn a second access leg that fights
+# this install for the local port and repeatedly wipes the zrok environment.
+pkill -f "run-node.sh" 2>/dev/null || true
+pkill -f "run-zrok.sh" 2>/dev/null || true
 pkill -f "viaduct agent -config" 2>/dev/null || true
 pkill -f "zrok2 access private" 2>/dev/null || true
 # Credentials for the supervisor self-reporting endpoint.
@@ -980,7 +1071,7 @@ D=$(cat .diagurl 2>/dev/null); T=$(cat .token 2>/dev/null)
 { echo "--- boot report $(date -u +%FT%TZ) node=$(cat node-id.txt 2>/dev/null) ---"
   echo "[node.log]"; tail -c 1200 node.log 2>/dev/null
   echo ""; echo "[zrok.log]"; tail -c 800 zrok.log 2>/dev/null
-} | curl -fsS --connect-timeout 10 --max-time 20 -X POST --data-binary @- "$D?t=$T" >/dev/null 2>&1
+} | curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 10 --max-time 20 -X POST --data-binary @- "$D?t=$T" >/dev/null 2>&1
 BOOT
 chmod +x boot-report.sh
 nohup ./boot-report.sh >/dev/null 2>&1 &
@@ -1003,6 +1094,7 @@ set "BASE=__VIADUCT_BASE__"
 set "TOKEN=__VIADUCT_TOKEN__"
 set "ZROK=__VIADUCT_ZROK__"
 set "DIAL=__VIADUCT_DIAL__"
+set "ZTOKEN=__VIADUCT_ZTOKEN__"
 set "DIR=%LOCALAPPDATA%\ViaductNode"
 mkdir "%DIR%" 2>nul
 cd /d "%DIR%"
@@ -1011,25 +1103,41 @@ set "VSZ=__SIZE_viaduct-windows-amd64.exe__"
 set "ZSHA=__SHA_zrok2-windows-amd64.exe__"
 set "ZSZ=__SIZE_zrok2-windows-amd64.exe__"
 set /a VTRIES=0
-echo [1/5] enrolling this device (enrollment link)...
+echo [1/5] checking for an existing node identity...
+rem Re-running the installer on an installed device must keep its identity:
+rem exchanging the link again would mint a brand-new node and strand the
+rem original one as an offline duplicate.
+set "HAVE_ID=0"
+if exist agent.json if exist node-id.txt if exist ca.pem if exist agent.pem if exist agent-key.pem set "HAVE_ID=1"
+if "%HAVE_ID%"=="1" (
+  echo   existing node identity found; reusing it - no new node.
+  goto :enroll_ready
+)
 if exist node.json (
-  echo   enrollment already fetched; reusing it.
-) else (
+  echo   cached enrollment found; reusing it.
+  goto :enroll_ready
+)
+if exist enrollment.json (
+  copy /y enrollment.json node.json >nul 2>&1
+  echo   cached enrollment found; reusing it.
+  goto :enroll_ready
+)
+echo   enrolling this device (enrollment link)...
+curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%"
+if errorlevel 1 (
+  del node.json >nul 2>&1
+  echo   the server refused the enrollment. Its reason:
+  curl -sS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 "%BASE%/enroll?t=%TOKEN%"
+  echo.
+  echo   retrying once in 5 seconds...
+  %SystemRoot%\System32\timeout.exe /t 5 /nobreak >nul
   curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%"
   if errorlevel 1 (
     del node.json >nul 2>&1
-    echo   the server refused the enrollment. Its reason:
-    curl -sS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 "%BASE%/enroll?t=%TOKEN%"
-    echo.
-    echo   retrying once in 5 seconds...
-    %SystemRoot%\System32\timeout.exe /t 5 /nobreak >nul
-    curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "%BASE%/enroll?t=%TOKEN%"
-    if errorlevel 1 (
-      del node.json >nul 2>&1
-      goto :fail
-    )
+    goto :fail
   )
 )
+:enroll_ready
 echo [2/5] downloading viaduct (about 12 MB - takes 1-3 minutes, watch the bar)...
 rem Resume loop: partial files continue with curl -C -; a complete file with a
 rem wrong checksum is deleted and re-downloaded fresh.
@@ -1064,8 +1172,17 @@ goto :dl_v
 :dl_v_ok
 del viaduct.meta 2>nul
 echo [3/5] writing configuration...
+set "REL="
+if not "%ZROK%"=="" if not "%DIAL%"=="" set "REL=%DIAL%"
+if "%HAVE_ID%"=="1" goto :reuse_id
 viaduct.exe node-init -config node.json -dir "%DIR%" || goto :fail
-del node.json
+if exist node.json move /y node.json enrollment.json >nul 2>&1
+goto :id_ready
+:reuse_id
+echo   keeping this device's enrolled identity - certificates, node id and token.
+powershell -NoProfile -Command "$p='%DIR%\agent.json'; $c=Get-Content -Raw $p | ConvertFrom-Json; if ('%REL%' -ne '') { $c.relay='%REL%' }; if ($c.PSObject.Properties['ping_url']) { $c.ping_url='%BASE%' } else { $c | Add-Member -NotePropertyName ping_url -NotePropertyValue '%BASE%' -Force }; $c | ConvertTo-Json -Depth 8 | Set-Content -Encoding ASCII $p"
+if errorlevel 1 goto :fail
+:id_ready
 rem Self-update script: written line-by-line (no parenthesized block) so
 rem parens in the generated text can never break the installer's parser.
 > "%DIR%\update-node.bat" echo @echo off
@@ -1087,8 +1204,11 @@ rem parens in the generated text can never break the installer's parser.
 >> "%DIR%\update-node.bat" echo :u_dl
 >> "%DIR%\update-node.bat" echo set /a UTRIES+=1
 >> "%DIR%\update-node.bat" echo if %%UTRIES%% GTR 12 goto :cleanup
->> "%DIR%\update-node.bat" echo curl -fL -C - --connect-timeout 15 --max-time 900 -o viaduct.exe.new "%BASE%/bin/viaduct-windows-amd64.exe" 2^>nul
->> "%DIR%\update-node.bat" echo if errorlevel 1 goto :u_dl
+>> "%DIR%\update-node.bat" echo curl -fL -C - -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o viaduct.exe.new "%BASE%/bin/viaduct-windows-amd64.exe" 2^>nul
+>> "%DIR%\update-node.bat" echo if errorlevel 1 (
+>> "%DIR%\update-node.bat" echo   %SystemRoot%\System32\ping.exe -n 4 127.0.0.1 ^>nul
+>> "%DIR%\update-node.bat" echo   goto :u_dl
+>> "%DIR%\update-node.bat" echo ^)
 >> "%DIR%\update-node.bat" echo %SystemRoot%\System32\certutil.exe -hashfile viaduct.exe.new SHA256 ^| %SystemRoot%\System32\findstr.exe /i "%%VSHA_NEW%%" ^>nul
 >> "%DIR%\update-node.bat" echo if errorlevel 1 goto :u_bad
 >> "%DIR%\update-node.bat" echo ren viaduct.exe viaduct.exe.old ^>nul 2^>^&1
@@ -1108,7 +1228,7 @@ rem parens in the generated text can never break the installer's parser.
 >> "%DIR%\update-node.bat" echo :cleanup
 >> "%DIR%\update-node.bat" echo del manifest.new ^>nul 2^>^&1
 >> "%DIR%\update-node.bat" echo exit /b 0
-if "%ZROK%"=="" goto :writerunner
+if "%ZROK%"=="" goto :no_zrok
 echo [4/5] downloading the zrok access leg (takes 1-3 minutes, watch the bar)...
 set /a ZTRIES=0
 :dl_z
@@ -1150,53 +1270,93 @@ echo run w.bat again on a stable connection.
 goto :fail
 :dl_z_ok
 del zrok2.meta 2>nul
-> "%DIR%\run-zrok.bat" (
-  echo @echo off
-  echo :loop
-  echo "%DIR%\zrok2.exe" access private %ZROK% --headless --bind %DIAL% ^>^> "%DIR%\zrok.log" 2^>^&1
-  echo %SystemRoot%\System32\timeout.exe /t 3 /nobreak ^>nul
-  echo goto loop
+rem One-time zrok environment enable: private access provisions a local
+rem identity and refuses to run without it. Skipped when already enabled.
+if exist "%USERPROFILE%\.zrok2\environment.json" goto :z_enabled
+if "%ZTOKEN%"=="" (
+  echo   this relay has no zrok account token configured; the access leg
+  echo   cannot be enabled on this PC.
+  goto :fail
 )
-> "%DIR%\run-viaduct.bat" (
-  echo @echo off
-  echo cd /d "%DIR%"
-  echo :loop
-  echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
-  echo %SystemRoot%\System32\timeout.exe /t 5 /nobreak ^>nul
-  echo goto loop
+echo   enabling the zrok environment ^(one-time^)...
+"%DIR%\zrok2.exe" enable --headless %ZTOKEN% >> "%DIR%\zrok.log" 2>&1
+if errorlevel 1 (
+  echo   the zrok environment could not be enabled; see zrok.log.
+  echo   Run w.bat again to retry.
+  goto :fail
 )
-> "%DIR%\run-node.bat" (
-  echo @echo off
-  echo cd /d "%DIR%"
-  echo set /a TICKS=0
-  echo start "viaduct-zrok" /min cmd /c "%DIR%\run-zrok.bat"
-  echo start "viaduct-node" /min cmd /c "%DIR%\run-viaduct.bat"
-  echo :loop
-  echo set /a TICKS+=1
-  echo if %%TICKS%% GEQ 360 ^(
-  echo   set "TICKS=0"
-  echo   call "%DIR%\update-node.bat"
-  echo ^)
-  echo %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq zrok2.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "zrok2.exe" ^>nul
-  echo if errorlevel 1 start "viaduct-zrok" /min cmd /c "%DIR%\run-zrok.bat"
-  echo %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq viaduct.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "viaduct.exe" ^>nul
-  echo if errorlevel 1 start "viaduct-node" /min cmd /c "%DIR%\run-viaduct.bat"
-  echo %%%%SystemRoot%%%%\System32\timeout.exe /t 5 /nobreak ^>nul
-  echo goto loop
-)
-goto :startit
+:z_enabled
+rem Access-leg supervisor: self-heals a missing or revoked zrok environment
+rem instead of silently dialing a dead local port forever. Written line by
+rem line (no parenthesized block) so the installer's parser stays safe.
+> "%DIR%\run-zrok.bat" echo @echo off
+>> "%DIR%\run-zrok.bat" echo cd /d "%DIR%"
+>> "%DIR%\run-zrok.bat" echo set /a ZFAILS=0
+>> "%DIR%\run-zrok.bat" echo :loop
+>> "%DIR%\run-zrok.bat" echo if not exist "%USERPROFILE%\.zrok2\environment.json" call :zenable
+>> "%DIR%\run-zrok.bat" echo "%DIR%\zrok2.exe" access private %ZROK% --headless --bind %DIAL% ^>^> "%DIR%\zrok.log" 2^>^&1
+>> "%DIR%\run-zrok.bat" echo if errorlevel 1 goto :zfail
+>> "%DIR%\run-zrok.bat" echo set /a ZFAILS=0
+>> "%DIR%\run-zrok.bat" echo %SystemRoot%\System32\ping.exe -n 4 127.0.0.1 ^>nul
+>> "%DIR%\run-zrok.bat" echo goto loop
+>> "%DIR%\run-zrok.bat" echo :zfail
+>> "%DIR%\run-zrok.bat" echo set /a ZFAILS+=1
+>> "%DIR%\run-zrok.bat" echo if %%ZFAILS%% GEQ 3 call :zreenable
+>> "%DIR%\run-zrok.bat" echo %SystemRoot%\System32\ping.exe -n 4 127.0.0.1 ^>nul
+>> "%DIR%\run-zrok.bat" echo goto loop
+>> "%DIR%\run-zrok.bat" echo :zenable
+>> "%DIR%\run-zrok.bat" echo if "%ZTOKEN%"=="" exit /b 0
+>> "%DIR%\run-zrok.bat" echo "%DIR%\zrok2.exe" enable --headless %ZTOKEN% ^>^> "%DIR%\zrok.log" 2^>^&1
+>> "%DIR%\run-zrok.bat" echo exit /b 0
+>> "%DIR%\run-zrok.bat" echo :zreenable
+>> "%DIR%\run-zrok.bat" echo set /a ZFAILS=0
+>> "%DIR%\run-zrok.bat" echo if "%ZTOKEN%"=="" exit /b 0
+>> "%DIR%\run-zrok.bat" echo "%DIR%\zrok2.exe" disable ^>^> "%DIR%\zrok.log" 2^>^&1
+>> "%DIR%\run-zrok.bat" echo del /q "%USERPROFILE%\.zrok2\environment.json" ^>nul 2^>^&1
+>> "%DIR%\run-zrok.bat" echo "%DIR%\zrok2.exe" enable --headless %ZTOKEN% ^>^> "%DIR%\zrok.log" 2^>^&1
+>> "%DIR%\run-zrok.bat" echo exit /b 0
+goto :writerunner
+:no_zrok
+del /q "%DIR%\run-zrok.bat" >nul 2>&1
 :writerunner
-> "%DIR%\run-node.bat" (
-  echo @echo off
-  echo cd /d "%DIR%"
-  echo :loop
-  echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
-  echo rem node process exited: check for a new build before restarting it.
-  echo call "%DIR%\update-node.bat"
-  echo %%%%SystemRoot%%%%\System32\timeout.exe /t 5 /nobreak ^>nul
-  echo goto loop
-)
-:startit
+rem Node loop: restarts the node process when it exits (it retries the relay
+rem internally, so an exit means a crash or self-update).
+> "%DIR%\run-viaduct.bat" echo @echo off
+>> "%DIR%\run-viaduct.bat" echo cd /d "%DIR%"
+>> "%DIR%\run-viaduct.bat" echo :loop
+>> "%DIR%\run-viaduct.bat" echo "%DIR%\viaduct.exe" agent -config "%DIR%\agent.json" ^>^> "%DIR%\node.log" 2^>^&1
+>> "%DIR%\run-viaduct.bat" echo %SystemRoot%\System32\ping.exe -n 6 127.0.0.1 ^>nul
+>> "%DIR%\run-viaduct.bat" echo goto loop
+rem Supervisor: one instance only. Before respawning a loop, confirm no other
+rem window already runs that script, otherwise a restart window (node updating
+rem or access re-enabling) would spawn duplicates that fight over the port.
+> "%DIR%\run-node.bat" echo @echo off
+>> "%DIR%\run-node.bat" echo cd /d "%DIR%"
+>> "%DIR%\run-node.bat" echo call :ensure_zrok
+>> "%DIR%\run-node.bat" echo call :ensure_node
+>> "%DIR%\run-node.bat" echo set /a TICKS=0
+>> "%DIR%\run-node.bat" echo :loop
+>> "%DIR%\run-node.bat" echo set /a TICKS+=1
+>> "%DIR%\run-node.bat" echo if %%TICKS%% GEQ 360 (
+>> "%DIR%\run-node.bat" echo   set "TICKS=0"
+>> "%DIR%\run-node.bat" echo   call "%DIR%\update-node.bat"
+>> "%DIR%\run-node.bat" echo ^)
+>> "%DIR%\run-node.bat" echo call :ensure_zrok
+>> "%DIR%\run-node.bat" echo call :ensure_node
+>> "%DIR%\run-node.bat" echo %SystemRoot%\System32\ping.exe -n 6 127.0.0.1 ^>nul
+>> "%DIR%\run-node.bat" echo goto loop
+>> "%DIR%\run-node.bat" echo :ensure_zrok
+>> "%DIR%\run-node.bat" echo if not exist "%DIR%\run-zrok.bat" exit /b 0
+>> "%DIR%\run-node.bat" echo %SystemRoot%\System32\tasklist.exe /V /FI "IMAGENAME eq cmd.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "viaduct-zrok" ^>nul
+>> "%DIR%\run-node.bat" echo if not errorlevel 1 exit /b 0
+>> "%DIR%\run-node.bat" echo start "viaduct-zrok" /min cmd /c "%DIR%\run-zrok.bat"
+>> "%DIR%\run-node.bat" echo exit /b 0
+>> "%DIR%\run-node.bat" echo :ensure_node
+>> "%DIR%\run-node.bat" echo %SystemRoot%\System32\tasklist.exe /V /FI "IMAGENAME eq cmd.exe" 2^>nul ^| %SystemRoot%\System32\find.exe /I "viaduct-node" ^>nul
+>> "%DIR%\run-node.bat" echo if not errorlevel 1 exit /b 0
+>> "%DIR%\run-node.bat" echo start "viaduct-node" /min cmd /c "%DIR%\run-viaduct.bat"
+>> "%DIR%\run-node.bat" echo exit /b 0
+goto :startit
 echo [5/5] installing autostart + starting...
 rem Kill stale loop windows from ANY previous install (old or new layout):
 rem their child viaduct.exe/zrok2.exe would otherwise fight this fresh one.

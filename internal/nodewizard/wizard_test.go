@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -121,29 +122,137 @@ func TestBinRangeServing(t *testing.T) {
 // cannot reach the relay. Without the watchdog, a killed access forwarder
 // leaves an "online" device that silently never reaches the relay again.
 func TestInstallerScriptsSelfHeal(t *testing.T) {
-	w := render(windowsScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", ".")
+	w := render(windowsScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", "zrok-acct-token", ".")
 	for _, want := range []string{
 		"run-viaduct.bat",               // node loop split out of the supervisor
-		"tasklist.exe",                  // supervisor checks both processes
-		`find.exe /I "zrok2.exe"`,       // revive the zrok access leg
-		`find.exe /I "viaduct.exe"`,     // revive the node leg
+		"tasklist.exe /V",               // supervisor checks loop windows by title
+		`find.exe /I "viaduct-zrok"`,    // revive the zrok supervisor window
+		`find.exe /I "viaduct-node"`,    // revive the node supervisor window
 		"ViaductNode",                   // logon autostart target unchanged
 		"Get-CimInstance Win32_Process", // reinstall kills stale loop windows
+		"environment.json",              // one-time zrok environment enable guard
 	} {
 		if !strings.Contains(w, want) {
 			t.Errorf("windows installer missing %q", want)
 		}
 	}
-	s := render(androidScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", ".")
+	s := render(androidScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", "zrok-acct-token", ".")
 	for _, want := range []string{
 		"pgrep -f",    // zrok watchdog (pgrep path)
 		"zrok.pid",    // pidfile fallback
 		"run-zrok.sh", // zrok supervisor still started
 		"termux-wake-lock",
+		"zrok2 enable", // private access needs a one-time environment enable
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("shell installer missing %q", want)
 		}
+	}
+}
+
+// TestInstallerIdentityReuseAndZrokSelfHeal pins the follow-up fixes:
+//   - zrok2 enable must run headless (the TUI never completes unattended);
+//   - the access supervisor must re-enable a missing/revoked environment at
+//     runtime instead of looping on a dead local port;
+//   - re-running the installer on an installed device must reuse its existing
+//     identity (node id, token, certs) and never mint a second node;
+//   - every request through the public zrok share (including self-update and
+//     diagnostics) must carry the interstitial-skip header.
+func TestInstallerIdentityReuseAndZrokSelfHeal(t *testing.T) {
+	w := render(windowsScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", "zrok-acct-token", ".")
+	for _, want := range []string{
+		"enable --headless %ZTOKEN%",
+		"HAVE_ID",
+		":reuse_id",
+		"enrollment.json",
+		":zreenable",
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("windows installer missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		`-H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o viaduct.exe.new`,
+		`access private %ZROK% --headless --bind %DIAL%`,
+		`set /a ZFAILS=0`,
+		`if %%ZFAILS%% GEQ 3 call :zreenable`,
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("windows installer missing %q", want)
+		}
+	}
+	for _, line := range strings.Split(w, "\n") {
+		if strings.Contains(line, `zrok2.exe" enable `) && !strings.Contains(line, "enable --headless") {
+			t.Errorf("windows installer runs zrok2 enable without --headless: %s", strings.TrimSpace(line))
+		}
+	}
+
+	sh := render(androidScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", "zrok-acct-token", ".")
+	for _, want := range []string{
+		`./zrok2 enable --headless "$ZTOKEN"`,
+		"HAVE_ID=1",
+		"reusing it",
+		"enrollment.json",
+		"zrok2 disable",
+		`rm -f "\$HOME/.zrok2/environment.json"`,
+		`FAILS=\$((FAILS + 1))`,
+		`pgrep -f "run-zrok.sh"`,
+		`-H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 900 -o viaduct.new`,
+	} {
+		if !strings.Contains(sh, want) {
+			t.Errorf("shell installer missing %q", want)
+		}
+	}
+	if strings.Contains(sh, `curl -fsSL "`) {
+		t.Error("shell installer command still omits the zrok interstitial skip header")
+	}
+	for _, line := range strings.Split(sh, "\n") {
+		if strings.Contains(line, "./zrok2 enable ") && !strings.Contains(line, "enable --headless") {
+			t.Errorf("shell installer runs zrok2 enable without --headless: %s", strings.TrimSpace(line))
+		}
+	}
+}
+
+func TestRequestBaseHonorsForwardedProtoWithHost(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18083/wizard", nil)
+	r.Header.Set("X-Forwarded-Host", "relay.example.test")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if got := requestBase(r); got != "https://relay.example.test" {
+		t.Fatalf("requestBase = %q, want https://relay.example.test", got)
+	}
+}
+
+func TestInstallCommandsSkipInterstitial(t *testing.T) {
+	for name, page := range map[string]string{
+		"android": androidSection("https://wiz.example.test", "tok"),
+		"linux":   linuxSection("https://wiz.example.test", "tok"),
+	} {
+		if !strings.Contains(page, "curl -fsSL -H") || !strings.Contains(page, "skip_zrok_interstitial: 1") {
+			t.Errorf("%s installer command does not send skip_zrok_interstitial: %s", name, page)
+		}
+		if !strings.Contains(page, "/a.sh?t=tok") {
+			t.Errorf("%s installer command lost the token URL: %s", name, page)
+		}
+	}
+}
+
+// TestAndroidScriptShellSyntax parses the rendered installer with a real
+// POSIX shell. Heredoc escaping is easy to get wrong, and a syntax error
+// discovered after pasting the one-liner is a dead install for a remote
+// device. Skipped on machines without a POSIX shell.
+func TestAndroidScriptShellSyntax(t *testing.T) {
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		sh, err = exec.LookPath("sh")
+	}
+	if err != nil {
+		t.Skip("no POSIX shell available")
+	}
+	script := render(androidScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", "zrok-acct-token", ".")
+	cmd := exec.Command(sh, "-n")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s -n: %v\n%s", sh, err, out)
 	}
 }
 

@@ -111,6 +111,7 @@ type EnrollOptions struct {
 	RelayAddr  string
 	ZrokShare  string
 	ZrokDial   string
+	ZrokToken  string
 	ServerName string
 	CACertPath string
 	CAKeyPath  string
@@ -347,8 +348,8 @@ func (s *Service) List() []Entry {
 
 // ZrokInfo returns the private share token nodes consume and the local bind
 // the access forwarder listens on. Empty share means the zrok leg is off.
-func (s *Service) ZrokInfo() (share, dial string) {
-	return s.cfg.ZrokShare, s.cfg.ZrokDial
+func (s *Service) ZrokInfo() (share, dial, ztoken string) {
+	return s.cfg.ZrokShare, s.cfg.ZrokDial, s.cfg.ZrokToken
 }
 
 // Enroll exchanges a wizard token for a node's complete credential set.

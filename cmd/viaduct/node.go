@@ -179,6 +179,7 @@ func runEnroll(args []string) int {
 		MaxNodes:   cfg.Enroll.MaxNodes,
 		ZrokShare:  cfg.Enroll.ZrokShare,
 		ZrokDial:   cfg.Enroll.ZrokDial,
+		ZrokToken:  cfg.Enroll.ZrokToken,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "viaduct enroll: %v\n", err)

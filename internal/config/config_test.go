@@ -194,3 +194,44 @@ func TestLoadAgentMissingRelay(t *testing.T) {
 		t.Fatal("expected an error for a missing relay address")
 	}
 }
+
+// TestLoadRelayZrokValidation pins the all-or-nothing zrok enrollment
+// contract: a relay advertising a private zrok share must also carry the
+// local dial address and the account token, otherwise every installer it
+// serves would silently fail its one-time `zrok2 enable` and the device could
+// never reach the relay.
+func TestLoadRelayZrokValidation(t *testing.T) {
+	dir := t.TempDir()
+	enrollBase := `"base_url":"https://wiz.example.test","relay_addr":"127.0.0.1:7443","server_name":"localhost",` +
+		`"ca_cert":"ca.pem","ca_key":"ca.pem","e2e_key":"` + testE2EKey(3) + `","state_file":"tokens.json"`
+	cases := []struct {
+		name    string
+		zrok    string
+		wantErr string
+	}{
+		{"share_without_token", `"zrok_share":"relay","zrok_dial":"127.0.0.1:17445"`, "zrok_token"},
+		{"token_without_share", `"zrok_token":"tok"`, "zrok_share"},
+		{"dial_without_share", `"zrok_dial":"127.0.0.1:17445"`, "zrok_share"},
+		{"dial_without_port", `"zrok_share":"relay","zrok_dial":"127.0.0.1","zrok_token":"tok"`, "host:port"},
+		{"complete", `"zrok_share":"relay","zrok_dial":"127.0.0.1:17445","zrok_token":"tok"`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"role":"relay","listen":"0.0.0.0:7443",` +
+				`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+				`"agent_token":"` + testToken(1) + `","client_token":"` + testToken(2) + `",` +
+				`"enroll":{` + enrollBase + `,` + tc.zrok + `}}`
+			path := writeConfig(t, dir, tc.name+".json", body)
+			_, err := LoadRelay(path)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("LoadRelay: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}

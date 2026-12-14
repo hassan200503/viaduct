@@ -5,6 +5,7 @@ package relay
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -15,6 +16,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,16 +65,17 @@ type Server struct {
 	bytesAgent  atomic.Uint64
 	bytesClient atomic.Uint64
 	// lastSeen records when each node last dropped its connection, keyed by
-	// node ID. In-memory diagnostics only: it resets when the relay restarts.
+	// node ID. Persisted to presence.json so a relay restart does not reset
+	// every enrolled device to "never seen".
 	lastSeen map[string]time.Time
 	// nodeMeta remembers each node's last self-report (hostname, platform,
 	// addresses, public IP) so offline rows keep showing which device they
-	// are instead of degrading to bare IDs. Keyed by node ID; resets with the
-	// process.
+	// are instead of degrading to bare IDs. Keyed by node ID and persisted.
 	nodeMeta map[string]*proto.NodeInfo
 	// geoCache maps a self-reported public IP to a coarse "City, Country"
 	// label resolved once per address. Empty string means a lookup failed;
-	// the dashboard renders that as "-".
+	// the dashboard renders that as "-". Persisted with the rest of the
+	// diagnostics so offline rows keep their location after a restart.
 	geoCache map[string]string
 	// geoMu guards geoPending, the in-flight set that keeps concurrent
 	// registrations from spawning duplicate geolocation lookups. It never
@@ -80,8 +85,17 @@ type Server struct {
 	// lastAttempt records each node's most recent reachability report from
 	// the /node-ping public path (guarded by mu). It answers the question
 	// the data path cannot: is an offline device dark, or trying and
-	// failing? In-memory only; resets with the relay.
+	// failing? Persisted across relay restarts.
 	lastAttempt map[string]attemptRec
+
+	// presencePath is where the diagnostics above are persisted
+	// (presence.json beside the enroll state file); empty when enrollment
+	// is disabled. persistKick coalesces saves, statusKick pushes a STATUS
+	// frame to the connected dashboard immediately after a topology change
+	// instead of waiting for the next 2s tick.
+	presencePath string
+	persistKick  chan struct{}
+	statusKick   chan struct{}
 
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -136,8 +150,17 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		nodeMeta:    make(map[string]*proto.NodeInfo),
 		geoCache:    make(map[string]string),
 		lastAttempt: make(map[string]attemptRec),
+		statusKick:  make(chan struct{}, 1),
+		persistKick: make(chan struct{}, 1),
 	}
 	if cfg.Enroll != nil {
+		// Keep per-node diagnostics next to the enrollment state so a
+		// redeploy or restart never forgets a device that has connected
+		// before.
+		if cfg.Enroll.StateFile != "" {
+			s.presencePath = filepath.Join(filepath.Dir(cfg.Enroll.StateFile), "presence.json")
+			s.loadPresence()
+		}
 		svc, err := enroll.New(enroll.EnrollOptions{
 			BaseURL:    cfg.Enroll.BaseURL,
 			RelayAddr:  cfg.Enroll.RelayAddr,
@@ -150,6 +173,7 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 			Heartbeat:  heartbeat,
 			ZrokShare:  cfg.Enroll.ZrokShare,
 			ZrokDial:   cfg.Enroll.ZrokDial,
+			ZrokToken:  cfg.Enroll.ZrokToken,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("relay: enroll service: %w", err)
@@ -195,6 +219,9 @@ func (s *Server) Run(ctx context.Context) error {
 	defer cancelRun()
 	statusDone := make(chan struct{})
 	go s.statusLoop(runCtx, statusDone)
+	presenceStop := make(chan struct{})
+	presenceDone := make(chan struct{})
+	go s.presenceLoop(presenceStop, presenceDone)
 
 	var shutdownOnce sync.Once
 	shutdown := func() {
@@ -253,6 +280,10 @@ acceptLoop:
 	shutdown()
 	s.wg.Wait()
 	<-statusDone
+	// Flush diagnostics only after every peer handler has recorded its
+	// final drop, so the last-seen timestamps of a relay shutdown survive.
+	close(presenceStop)
+	<-presenceDone
 	if acceptErr != nil {
 		return fmt.Errorf("relay: accept: %w", acceptErr)
 	}
@@ -264,22 +295,76 @@ func (s *Server) statusLoop(ctx context.Context, done chan<- struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(statusInterval)
 	defer ticker.Stop()
+	push := func() {
+		// Drop connections of nodes revoked since they authenticated: a
+		// revoked device must not keep serving traffic, and its row must
+		// disappear from the dashboard without waiting for the next
+		// reconnect.
+		s.evictRevoked()
+		s.mu.Lock()
+		client := s.client
+		s.mu.Unlock()
+		if client == nil || !client.ready.Load() {
+			return
+		}
+		if err := client.sendJSON(proto.TStatus, s.snapshot()); err != nil {
+			s.log.Debug("status send failed; closing client", "err", err)
+			client.close()
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.mu.Lock()
-			client := s.client
-			s.mu.Unlock()
-			if client == nil || !client.ready.Load() {
-				continue
-			}
-			if err := client.sendJSON(proto.TStatus, s.snapshot()); err != nil {
-				s.log.Debug("status send failed; closing client", "err", err)
-				client.close()
-			}
+			push()
+		case <-s.statusKick:
+			push()
 		}
+	}
+}
+
+// kickStatus requests an immediate STATUS frame for the connected client.
+// Dashboard-visible changes (node connected, dropped, switched, reported
+// unreachable) should not wait up to statusInterval to become visible.
+func (s *Server) kickStatus() {
+	if s.statusKick == nil {
+		return
+	}
+	select {
+	case s.statusKick <- struct{}{}:
+	default:
+	}
+}
+
+// evictRevoked closes live agent connections whose enrollment token no
+// longer resolves to a live node. Revocation is checked against the enroll
+// registry (which reloads from disk), so `viaduct enroll -revoke` takes
+// effect within one status tick without restarting the relay.
+func (s *Server) evictRevoked() {
+	if s.enroll == nil {
+		return
+	}
+	allowed := make(map[string]bool)
+	for _, e := range s.enrolledNodes() {
+		if e.NodeID != "" && !e.Revoked {
+			allowed[e.NodeID] = true
+		}
+	}
+	s.mu.Lock()
+	var victims []*peer
+	if s.agent != nil && s.agent.nodeID != "" && !allowed[s.agent.nodeID] {
+		victims = append(victims, s.agent)
+	}
+	for _, sp := range s.standbys {
+		if sp.nodeID != "" && !allowed[sp.nodeID] {
+			victims = append(victims, sp)
+		}
+	}
+	s.mu.Unlock()
+	for _, p := range victims {
+		s.log.Warn("closing revoked node", "node", p.nodeID, "remote", p.remote)
+		p.close()
 	}
 }
 
@@ -436,6 +521,8 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	defer s.authMu.Unlock()
 	p := &peer{server: s, role: hello.Role, nodeID: nodeID, info: hello.NodeInfo, conn: tc, remote: remote, since: time.Now().UTC()}
 	other, replaced, active := s.register(p)
+	s.kickPresence()
+	s.kickStatus()
 	if replaced != nil {
 		// Newest valid connection owns the slot it claimed. This is what
 		// makes recovery from half-open TCP (Wi-Fi switch, NAT rebinding,
@@ -464,6 +551,9 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		return nil, err
 	}
 	p.ready.Store(true)
+	// A ready peer changes what the dashboard can show (active/standby
+	// instead of offline); push that without waiting for the tick.
+	s.kickStatus()
 	if active && other != nil && other.ready.Load() {
 		s.mu.Lock()
 		s.paired = true
@@ -517,6 +607,10 @@ func (s *Server) register(p *peer) (other *peer, replaced *peer, active bool) {
 		}
 	}
 	if p.role == "agent" && p.nodeID != "" {
+		// A successful connection proves the data path recovered: drop any
+		// stale reachability failure so a later disconnect does not show an
+		// outdated "device tried ..." message.
+		delete(s.lastAttempt, p.nodeID)
 		if s.agent != nil && s.agent.nodeID == p.nodeID {
 			// Same node reconnecting while its stale socket still holds the
 			// active slot: newest connection wins the slot (recovery path).
@@ -624,6 +718,14 @@ func (s *Server) drop(p *peer) {
 		s.lastSeen[p.nodeID] = time.Now()
 	}
 	s.mu.Unlock()
+	if p.role == "agent" && p.nodeID != "" {
+		// Last-seen and meta are persisted; a status kick makes the newly
+		// offline row / promoted standby visible immediately.
+		s.kickPresence()
+	}
+	if wasConnected {
+		s.kickStatus()
+	}
 	if !wasConnected {
 		return
 	}
@@ -702,7 +804,8 @@ func (s *Server) forceSwitch(target string) (newActive, code, message string) {
 	s.agentStats = nil
 	client := s.client
 	s.mu.Unlock()
-
+	s.kickStatus()
+	s.kickPresence()
 	s.log.Info("node switch requested", "from", nodeIDOf(old), "to", chosen.nodeID,
 		"queue_len", len(s.standbys))
 	if old != nil {
@@ -938,6 +1041,7 @@ func (s *Server) snapshot() status.RelayStatus {
 		for _, n := range nodes {
 			seen[n.ID] = true
 		}
+		var offline []status.NodeState
 		for _, e := range enrolled {
 			if e.NodeID == "" || e.Revoked || seen[e.NodeID] {
 				continue
@@ -969,8 +1073,15 @@ func (s *Server) snapshot() status.RelayStatus {
 				row.LastAttempt = &at
 				row.LastError = la.err
 			}
-			nodes = append(nodes, row)
+			offline = append(offline, row)
 		}
+		// Enrollment order is not stable when shared links mint nodes in
+		// batches; offline rows read best in natural node order
+		// (node-2, node-6, ... node-10, node-22).
+		sort.SliceStable(offline, func(i, j int) bool {
+			return nodeIDLess(offline[i].ID, offline[j].ID)
+		})
+		nodes = append(nodes, offline...)
 	}
 	s.mu.Unlock()
 	return status.RelayStatus{
@@ -988,6 +1099,31 @@ func (s *Server) snapshot() status.RelayStatus {
 		WizardBaseURL:      s.wizardBase(),
 		GeneratedAt:        time.Now().UTC(),
 	}
+}
+
+// nodeIDLess orders node ids naturally: node-2 before node-10. Ids without
+// a numeric suffix sort after numbered ones, lexicographically.
+func nodeIDLess(a, b string) bool {
+	na, oka := nodeNumber(a)
+	nb, okb := nodeNumber(b)
+	if oka && okb {
+		return na < nb
+	}
+	if oka != okb {
+		return oka
+	}
+	return a < b
+}
+
+func nodeNumber(id string) (int, bool) {
+	if !strings.HasPrefix(id, "node-") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(id, "node-"))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // nodeState builds the status view of one peer, including its optional
@@ -1057,6 +1193,10 @@ func (s *Server) lookupGeo(ip string) {
 	s.geoCache[ip] = label
 	s.mu.Unlock()
 	s.log.Debug("node location resolved", "ip", ip, "location", label)
+	// The label is persisted and pushed with the next status so an
+	// already-visible offline row gains its location without a refresh.
+	s.kickPresence()
+	s.kickStatus()
 }
 
 // recordNodePing accepts a node's reachability report from the public
@@ -1071,9 +1211,13 @@ func (s *Server) recordNodePing(nodeID, token, errMsg string) bool {
 	if s.enroll == nil {
 		return false
 	}
+	given, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(given) == 0 {
+		return false
+	}
 	valid := false
 	for _, nt := range s.enroll.NodeTokens() {
-		if nt.NodeID == nodeID && base64.RawURLEncoding.EncodeToString(nt.Token) == token {
+		if nt.NodeID == nodeID && subtle.ConstantTimeCompare(nt.Token, given) == 1 {
 			valid = true
 			break
 		}
@@ -1082,15 +1226,19 @@ func (s *Server) recordNodePing(nodeID, token, errMsg string) bool {
 		return false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if rec, ok := s.lastAttempt[nodeID]; ok && time.Since(rec.at) < 4*time.Minute {
+		s.mu.Unlock()
 		return false
 	}
 	if s.lastAttempt == nil {
 		s.lastAttempt = make(map[string]attemptRec)
 	}
 	s.lastAttempt[nodeID] = attemptRec{at: time.Now().UTC(), err: errMsg}
+	s.mu.Unlock()
+	// The report is immediately visible and survives a relay restart.
 	s.log.Info("node reachability report", "node", nodeID, "err", errMsg)
+	s.kickPresence()
+	s.kickStatus()
 	return true
 }
 
