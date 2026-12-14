@@ -922,8 +922,33 @@
   }
 
   $("copyBtn").addEventListener("click", copySocks);
-  refresh();
-  setInterval(refresh, 1000);
+
+  // Live updates: the server pushes every state change over SSE the moment
+  // the relay reports it (node online/offline, last seen, pairing). Polling
+  // stays as the fallback for browsers without EventSource and while the
+  // stream reconnects, so the dashboard is never blank or stale.
+  var pollTimer = null;
+  function startPolling() {
+    if (pollTimer) return;
+    refresh();
+    pollTimer = setInterval(refresh, 1000);
+  }
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+  function connectEvents() {
+    if (!window.EventSource) { startPolling(); return; }
+    var es;
+    try { es = new EventSource("/api/events"); } catch (err) { startPolling(); return; }
+    es.addEventListener("status", function (ev) {
+      stopPolling();
+      try { render(JSON.parse(ev.data)); } catch (err) {}
+    });
+    es.onopen = stopPolling;
+    es.onerror = startPolling;
+  }
+  startPolling();
+  connectEvents();
 })();
 </script>
 </body>

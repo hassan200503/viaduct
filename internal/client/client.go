@@ -57,6 +57,11 @@ type Client struct {
 	relayMu     sync.Mutex
 	relayStatus *status.RelayStatus
 
+	// Dashboard event-stream fan-out: each /api/events subscriber registers a
+	// buffered channel and state changes wake every subscriber at once.
+	dashMu   sync.Mutex
+	dashSubs map[chan struct{}]struct{}
+
 	histMu     sync.Mutex
 	history    []Sample
 	lastDown   uint64
@@ -115,8 +120,11 @@ func (c *Client) Run(ctx context.Context) error {
 		Handler:           c.dashboardHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// No WriteTimeout: the /api/events stream writes for as long as the
+		// browser stays on the dashboard and is bounded by the request
+		// context, not by a fixed deadline.
+		WriteTimeout: 0,
+		IdleTimeout:  60 * time.Second,
 	}
 	go func() {
 		if err := dashSrv.Serve(dashLn); err != nil && err != http.ErrServerClosed {
@@ -178,6 +186,7 @@ func (c *Client) connectLoop(ctx context.Context) {
 		c.connected.Store(true)
 		c.clearLastError()
 		c.events.Add("info", "Relay connection established")
+		c.notifyDash()
 		c.log.Info("relay connected", "relay", lnk.RemoteAddr())
 
 		t := newTunnel(ctx, c, lnk, info.Heartbeat)
@@ -287,6 +296,7 @@ func (c *Client) setRelayStatus(st *status.RelayStatus) {
 	prev := c.relayStatus
 	c.relayStatus = copyStatus
 	c.relayMu.Unlock()
+	c.notifyDash()
 	if copyStatus == nil {
 		return
 	}

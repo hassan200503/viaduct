@@ -103,6 +103,7 @@ func (t *tunnel) run() error {
 		t.stop()
 		t.session.Store(nil)
 		t.c.sessionActive.Store(false)
+		t.c.notifyDash()
 		t.failAll(errTunnelClosed)
 	}()
 	go t.pingLoop()
@@ -274,6 +275,7 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 		return errors.New("client: invalid PEER_READY")
 	}
 	t.c.sessionActive.Store(false)
+	t.c.notifyDash()
 	t.writeMu.Lock()
 	t.negotiating = true
 	t.writeMu.Unlock()
@@ -337,6 +339,7 @@ func (t *tunnel) onSessionAck(f proto.Frame) error {
 	t.negotiating = false
 	t.writeMu.Unlock()
 	t.c.sessionActive.Store(true)
+	t.c.notifyDash()
 	t.c.events.Add("info", "End-to-end session established")
 	t.c.log.Info("end-to-end session established")
 	return nil
@@ -353,6 +356,7 @@ func (t *tunnel) onPeerLost(f proto.Frame) error {
 	t.session.Store(nil)
 	t.writeMu.Unlock()
 	t.c.sessionActive.Store(false)
+	t.c.notifyDash()
 	t.failAll(errors.New("agent lost"))
 	t.c.events.Add("warn", "Agent lost; channels closed")
 	t.c.log.Info("agent lost")

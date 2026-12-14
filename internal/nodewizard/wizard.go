@@ -59,11 +59,19 @@ type PingFunc func(nodeID, token, errMsg string) bool
 
 var binAllow = regexp.MustCompile(`^(viaduct-[a-z0-9-]+|zrok2-[a-z0-9-]+)(\.exe)?$`)
 
-// Install-diagnostics ingest: one accepted report per token per minute so
-// a crash loop cannot become a write loop.
+// Install-diagnostics ingest: at most diagBurst accepted reports per token
+// per diagWindow so a crash loop cannot become a write loop. A short burst
+// must pass: a normal install posts preflight, then access-leg verification,
+// then an immediate enable failure; single-interval throttling silently
+// dropped exactly the failure that mattered.
+const (
+	diagBurst  = 4
+	diagWindow = 10 * time.Second
+)
+
 var (
-	diagMu   sync.Mutex
-	diagLast = map[string]time.Time{}
+	diagMu     sync.Mutex
+	diagRecent = map[string][]time.Time{}
 )
 
 // Handler serves all wizard routes on the given mux. ping may be nil, which
@@ -151,14 +159,21 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 			return
 		}
 		diagMu.Lock()
-		// A short window rather than a full minute: a normal install posts
-		// the preflight result and then a boot report ~20s later.
-		if time.Since(diagLast[t]) < 15*time.Second {
+		now := time.Now()
+		cutoff := now.Add(-diagWindow)
+		recent := diagRecent[t][:0]
+		for _, at := range diagRecent[t] {
+			if at.After(cutoff) {
+				recent = append(recent, at)
+			}
+		}
+		if len(recent) >= diagBurst {
+			diagRecent[t] = recent
 			diagMu.Unlock()
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		diagLast[t] = time.Now()
+		diagRecent[t] = append(recent, now)
 		diagMu.Unlock()
 		if diagPath != "" {
 			prefix := t
@@ -867,7 +882,11 @@ if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
     rm -f .zrok.meta
   fi
   chmod +x zrok2
-  diag "access leg verified ($ZSZ bytes)"
+  ZSHA12=$(printf '%s' "$ZSHA" | cut -c1-12)
+  echo "  access leg verified: zrok2 build ${ZSHA12}."
+  # The build id makes a stale installer or cached download visible in one
+  # glance: the relay's /bin/manifest.txt always shows the current value.
+  diag "access leg verified ($ZSZ bytes, build ${ZSHA12})"
   # zrok private access requires a one-time environment enable on this
   # device (it provisions the local identity the access uses). --headless
   # is mandatory: without it the command opens a TUI that never completes
@@ -884,6 +903,8 @@ if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
     if ! ./zrok2 enable --headless "$ZTOKEN" >> zrok.log 2>&1; then
       echo "ERROR: the zrok environment could not be enabled; without it the"
       echo "node cannot reach the relay. Rerun the installer to retry."
+      echo "Last lines of zrok.log:"
+      tail -n 12 zrok.log 2>/dev/null | sed 's/^/    /'
       diag "zrok2 enable failed on $(uname -m): $(tail -c 300 zrok.log 2>/dev/null | tr '\n' ' ')"
       exit 1
     fi

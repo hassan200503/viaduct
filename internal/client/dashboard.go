@@ -36,6 +36,59 @@ type dashStatus struct {
 	Events            []logbuf.Entry      `json:"events"`
 }
 
+// dashboardPayload builds the JSON snapshot shared by /api/status and the
+// /api/events stream so both endpoints can never drift apart.
+func (c *Client) dashboardPayload() dashStatus {
+	return dashStatus{
+		Version:           version.Version,
+		Now:               time.Now().UTC(),
+		UptimeSeconds:     int64(time.Since(c.start).Seconds()),
+		Connected:         c.connected.Load(),
+		SessionActive:     c.sessionActive.Load(),
+		ActiveChannels:    int(c.activeChans.Load()),
+		BytesDown:         c.bytesDown.Load(),
+		BytesUp:           c.bytesUp.Load(),
+		SOCKSListen:       c.cfg.SOCKSListen,
+		DashboardListen:   c.cfg.DashboardListen,
+		ReconnectAttempts: c.reconnects.Load(),
+		LastError:         c.lastError(),
+		Relay:             c.relaySnapshot(),
+		History:           c.historySnapshot(),
+		Events:            c.events.Snapshot(),
+	}
+}
+
+// notifyDash wakes every event-stream subscriber. Non-blocking: a subscriber
+// that fell behind keeps its pending kick and coalesces the extras, so a
+// burst of state changes can never queue unbounded work.
+func (c *Client) notifyDash() {
+	c.dashMu.Lock()
+	defer c.dashMu.Unlock()
+	for ch := range c.dashSubs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *Client) addDashSub() chan struct{} {
+	ch := make(chan struct{}, 1)
+	c.dashMu.Lock()
+	if c.dashSubs == nil {
+		c.dashSubs = make(map[chan struct{}]struct{})
+	}
+	c.dashSubs[ch] = struct{}{}
+	c.dashMu.Unlock()
+	return ch
+}
+
+func (c *Client) removeDashSub(ch chan struct{}) {
+	c.dashMu.Lock()
+	delete(c.dashSubs, ch)
+	c.dashMu.Unlock()
+}
+
 func (c *Client) dashboardHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -58,26 +111,70 @@ func (c *Client) dashboardHandler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		payload := dashStatus{
-			Version:           version.Version,
-			Now:               time.Now().UTC(),
-			UptimeSeconds:     int64(time.Since(c.start).Seconds()),
-			Connected:         c.connected.Load(),
-			SessionActive:     c.sessionActive.Load(),
-			ActiveChannels:    int(c.activeChans.Load()),
-			BytesDown:         c.bytesDown.Load(),
-			BytesUp:           c.bytesUp.Load(),
-			SOCKSListen:       c.cfg.SOCKSListen,
-			DashboardListen:   c.cfg.DashboardListen,
-			ReconnectAttempts: c.reconnects.Load(),
-			LastError:         c.lastError(),
-			Relay:             c.relaySnapshot(),
-			History:           c.historySnapshot(),
-			Events:            c.events.Snapshot(),
-		}
+		payload := c.dashboardPayload()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(payload)
+	})
+	mux.HandleFunc("/api/events", func(w http.ResponseWriter, r *http.Request) {
+		// Server-sent events: node online/offline and last-seen changes are
+		// kicked the instant the relay reports them; the one-second cadence
+		// keeps counters and charts fresh exactly like the old polling did.
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ": stream open\n\n")
+		flusher.Flush()
+
+		subs := c.addDashSub()
+		defer c.removeDashSub(subs)
+		send := func() bool {
+			payload, err := json.Marshal(c.dashboardPayload())
+			if err != nil {
+				return true // encoding is static; retry on the next kick
+			}
+			if _, err := fmt.Fprintf(w, "event: status\ndata: %s\n\n", payload); err != nil {
+				return false // subscriber went away
+			}
+			flusher.Flush()
+			return true
+		}
+		if !send() {
+			return
+		}
+		cadence := time.NewTicker(time.Second)
+		defer cadence.Stop()
+		keepalive := time.NewTicker(15 * time.Second)
+		defer keepalive.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-subs:
+				if !send() {
+					return
+				}
+			case <-cadence.C:
+				if !send() {
+					return
+				}
+			case <-keepalive.C:
+				if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
