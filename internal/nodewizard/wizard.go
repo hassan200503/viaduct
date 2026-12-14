@@ -667,23 +667,44 @@ dl() {
   done
 }
 echo "[1/5] enrolling this device (single-use link)..."
+jget() { grep -o "\\\"$2\\\"[[:space:]]*:[[:space:]]*\\\"[^\\\"]*\\\"" "$1" | head -1 | sed "s/^\\\"$2\\\"[[:space:]]*:[[:space:]]*\\\"//; s/\\\"\\$//"; }
+NEED_ENROLL=1
 if [ -f node.json ]; then
-  echo "  enrollment already fetched; reusing it."
-else
-  if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
-    rm -f node.json
-    echo "  the server refused the enrollment. Its reason:"
-    curl -sS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 "$BASE/enroll?t=$TOKEN" || true
-    echo ""
-    echo "  retrying once in 5 seconds..."
-    sleep 5
-    if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
-      rm -f node.json
-      echo "ERROR: enrollment failed twice - see the server's reason above."
-      exit 1
-    fi
+  # A cached enrollment from an older installer may predate fields the
+  # current flow depends on (the zrok dial, reachability reporting). When
+  # anything modern is missing, refresh the enrollment from the same link;
+  # the link token covers many devices and re-issues cleanly.
+  if [ -n "$(jget node.json ping_url 2>/dev/null)" ] && [ -n "$(jget node.json dial 2>/dev/null)" ]; then
+    echo "  enrollment already fetched; reusing it."
+    NEED_ENROLL=0
+  else
+    echo "  cached enrollment predates reachability reporting; refreshing it..."
+    mv node.json node.json.old
   fi
 fi
+if [ "$NEED_ENROLL" = 1 ]; then
+  if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
+    if [ -f node.json.old ]; then
+      mv node.json.old node.json
+      echo "  re-enrollment failed; keeping the cached enrollment."
+      NEED_ENROLL=0
+    else
+      echo "  the server refused the enrollment. Its reason:"
+      curl -sS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 "$BASE/enroll?t=$TOKEN" || true
+      echo ""
+      echo "  retrying once in 5 seconds..."
+      sleep 5
+      if ! curl -fsS -H "skip_zrok_interstitial: 1" --connect-timeout 15 --max-time 60 -o node.json "$BASE/enroll?t=$TOKEN"; then
+        rm -f node.json
+        echo "ERROR: enrollment failed twice - see the server's reason above."
+        exit 1
+      fi
+    fi
+  else
+    diag "enrollment refreshed: cached copy predates dial/ping_url fields"
+  fi
+fi
+rm -f node.json.old
 echo "[2/5] downloading viaduct ($B) — about 9 MB, typically 1-3 minutes; watch the bar..."
 FSZ=0; [ -f viaduct ] && FSZ=$(wc -c < viaduct | tr -d ' ')
 if [ "$FSZ" = "$VSZ" ] && sha_ok viaduct "$VSHA"; then
