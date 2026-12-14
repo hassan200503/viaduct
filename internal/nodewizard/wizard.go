@@ -652,8 +652,24 @@ done
 ZRLOOP
     chmod +x run-zrok.sh
   else
-    echo "  zrok2 download failed; falling back to the direct relay address."
-    ZROK=""
+    echo "  zrok2 download failed; retrying in 10s (the access leg is required)..."
+    sleep 10
+    if dl "$BASE/bin/$ZBIN" zrok2 && sha_ok zrok2 "$ZSHA"; then
+    cat > run-zrok.sh <<ZRLOOP
+#!/bin/sh
+cd "\$(dirname "\$0")"
+while true; do
+  ./zrok2 access private "$ZROK" --headless --bind "$DIAL" >> zrok.log 2>&1
+  sleep 3
+done
+ZRLOOP
+    chmod +x run-zrok.sh
+    else
+      echo "ERROR: the access-leg download kept failing. Without it this"
+      echo "device cannot reach the relay, so no node was started."
+      echo "Nothing is broken - rerun the installer on a stable connection."
+      exit 1
+    fi
   fi
 fi
 if [ -z "$ZROK" ] || [ -z "$ZBIN" ]; then
@@ -858,9 +874,17 @@ if errorlevel 1 (
 )
 goto :dl_z
 :dl_z_giveup
-echo   zrok2 download failed; using the direct relay address.
-set "ZROK="
-goto :writerunner
+if not defined ZRETRY (
+  set "ZRETRY=1"
+  echo   zrok2 download failed; retrying once in 10 seconds...
+  %SystemRoot%\System32\timeout.exe /t 10 /nobreak >nul
+  set /a ZTRIES=0
+  goto dl_z
+)
+echo   zrok2 download failed again. Without the access leg this PC cannot
+echo reach the relay, so the node was NOT started. Nothing is broken -
+echo run w.bat again on a stable connection.
+goto :fail
 :dl_z_ok
 > "%DIR%\run-zrok.bat" (
   echo @echo off
