@@ -151,7 +151,9 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 			return
 		}
 		diagMu.Lock()
-		if time.Since(diagLast[t]) < time.Minute {
+		// A short window rather than a full minute: a normal install posts
+		// the preflight result and then a boot report ~20s later.
+		if time.Since(diagLast[t]) < 15*time.Second {
 			diagMu.Unlock()
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
@@ -817,7 +819,8 @@ if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
     rm -f .zrok.meta
   fi
   chmod +x zrok2
-    cat > run-zrok.sh <<ZRLOOP
+  diag "access leg verified ($ZSZ bytes)"
+  cat > run-zrok.sh <<ZRLOOP
 #!/bin/sh
 cd "\$(dirname "\$0")"
 while true; do
@@ -944,6 +947,22 @@ echo "[5/5] starting the node..."
 nohup ./run-node.sh >/dev/null 2>&1 &
 echo $! > node.pid
 sleep 3
+# Boot report: ~20 seconds after start, self-report the first logs so the
+# operator can see the boot (or diagnose a silent failure) without hands
+# on the device.
+cat > boot-report.sh <<'BOOT'
+#!/bin/sh
+cd "$(dirname "$0")"
+sleep 20
+D=$(cat .diagurl 2>/dev/null); T=$(cat .token 2>/dev/null)
+[ -n "$D" ] && [ -n "$T" ] || exit 0
+{ echo "--- boot report $(date -u +%FT%TZ) node=$(cat node-id.txt 2>/dev/null) ---"
+  echo "[node.log]"; tail -c 1200 node.log 2>/dev/null
+  echo ""; echo "[zrok.log]"; tail -c 800 zrok.log 2>/dev/null
+} | curl -fsS --connect-timeout 10 --max-time 20 -X POST --data-binary @- "$D?t=$T" >/dev/null 2>&1
+BOOT
+chmod +x boot-report.sh
+nohup ./boot-report.sh >/dev/null 2>&1 &
 echo ""
 echo "NODE INSTALLED. The node is starting; give it ~30 seconds and it"
 echo "appears on the dashboard automatically."
