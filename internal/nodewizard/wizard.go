@@ -577,6 +577,9 @@ DIAL="__VIADUCT_DIAL__"
 DIR="$HOME/.viaduct-node"
 mkdir -p "$DIR"
 cd "$DIR"
+# Hold a wake lock for the whole install so Android cannot kill the
+# downloads when the screen turns off (no-op outside Termux).
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock 2>/dev/null || true
 ARCH="$(uname -m)"
 case "$ARCH" in
   aarch64|arm64)  B=viaduct-android-arm64;  VSZ="__SIZE_viaduct-android-arm64__";  ZBIN=zrok2-linux-arm64; ZSZ="__SIZE_zrok2-linux-arm64__";  VSHA="__SHA_viaduct-android-arm64__";  ZSHA="__SHA_zrok2-linux-arm64__"  ;;
@@ -658,7 +661,10 @@ RELAY_DIRECT="$(sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' 
 ./viaduct node-init -config node.json -dir "$DIR"
 rm -f node.json
 if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
-  echo "[4/5] downloading the zrok access leg ($ZBIN)..."
+  ZMB=$((ZSZ / 1048576))
+  echo "[4/5] downloading the zrok access leg ($ZBIN, about ${ZMB} MB)..."
+  echo "      this is the big one - on a phone it can take 10-30 minutes."
+  echo "      Keep Termux open and the screen on; it resumes if interrupted."
   ZF=0; [ -f zrok2 ] && ZF=$(wc -c < zrok2 | tr -d ' ')
   if [ "$ZF" = "$ZSZ" ] && sha_ok zrok2 "$ZSHA"; then
     echo "  access leg already downloaded and verified."
@@ -773,14 +779,42 @@ while true; do
 done
 LOOP
 chmod +x run-node.sh
+# One-command restart for when Termux was closed (nohup'd processes die
+# with the session; reopening Termux alone does not revive the node).
+cat > start-node.sh <<START
+#!/bin/sh
+cd "\$(dirname "\$0")"
+if command -v pgrep >/dev/null 2>&1 && pgrep -f "run-node.sh" >/dev/null 2>&1; then
+  echo "Node is already running."
+  exit 0
+fi
+nohup ./run-node.sh >/dev/null 2>&1 &
+echo "Node started. Give it ~30 seconds, then check: $BASE/q"
+START
+chmod +x start-node.sh
+# Termux:Boot autostart: written whenever this looks like Termux (or the
+# boot directory already exists). The node starts on every device boot
+# as soon as the Termux:Boot add-on is installed - no manual step.
+if { [ -n "${PREFIX:-}" ] && [ "${PREFIX#*com.termux}" != "$PREFIX" ]; } || [ -d "$HOME/.termux/boot" ]; then
+  mkdir -p "$HOME/.termux/boot"
+  cat > "$HOME/.termux/boot/viaduct-node.sh" <<BOOTSH
+#!/data/data/com.termux/files/usr/bin/sh
+sh "$HOME/.viaduct-node/start-node.sh"
+BOOTSH
+fi
 pkill -f "viaduct agent -config" 2>/dev/null || true
 pkill -f "zrok2 access private" 2>/dev/null || true
 echo "[5/5] starting the node..."
 nohup ./run-node.sh >/dev/null 2>&1 &
+echo $! > node.pid
 sleep 3
 echo ""
-echo "NODE INSTALLED. Reopen Termux any time to keep it alive;"
-echo "install the Termux:Boot app for full autostart."
+echo "NODE INSTALLED. The node is starting; give it ~30 seconds and it"
+echo "appears on the dashboard automatically."
+echo "IMPORTANT: keep Termux open (you can minimise it). If you ever"
+echo "close Termux, reopen it and run:"
+echo "  sh ~/.viaduct-node/start-node.sh"
+echo "Install the Termux:Boot add-on for autostart after device reboot."
 echo "Queue status: $BASE/q"
 `
 
