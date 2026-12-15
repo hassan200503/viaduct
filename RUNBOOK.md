@@ -150,17 +150,17 @@ forever with backoff; unpaired nodes wait in the queue until a slot opens.
 Three zrok/platform facts shape the friend experience on the free hosted
 service; the wizard is built around all three:
 
-- **The wizard URL is ephemeral.** The free zrok service offers no reserved
-  public shares (`zrok2` has no `reserve` command and `share public` takes no
-  share token), so every time the relay restarts or the laptop reboots, the
-  public share comes back on a NEW `*.shares.zrok.io` name. Tokens survive in
-  the enroll store — only the domain changes. The dashboard
-  (`http://127.0.0.1:18799`) always shows the current address
-  (`wizard_base_url` from the relay's `/status`), and the
+- **The wizard URL is pinned by name.** zrok2 has no reserved share token, but
+  it does have reserved public names. The production bring-up/watchdog release
+  and re-reserve the name `do591xskc0aa` and republish the share as
+  `public:do591xskc0aa`, so `https://do591xskc0aa.shares.zrok.io` survives
+  relay restarts and reboots and links minted against it keep resolving. If
+  the name is ever released, re-create it (`zrok2 create name do591xskc0aa`)
+  and republish. The dashboard (`http://127.0.0.1:18799`) always shows the
+  live address (`wizard_base_url` from the relay's `/status`), and the
   `viaduct-production.cmd` file in the user's Startup folder re-runs
-  `production-up.ps1` at every logon (single-instance guarded), so the stack
-  and a fresh share self-restore after a reboot. Re-send the new link after
-  any restart; old links die with the old share.
+  `production-up.ps1` at every logon (single-instance guarded), so the whole
+  stack self-restores after a reboot.
 - **zrok shows a one-time interstitial** ("You are about to visit a zrok
   share… Visit Share") to browser visitors; removing it on the hosted service
   requires a paid account. Visitors click through once per share. Non-
@@ -189,6 +189,13 @@ service; the wizard is built around all three:
   can never push it outside the 10-minute retry window, and an invalid or
   revoked link fails in seconds instead of after the download. Re-running the
   installer skips any binary whose hash already verifies.
+- **Android Go DNS is preflighted (2026-12-15).** Pure-Go binaries on Android
+  have no `/etc/resolv.conf`, so both `viaduct` and `zrok2` install a
+  `dnsproxyd` resolver at startup. The installer runs
+  `./viaduct dns api-v2.zrok.io` before the large zrok2 download and stops
+  with an actionable error if the resolver still cannot reach the zrok API
+  (old binaries report "skipped" instead). The same probe is available
+  manually: `viaduct dns api-v2.zrok.io`.
 
 ### Verified live (2026-12-11, run/wizard-smoke + production)
 
@@ -262,7 +269,10 @@ writes the `enroll` section (base_url, relay_addr, zrok_share, zrok_dial,
 CA, E2E key, state file, max_nodes); starts the relay and resumes the
 reserved private share `viaduct-relay` (with retries — the zrok controller
 occasionally times out on first auth); gates on local and public health;
-mints wizard links and prints them.
+mints wizard links and prints them. The public-share publish is retried too
+(the controller occasionally EOFs the first ziti auth), and the bring-up
+holds the shares-watchdog's pass mutex so the scheduled pass cannot race a
+restart and start duplicate shares or relays.
 
 Operations:
 
@@ -597,6 +607,7 @@ Record whichever you chose in the evidence table.
 | Agent reconnects constantly | Campus Wi-Fi roaming / portal | Check SSID stability, portal session, Pi power |
 | Dashboard shows agent lost | Pi off-network | Log into the Pi; check `nmcli` and systemd status |
 | Slow but correct | Campus uplink | Compare with direct baseline; this may be the real ceiling |
+| Android/Termux: `lookup … on [::1]:53: connection refused` | Old pure-Go binaries with no Android resolver | Rerun the installer from a fresh link; the new binaries install `dnsproxyd` and preflight. Diagnose with `./viaduct dns api-v2.zrok.io`; the relay records the preflight in `run\production\install-diag.log` |
 
 Logs never contain tokens, certificate private keys or E2E keys; config files
 do. Keep `/etc/viaduct` at `0640 viaduct:viaduct` and never commit `secrets/`
@@ -642,7 +653,10 @@ package folder to the phone and follow it.
 Phone (campus side): Termux, `zrok enable`, then the installer script — it
 registers a `zrok-access` service plus the agent service. Keep
 `termux-wake-lock` on, Termux battery unrestricted, and apply the Android 12+
-phantom-process fix recorded in `PHONE-STEPS.txt`.
+phantom-process fix recorded in `PHONE-STEPS.txt`. Both binaries now ship the
+Android resolver fix; if a phone still reports `connection refused` on
+`[::1]:53`, run `./viaduct dns api-v2.zrok.io` in the install directory and
+check the installer diagnostics.
 
 Then on the laptop, browse through SOCKS5 `127.0.0.1:11081` with remote DNS
 and watch `http://127.0.0.1:18788` for `paired: true`.

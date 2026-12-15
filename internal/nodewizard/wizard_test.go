@@ -256,6 +256,67 @@ func TestAndroidScriptShellSyntax(t *testing.T) {
 	}
 }
 
+// TestAndroidInstallerDNSPreflight pins the resolver gate added after
+// phone installs failed with "lookup api-v2.zrok.io on [::1]:53:
+// connection refused": the installer must prove the new binary's dns
+// command works before the zrok enable, and must tolerate an older
+// binary that predates the command.
+func TestAndroidInstallerDNSPreflight(t *testing.T) {
+	sh := render(androidScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", "zrok-acct-token", ".")
+	for _, want := range []string{
+		"./viaduct dns api-v2.zrok.io",
+		`*"unknown command"*`,
+		"dns preflight failed",
+		"dns preflight ok",
+	} {
+		if !strings.Contains(sh, want) {
+			t.Errorf("shell installer missing DNS preflight marker %q", want)
+		}
+	}
+}
+
+// TestInstallDiagBurstCoversCachedInstall pins the headroom the DNS probe
+// needs: a cached install posts the binary preflight, DNS probe, access-leg
+// verification, enable and completion in one window, and the failure report
+// after them must still be accepted.
+func TestInstallDiagBurstCoversCachedInstall(t *testing.T) {
+	svc := newEnrollService(t)
+	toks, err := svc.MintShared(1, 1)
+	if err != nil {
+		t.Fatalf("MintShared: %v", err)
+	}
+	tok := toks[0]
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	Handler(mux, svc, binDir, nil, nil)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	post := func() int {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/install-diag?t="+tok, strings.NewReader("diag"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	for i := 0; i < diagBurst; i++ {
+		if code := post(); code != http.StatusNoContent {
+			t.Fatalf("diag %d = %d; want 204", i+1, code)
+		}
+	}
+	if code := post(); code != http.StatusTooManyRequests {
+		t.Fatalf("over-burst diag = %d; want 429", code)
+	}
+}
+
 // TestNodePingEndpoint locks in the reachability-report contract: an
 // enrolled node's agent POSTs here when its relay dial fails, the report is
 // forwarded to the relay's PingFunc, a rejected report (duplicate or bad

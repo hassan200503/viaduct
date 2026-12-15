@@ -69,6 +69,15 @@ if (-not (Test-Path (Join-Path $ZrokHome "environment.json"))) {
     Die "zrok environment not enabled: $ZrokHome\environment.json missing (run: zrok2 enable <token>)"
 }
 
+# Take the watchdog's pass mutex for the whole bring-up. The run-shares.ps1
+# scheduled task can fire while this script is mid-flight; with a stale process
+# snapshot it then starts duplicates (a second relay dies on bind, a second
+# private share stacks). run-shares.ps1 exits when it cannot take this mutex.
+$script:watchdogMutex = New-Object System.Threading.Mutex($false, "Global\ViaductSharesWatchdogPass")
+if (-not $script:watchdogMutex.WaitOne([TimeSpan]::FromSeconds(30))) {
+    Note "WARNING: watchdog pass did not release its lock within 30s; continuing."
+}
+
 # --- 0. stop stale production processes (only ones this script owns) ---------
 $stale = Get-CimInstance Win32_Process -Filter "Name='viaduct-windows-amd64.exe' OR Name='zrok2.exe' OR Name='python.exe'" |
     Where-Object {
@@ -169,36 +178,50 @@ if (-not $pubUrl) {
     Note "republishing the pinned public wizard share (URL is preserved)..."
     $env:ZROK_HOME = $ZrokHome
     $pubLog = Join-Path $logs "zrok-public.log"
-    # zrok2 reports already-satisfied states on stderr ("name exists" 409,
-    # "share not held by a live share"); under EAP=Stop PS 5.1 turns redirected
-    # stderr into a terminating NativeCommandError, which killed every
-    # post-reboot bring-up at exactly this step. Tolerate both calls and judge
-    # success by the share answering below.
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $Zrok2Exe delete share public:do591xskc0aa 2>&1 | Out-Null
-        & $Zrok2Exe create name do591xskc0aa 2>&1 | Out-Null
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
-    Start-Process -FilePath $Zrok2Exe -ArgumentList "share public -n public:do591xskc0aa --headless --open 127.0.0.1:18083" -WindowStyle Hidden `
-        -RedirectStandardOutput $pubLog -RedirectStandardError (Join-Path $logs "zrok-public.err.log")
+    $pubErr = Join-Path $logs "zrok-public.err.log"
+    # The zrok controller occasionally answers the first ziti authenticate with
+    # a transient EOF, exactly like the private share; retry the whole publish.
     $pubUrl = $null
-    for ($i = 0; $i -lt 30; $i++) {
-        Start-Sleep -Seconds 2
-        if (Test-Path $pubLog) {
-            $logText = Get-Content $pubLog -Raw -ErrorAction SilentlyContinue
-            if ($logText) {
-                # v2 headless prints the endpoint hostname with or without scheme.
-                $m = [regex]::Match($logText, "https://[A-Za-z0-9.-]+")
-                if ($m.Success) { $pubUrl = $m.Value; break }
-                $m = [regex]::Match($logText, "[A-Za-z0-9-]+\.shares\.zrok\.io")
-                if ($m.Success) { $pubUrl = "https://" + $m.Value; break }
-            }
+    $pubProc = $null
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        if ($pubProc) {
+            Stop-Process -Id $pubProc.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
         }
+        if ($attempt -gt 1) { Note "retrying public share publish (attempt $attempt)..." }
+        # zrok2 reports already-satisfied states on stderr ("name exists" 409,
+        # "share not held by a live share"); under EAP=Stop PS 5.1 turns redirected
+        # stderr into a terminating NativeCommandError, which killed every
+        # post-reboot bring-up at exactly this step. Tolerate both calls and judge
+        # success by the share answering below.
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $Zrok2Exe delete share public:do591xskc0aa 2>&1 | Out-Null
+            & $Zrok2Exe create name do591xskc0aa 2>&1 | Out-Null
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        Remove-Item -LiteralPath $pubLog, $pubErr -ErrorAction SilentlyContinue
+        $pubProc = Start-Process -FilePath $Zrok2Exe -ArgumentList "share public -n public:do591xskc0aa --headless --open 127.0.0.1:18083" -WindowStyle Hidden `
+            -RedirectStandardOutput $pubLog -RedirectStandardError $pubErr -PassThru
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            if (Test-Path $pubLog) {
+                $logText = Get-Content $pubLog -Raw -ErrorAction SilentlyContinue
+                if ($logText) {
+                    # v2 headless prints the endpoint hostname with or without scheme.
+                    $m = [regex]::Match($logText, "https://[A-Za-z0-9.-]+")
+                    if ($m.Success) { $pubUrl = $m.Value; break }
+                    $m = [regex]::Match($logText, "[A-Za-z0-9-]+\.shares\.zrok\.io")
+                    if ($m.Success) { $pubUrl = "https://" + $m.Value; break }
+                }
+            }
+            if ($pubProc.HasExited) { break }
+        }
+        if ($pubUrl) { break }
     }
-    if (-not $pubUrl) { Die "zrok public share produced no URL; see $logs\zrok-public.err.log" }
+    if (-not $pubUrl) { Die "zrok public share produced no URL; see $pubErr" }
     Write-NoBom $pubFile (@{ url = $pubUrl; created_utc = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json)
     Note "public wizard share: $pubUrl"
 }

@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-10
+Updated: 2026-12-15
 
 ## Current state
 
@@ -18,6 +18,7 @@ Updated: 2026-12-10
 | Real hardware validation | **not performed** — replaced by the emulation proof; physical proof remains unproven | `RUNBOOK.md` is the procedure; `docs/virtual-hardware.md` states the limits |
 | Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
 | Production deployment on zrok (no VPS) | **deployed & verified live** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log |
+| Android/Termux installs | **fixed & deployed** | `internal/androiddns` (Tailscale dnsproxyd, BSD-3-Clause); `viaduct dns`; installer DNS preflight; 14/14 WSL tests; served manifest hashes updated |
 | Node wizard + dashboard node switching | complete | RUNBOOK §0c; `internal/nodewizard`; switch UI in `internal/client/dashboard` |
 | 24 h virtual soak | **interrupted — no continuous-24 h claim** | 648 samples, 647 ok over ~21 h wall-clock; host sleep (2 large gaps) + app restart killed it at 17:24:52Z; details below |
 
@@ -151,6 +152,9 @@ Self-healing in place:
 - A watchdog pass every 10 s revives the private share, the public share
   (re-published under its pinned name, so the URL never changes), the relay,
   the client and the local node if any of them dies.
+- Bring-up retries the public-share publish (the controller occasionally EOFs
+  the first ziti auth) and holds the watchdog's pass mutex, so the scheduled
+  pass cannot race a restart and start duplicate shares or relays.
 - The zrok access forwarder has its own watchdog; the stack restarts at
   every logon (`viaduct-production.cmd` in the Startup folder); PC sleep and
   hibernate are disabled on AC power.
@@ -169,3 +173,20 @@ Known ceilings, stated honestly:
 - A node only shows online while its device is powered, unlocked enough for
   background execution and permitted by its OS to keep the process alive;
   the per-node last-seen time is the diagnostic for the rest.
+
+## Android/Termux DNS fix (2026-12-15)
+
+Android has no `/etc/resolv.conf`, and Go's cgo resolver is unavailable in a
+`CGO_ENABLED=0` build, so both `viaduct` and `zrok2` fell back to a loopback
+nameserver and every pure-Go lookup failed with `connection refused` (curl
+still worked via Bionic). Both binaries now install `internal/androiddns`
+before any network use: Android's `dnsproxyd` resolver when available, with a
+Termux `$PREFIX/etc/resolv.conf` fallback. `viaduct dns api-v2.zrok.io` makes
+the resolver state diagnosable, and the installer runs that check as a
+preflight before enrolling.
+
+Verified on this machine: all 14 resolver tests pass under WSL Linux, the full
+Go suite/vet/gofmt are green, the cross-compiled `viaduct-android-arm64` and
+`zrok2-linux-arm64` are PIE AArch64 and contain `dnsproxyd`, and the public
+manifest/installer now serve the new hashes and the DNS preflight. The
+remaining step is an install on a real phone with a fresh wizard link.

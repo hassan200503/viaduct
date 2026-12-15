@@ -61,11 +61,12 @@ var binAllow = regexp.MustCompile(`^(viaduct-[a-z0-9-]+|zrok2-[a-z0-9-]+)(\.exe)
 
 // Install-diagnostics ingest: at most diagBurst accepted reports per token
 // per diagWindow so a crash loop cannot become a write loop. A short burst
-// must pass: a normal install posts preflight, then access-leg verification,
-// then an immediate enable failure; single-interval throttling silently
-// dropped exactly the failure that mattered.
+// must pass: a cached install posts the binary preflight, the DNS probe, the
+// access-leg verification, the zrok enable and completion within seconds,
+// and the failure report must still be accepted after them. Single-interval
+// throttling silently dropped exactly the failure that mattered.
 const (
-	diagBurst  = 4
+	diagBurst  = 8
 	diagWindow = 10 * time.Second
 )
 
@@ -789,6 +790,38 @@ if ! VOUT=$(./viaduct version 2>&1); then
   fi
 else
   diag "install preflight ok on $(uname -m); argv probe: $(./viaduct argv 2>&1 | head -c 400)"
+fi
+# Resolver preflight: viaduct and zrok2 are pure-Go binaries. Android has no
+# /etc/resolv.conf, so without help every Go lookup goes to localhost:53 and
+# fails with "connection refused". The binary installs a dnsproxyd resolver
+# at startup; prove it works now, before the one-time zrok enable and the
+# access-leg download depend on it. A build older than this probe is
+# tolerated ("unknown command") so a stale binary cannot wedge the install;
+# the relay redeploy replaces it on the next run.
+if [ -n "$ZROK" ] && [ -n "$ZBIN" ]; then
+  VP=""
+  if [ -f .clear-preload ]; then VP="LD_PRELOAD="; fi
+  echo "  checking DNS resolution..."
+  if ! DNS_OUT=$($VP ./viaduct dns api-v2.zrok.io 2>&1); then
+    case "$DNS_OUT" in
+      *"unknown command"*)
+        echo "  DNS preflight skipped: this viaduct build has no 'dns' command."
+        diag "dns preflight skipped: old viaduct binary on $(uname -m)"
+        ;;
+      *)
+        echo "ERROR: this device's Go resolver cannot look up api-v2.zrok.io,"
+        echo "so the zrok access leg cannot reach the relay. Probe output:"
+        echo "$DNS_OUT" | head -5 | sed 's/^/    /'
+        diag "dns preflight failed on $(uname -m): $(printf '%s' "$DNS_OUT" | tr '\n' ' ' | head -c 400)"
+        exit 1
+        ;;
+    esac
+  else
+    DNS_LINE=$(printf '%s\n' "$DNS_OUT" | grep '^api-v2.zrok.io:' | head -1)
+    if [ -z "$DNS_LINE" ]; then DNS_LINE="lookup succeeded"; fi
+    echo "  DNS resolution works: $DNS_LINE"
+    diag "dns preflight ok on $(uname -m): $(printf '%s' "$DNS_OUT" | tr '\n' ' ' | head -c 400)"
+  fi
 fi
 # Materialize the node files directly from the enrollment payload. This is
 # the same transform as "viaduct node-init", done in the shell so the

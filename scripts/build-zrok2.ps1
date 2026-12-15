@@ -1,7 +1,7 @@
 # Build the zrok2 node transport binaries from the vendored source.
 #
 # The vendored source lives at run\zrok-build\_zrok2-src (git-ignored) and
-# carries two Viaduct-specific patches on top of upstream:
+# carries three Viaduct-specific patches on top of upstream:
 #   1. cmd\zrok2\modifyName.go - the viaduct2 adaptation layer.
 #   2. cmd\zrok2\main.go - normalizeZrokArgs: some Android exec layers insert
 #      the binary path between argv[0] and the real command line, so cobra
@@ -12,6 +12,11 @@
 #      scripts\zrok2-main.go.txt is the pinned copy applied below, so a
 #      vendored source refresh cannot silently reintroduce the list-based
 #      shim. The .go.txt name keeps it out of `go vet ./...` in this repo.
+#   3. cmd\zrok2\androiddns - a copy of internal\androiddns (see there for
+#      licensing and protocol notes). Pure-Go Android binaries have no
+#      /etc/resolv.conf, so the main shim installs the dnsproxyd resolver
+#      before cobra runs. The package is copied below so the vendored tree
+#      stays self-contained; re-run this script after editing it.
 #
 # Target formats matter on Android: the phone build MUST be GOOS=android
 # (PIE, e_type 3). A GOOS=linux static ET_EXEC is refused outright by
@@ -31,7 +36,17 @@ if (-not (Test-Path $pinned)) {
   throw "pinned zrok2 main.go not found at $pinned"
 }
 Copy-Item -LiteralPath $pinned -Destination (Join-Path $src "cmd\zrok2\main.go") -Force
-Write-Output "applied pinned cmd/zrok2/main.go (argv shim)"
+Write-Output "applied pinned cmd/zrok2/main.go (argv shim + android resolver)"
+
+$dnsSrc = Join-Path $PSScriptRoot "..\internal\androiddns"
+$dnsDst = Join-Path $src "cmd\zrok2\androiddns"
+New-Item -ItemType Directory -Force -Path $dnsDst | Out-Null
+Get-ChildItem -LiteralPath $dnsSrc -Filter "*.go" |
+  Where-Object { $_.Name -notlike "*_test.go" } |
+  Copy-Item -Destination $dnsDst -Force
+Copy-Item -LiteralPath (Join-Path $dnsSrc "LICENSE") -Destination (Join-Path $dnsDst "LICENSE") -Force
+Write-Output "copied internal/androiddns into cmd/zrok2/androiddns"
+
 $sha = (git -C $src rev-parse --short=12 HEAD 2>$null)
 if (-not $?) { $sha = "unknown" }
 

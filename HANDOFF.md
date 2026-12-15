@@ -10,14 +10,20 @@
 > fault schedules PASS; **24 h soak INCOMPLETE** (648/1440 samples, host-sleep
 > gaps - no continuous-24h claim; see section 13).
 
-## 0a. State as of 2026-12-12 (read alongside section 4)
+## 0a. State as of 2026-12-15 (read alongside section 4)
 
 - **Production topology is live on this laptop**: relay + zrok public wizard
   share + zrok private share (`viaduct-relay`) + zrok local access (17445) +
   client (SOCKS5 11090, dashboard 18799) + local node-1. Current wizard URL is
-  in `run\production\zrok-public.json`; it is EPHEMERAL - it changes whenever
-  the public share is recreated. The dashboard and relay `/status`
+  in `run\production\zrok-public.json`; it is PINNED to
+  `public:do591xskc0aa` and the script/watchdog republish under that same name,
+  so previously minted links keep resolving. The dashboard and relay `/status`
   (`wizard_base_url`) always show the live one.
+- **Android/Termux installs are fixed (2026-12-15):** both `viaduct` and
+  `zrok2` install a `dnsproxyd` resolver before any network use, and the
+  installer preflights it with `viaduct dns api-v2.zrok.io`; see the
+  2026-12-15 snapshot entry. The only remaining step is an install on a real
+  phone with a fresh wizard link.
 - **Boot after reboot is wired and VERIFIED**: the Startup-folder
   `viaduct-production.cmd` runs `scripts\production-autostart.ps1` at logon
   (retry x12 / 30 s, `-SkipBuild`, mutex-guarded), which runs
@@ -164,6 +170,47 @@ be shortened: endurance is the one property that cannot be simulated.
 ---
 
 ## 4. Current snapshot (what exists right now)
+
+### 2026-12-15 — Android Go resolver fixed: dnsproxyd client + installer preflight
+
+- **Root cause:** both `viaduct` and `zrok2` are built `CGO_ENABLED=0`. Go
+  prefers the cgo resolver on Android but has none, so it falls back to
+  `/etc/resolv.conf`; Android has no such file and Go's default nameserver is
+  loopback, so every pure-Go lookup failed with
+  `lookup api-v2.zrok.io on [::1]:53: ... connection refused` while `curl`
+  (Bionic) worked. This killed `zrok2 enable/access` and the installer exactly
+  at the network steps.
+- **Fix:** new `internal/androiddns` (adapted from Tailscale v1.106.6,
+  BSD-3-Clause; LICENSE included) installs before any other network use in
+  both binaries. It prefers Android's per-network `dnsproxyd` resolver (VPN,
+  Private DNS and Wi-Fi DNS honored; Android 9 `getaddrinfo` fallback) and
+  falls back to the Termux `$PREFIX/etc/resolv.conf` nameservers when netd is
+  unavailable. Non-Linux builds are a no-op stub.
+- **Diagnostic:** `viaduct dns [-json] HOST...` prints the active resolver and
+  lookup results; `viaduct` logs the active source to stderr. The installer's
+  step [3/5] runs `./viaduct dns api-v2.zrok.io` after the viaduct preflight
+  and aborts with an actionable error if the Go resolver still cannot reach
+  the zrok API; old binaries get a "skipped" note instead of a hard failure.
+- **zrok2:** `scripts/zrok2-main.go.txt` imports/installs the same package and
+  logs the source; `build-zrok2.ps1` copies it into the pinned zrok2 v0.59.0
+  source and rebuilds. New `zrok2-linux-arm64` (106,496,294 B) and
+  `viaduct-android-arm64` (9,306,406 B) are PIE AArch64, CGO off, and contain
+  `dnsproxyd`. Served manifest hashes changed, so installed phones re-download
+  zrok2 once (~106 MB).
+- **Install watchdog:** `diagBurst` raised to 8 so the DNS preflight's
+  diagnostics survive the installer's diag throttling.
+- **Verification:** 14/14 `internal/androiddns` tests pass in WSL Linux (unix
+  sockets; cross-compiled test binary); full `go test ./...`, `go vet`,
+  `gofmt` green; the served `/a.sh` was fetched from the public URL and
+  contains the preflight; the production manifest serves the new sizes/hashes;
+  a Linux `viaduct dns api-v2.zrok.io` resolves via the system resolver.
+- **Production:** `production-up.ps1` now retries the public-share publish
+  (the zrok controller occasionally EOFs the first ziti auth) and holds the
+  shares-watchdog mutex during bring-up so the scheduled pass cannot start
+  duplicate shares/relays. The stack was brought back up and verified: health
+  `ok`, node stats 200, one of each process and share.
+- **Still owner-only:** rerun the installer on the phone with a fresh link
+  (`…/wizard?t=…`); no device was attached here.
 
 ### 2026-12-13 — friend's enroll 403 root-caused: node pool full + a state-merge bug
 
@@ -950,8 +997,10 @@ State as of 2026-12-11 ~14:50 local: items 2, 4, 5, 6 and 8 are DONE (HTTPS
 skip semantics verified correct in the current tree; go vet/test, the 12x5
 seeded schedule run and both fuzz smokes re-run green; docs updated —
 `docs/virtual-hardware.md` written, README/RUNBOOK/STATUS updated; tree
-clean; production on zrok deployed, verified end-to-end and pushed). What
-remains:
+clean; production on zrok deployed, verified end-to-end and pushed).
+
+Android Go resolver work (2026-12-15) is also DONE and deployed; the only
+remaining phone step is an install with a fresh wizard link. What remains:
 
 1. **Protect and finish the soak** (ends 2026-12-11T20:20:04Z / 23:20 local).
    Do not perturb the stack. When it ends: verify `soak-summary.md`, check

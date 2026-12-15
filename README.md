@@ -31,8 +31,10 @@ Client (home laptop) ══ mTLS ══▶ Relay ◀══ mTLS ══ Agent (eg
   queue and is promoted automatically when the active node disappears.
 
 One Go binary implements all three roles (`relay`, `agent`, `client`) plus
-`init` (PKI generation), `node-init` (node configuration) and `enroll`
-(wizard-link management). There are no third-party runtime dependencies.
+`init` (PKI generation), `node-init` (node configuration), `enroll`
+(wizard-link management) and a `dns` diagnostic used by the Android installer.
+The only third-party Go dependency is `golang.org/x/net` (BSD-3-Clause), used
+by the Android DNS resolver; see `THIRD_PARTY_NOTICES.md`.
 
 ---
 
@@ -347,4 +349,6 @@ and hardware you are authorised to use.
 
 ## License
 
-MIT.
+MIT. The Android DNS resolver in `internal/androiddns` is adapted from
+Tailscale (BSD-3-Clause) and uses `golang.org/x/net`; see
+`THIRD_PARTY_NOTICES.md` and `internal/androiddns/LICENSE`.

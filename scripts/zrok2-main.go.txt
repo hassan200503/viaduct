@@ -12,6 +12,7 @@ import (
 	"github.com/openziti/transport/v2"
 	"github.com/openziti/transport/v2/tcp"
 	"github.com/openziti/transport/v2/udp"
+	"github.com/openziti/zrok/v2/cmd/zrok2/androiddns"
 	_ "github.com/openziti/zrok/v2/endpoints"
 	"github.com/openziti/zrok/v2/tui"
 	"github.com/sirupsen/logrus"
@@ -174,6 +175,13 @@ var testCanaryCmd = &cobra.Command{
 }
 
 func main() {
+	// Android has no /etc/resolv.conf, so this pure-Go binary would send
+	// every lookup to localhost:53 and fail with "connection refused".
+	// Install switches net.DefaultResolver to the system dnsproxyd daemon
+	// when needed; it is a no-op on Linux, macOS and Windows.
+	if src := androiddns.Install(); src != "" {
+		dl.Infof("android resolver: %s", src)
+	}
 	os.Args = normalizeZrokArgs(os.Args)
 	if err := rootCmd.Execute(); err != nil {
 		if panicInstead {

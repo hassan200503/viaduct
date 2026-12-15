@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hassan200503/viaduct/internal/agent"
+	"github.com/hassan200503/viaduct/internal/androiddns"
 	"github.com/hassan200503/viaduct/internal/client"
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/logging"
@@ -22,6 +26,9 @@ import (
 )
 
 func main() {
+	if src := androiddns.Install(); src != "" {
+		fmt.Fprintf(os.Stderr, "viaduct: android resolver: %s\n", src)
+	}
 	os.Exit(run(normalizeArgs(os.Args[1:], os.Args[0])))
 }
 
@@ -29,7 +36,8 @@ func main() {
 var knownCommands = map[string]bool{
 	"relay": true, "agent": true, "client": true, "init": true,
 	"node-init": true, "enroll": true, "version": true, "argv": true,
-	"help": true, "-version": true, "--version": true, "-h": true, "--help": true,
+	"dns": true, "help": true, "-version": true, "--version": true,
+	"-h": true, "--help": true,
 }
 
 // normalizeArgs compensates for exec layers that insert a token ahead of the
@@ -72,6 +80,8 @@ func run(args []string) int {
 		return runVersion(args[1:])
 	case "argv":
 		return runArgv(args[1:])
+	case "dns":
+		return runDNS(args[1:])
 	case "help", "-h", "--help":
 		usage()
 		return 0
@@ -93,6 +103,7 @@ Usage:
   viaduct node-init -config node.json -dir DIR   (install scripts; writes agent config)
   viaduct enroll   -config relay.json [-n 3] [-list] [-revoke ID]
   viaduct version  [-json]
+  viaduct dns      [-json] HOST...
 
 Roles:
   relay     rendezvous that pairs one active agent and one client; with the
@@ -259,6 +270,82 @@ func runArgv(_ []string) int {
 	}
 	fmt.Println(string(b))
 	return 0
+}
+
+// lookupHost is net.DefaultResolver.LookupHost, indirected so tests can
+// substitute a resolver.
+var lookupHost = func(ctx context.Context, host string) ([]string, error) {
+	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+type dnsResult struct {
+	Host  string   `json:"host"`
+	Addrs []string `json:"addrs,omitempty"`
+	Error string   `json:"error,omitempty"`
+}
+
+type dnsReport struct {
+	Resolver string      `json:"resolver"`
+	Results  []dnsResult `json:"results"`
+}
+
+// runDNS resolves each host with the process resolver and prints the
+// addresses. It is the Node Wizard's preflight for devices whose
+// resolver needs help: the bundled binary installs the Android
+// dnsproxyd resolver at startup, and this command proves it works
+// before the installer depends on zrok2.
+func runDNS(args []string) int {
+	fs := flag.NewFlagSet("dns", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	hosts := fs.Args()
+	if len(hosts) == 0 {
+		fmt.Fprintln(os.Stderr, "viaduct dns: at least one host is required")
+		return 2
+	}
+	resolver := androiddns.Source()
+	if resolver == "" {
+		resolver = "system"
+	}
+	if !*asJSON {
+		fmt.Printf("resolver: %s\n", resolver)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	report := dnsReport{Resolver: resolver}
+	rc := 0
+	for _, host := range hosts {
+		addrs, err := lookupHost(ctx, host)
+		res := dnsResult{Host: host}
+		if err != nil {
+			res.Error = err.Error()
+			rc = 1
+		} else {
+			sort.Strings(addrs)
+			res.Addrs = addrs
+		}
+		report.Results = append(report.Results, res)
+		if !*asJSON {
+			if err != nil {
+				fmt.Printf("%s: %v\n", host, err)
+			} else {
+				fmt.Printf("%s: %s\n", host, strings.Join(addrs, " "))
+			}
+		}
+	}
+	if *asJSON {
+		b, err := json.Marshal(report)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "viaduct dns: encode failed: %v\n", err)
+			return 2
+		}
+		fmt.Println(string(b))
+	}
+	return rc
 }
 
 func signalContext() (context.Context, context.CancelFunc) {
