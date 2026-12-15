@@ -174,6 +174,37 @@ Known ceilings, stated honestly:
   background execution and permitted by its OS to keep the process alive;
   the per-node last-seen time is the diagnostic for the rest.
 
+## Android node self-recovery after a Wi-Fi drop (2026-12-15)
+
+A phone node (`node-22`) stayed `offline — last seen 11m ago` after its Wi-Fi
+returned. Relay/dashboard logic was correct: local nodes reconnected on their
+own, while `node-22` never re-registered (and sent no reachability reports),
+so its agent/supervisor was no longer running on the phone. The phone-side
+supervision was hardened in `internal/nodewizard/wizard.go`:
+
+- **Reopening Termux revives the node:** the installer writes an idempotent,
+  interactive-only hook to `$PREFIX/etc/profile.d/viaduct-node.sh`,
+  `~/.profile`, `~/.bashrc` (and `~/.bash_profile` if present) that calls
+  `start-node.sh`. `start-node.sh` gained a pidfile fallback when `pgrep` is
+  unavailable and detaches stdin.
+- **Wedged access legs self-heal:** `run-node.sh` polls the agent stats
+  endpoint (`127.0.0.1:18082/stats`); after ~90 s without `"connected":true` it
+  recycles `zrok2 access private` (the access supervisor respawns it), and
+  after ~5 min it recycles the agent process. `run-zrok.sh` treats signal
+  exits (`RC >= 128`) as deliberate and excludes them from the
+  wipe-and-re-enable threshold.
+- **Verified:** `TestAndroidInstallerSurvivesTermuxKill` passes; full
+  `go test -race ./...`, `go vet ./...`, `gofmt` clean; the generated
+  `run-node.sh`, `run-zrok.sh`, `start-node.sh` and hook all pass `bash -n`.
+- **Deployed live:** production rebuilt (`fd34c64-dirty`) and verified — public
+  URL unchanged (`https://do591xskc0aa.shares.zrok.io`), live `/a.sh` carries
+  the watchdog/hook, manifest serves the new `viaduct-android-arm64` hash
+  `28c3f121…` (zrok2 unchanged, so no 106 MB re-download), HTTPS 200 through
+  SOCKS, `node-1` active / `node-16` standby.
+- **Owner action:** on the phone, re-run the same install command from the
+  wizard link. Identity reuse keeps `node-22`; only the ~9 MB viaduct binary
+  is re-downloaded because its hash changed. No new link is needed.
+
 ## Android/Termux DNS fix (2026-12-15)
 
 Android has no `/etc/resolv.conf`, and Go's cgo resolver is unavailable in a

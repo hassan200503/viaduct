@@ -213,6 +213,35 @@ func TestInstallerIdentityReuseAndZrokSelfHeal(t *testing.T) {
 	}
 }
 
+// TestAndroidInstallerSurvivesTermuxKill pins the recovery path added after
+// an Android node stayed dark through a Wi-Fi interruption: Android may kill
+// Termux's background processes, Termux:Boot only runs at device boot, and a
+// zrok access leg that stays alive with a dead ziti session is invisible to
+// the supervisor loop. Reopening Termux must revive the node through the
+// shell hook, and the supervisor must recycle a wedged leg or agent itself.
+func TestAndroidInstallerSurvivesTermuxKill(t *testing.T) {
+	sh := render(androidScript, "https://wiz.example.test", "tok", "viaduct-relay", "127.0.0.1:17445", "zrok-acct-token", ".")
+	for _, want := range []string{
+		"viaduct-node autostart",           // idempotent hook marker
+		`"$PREFIX/etc/profile.d"`,          // login shells
+		"$HOME/.bashrc",                    // interactive shells
+		"$HOME/.profile",                   // sh login shells
+		`case "$-" in *i*)`,                // never start nodes from scripts
+		"> node.pid",                       // start-node pgrep-less fallback
+		"127.0.0.1:18082/stats",            // link watchdog probe
+		`*'"connected":true'*)`,            // health predicate
+		"no relay link for 90s",            // recycle the access leg
+		`pkill -f "zrok2 access private"`,  // ... via its supervisor
+		"no relay link for 5min",           // recycle a wedged agent
+		`pkill -f "viaduct agent -config"`, // ... via run-node's loop
+		"-ge 128",                          // signal exits keep the env
+	} {
+		if !strings.Contains(sh, want) {
+			t.Errorf("shell installer missing %q", want)
+		}
+	}
+}
+
 func TestRequestBaseHonorsForwardedProtoWithHost(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18083/wizard", nil)
 	r.Header.Set("X-Forwarded-Host", "relay.example.test")

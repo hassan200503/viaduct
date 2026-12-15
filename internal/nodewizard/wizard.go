@@ -600,7 +600,7 @@ func androidSection(base, token string) string {
 	b.WriteString(`<pre id=cmd-android class=cmd>` + html.EscapeString(cmd) + `</pre>`)
 	b.WriteString(`<p><button class=btn onclick="copyCmd(this,'cmd-android')">Copy the setup command</button></p>`)
 	b.WriteString(`<p class=muted>Android does not let a web page run commands inside Termux, so copy-paste is the one step. The installer does everything else, keeps the node alive (wake lock) and restarts it if it ever stops.</p>`)
-	b.WriteString(`<p class=muted>Android 12+ may stop background apps: run <code>adb shell settings put global settings_enable_monitor_phantom_procs false</code> once from a computer, or keep the Termux app open. Termux:Boot (F-Droid) adds full autostart.</p>`)
+	b.WriteString(`<p class=muted>Android 12+ may stop background apps: run <code>adb shell settings put global settings_enable_monitor_phantom_procs false</code> once from a computer, or keep the Termux app open. If the node stops, reopen Termux: the installer hooks the shell so the node restarts automatically. Termux:Boot (F-Droid) adds autostart after a device reboot.</p>`)
 	return b.String()
 }
 
@@ -966,6 +966,12 @@ while true; do
     sleep 3
     continue
   fi
+  # A signal exit (watchdog recycle or shutdown) is not a broken
+  # environment: it must not count toward the wipe-and-re-enable threshold.
+  if [ "\$RC" -ge 128 ]; then
+    sleep 3
+    continue
+  fi
   FAILS=\$((FAILS + 1))
   if [ "\$FAILS" -ge 3 ]; then
     FAILS=0
@@ -1050,6 +1056,38 @@ fi
     echo $! > zrok.pid
   done
 ) &
+# Link watchdog: the agent retries internally forever, so a wedged access
+# leg (listener alive but its ziti session dead) is invisible to this loop.
+# Poll the agent's own stats; after ~90s without a relay link recycle the
+# access leg (the supervisor respawns it), and after ~5min recycle the agent
+# process itself. Restarts are local and cheap; the zrok environment is kept.
+(
+  BAD=0
+  while true; do
+    sleep 15
+    OK=0
+    if command -v curl >/dev/null 2>&1; then
+      ST=$(curl -fsS --max-time 3 http://127.0.0.1:18082/stats 2>/dev/null) || ST=""
+      case "$ST" in *'"connected":true'*) OK=1 ;; esac
+    else
+      OK=1
+    fi
+    if [ "$OK" = 1 ]; then
+      BAD=0
+      continue
+    fi
+    BAD=$((BAD + 1))
+    if [ "$BAD" -eq 6 ]; then
+      echo "$(date -u +%FT%TZ) watchdog: no relay link for 90s; recycling the access leg" >> node.log
+      pkill -f "zrok2 access private" 2>/dev/null || true
+    fi
+    if [ "$BAD" -eq 20 ]; then
+      echo "$(date -u +%FT%TZ) watchdog: no relay link for 5min; recycling the agent" >> node.log
+      pkill -f "viaduct agent -config" 2>/dev/null || true
+      BAD=0
+    fi
+  done
+) &
 # Keep the node alive with the screen off (Termux builtin; no-op elsewhere).
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 # Some devices exec this binary correctly only with the Termux LD_PRELOAD
@@ -1080,11 +1118,18 @@ chmod +x run-node.sh
 cat > start-node.sh <<START
 #!/bin/sh
 cd "\$(dirname "\$0")"
-if command -v pgrep >/dev/null 2>&1 && pgrep -f "run-node.sh" >/dev/null 2>&1; then
+# pgrep is the reliable check; the pidfile covers devices without procps.
+if command -v pgrep >/dev/null 2>&1; then
+  if pgrep -f "run-node.sh" >/dev/null 2>&1; then
+    echo "Node is already running."
+    exit 0
+  fi
+elif [ -f node.pid ] && kill -0 "\$(cat node.pid 2>/dev/null)" 2>/dev/null; then
   echo "Node is already running."
   exit 0
 fi
-nohup ./run-node.sh >/dev/null 2>&1 &
+nohup ./run-node.sh >/dev/null 2>&1 </dev/null &
+echo \$! > node.pid
 echo "Node started. Give it ~30 seconds, then check: $BASE/q"
 START
 chmod +x start-node.sh
@@ -1097,6 +1142,29 @@ if { [ -n "${PREFIX:-}" ] && [ "${PREFIX#*com.termux}" != "$PREFIX" ]; } || [ -d
 #!/data/data/com.termux/files/usr/bin/sh
 sh "$HOME/.viaduct-node/start-node.sh"
 BOOTSH
+fi
+# Termux shell-open autostart: Android can kill the node's processes while
+# the app stays installed, and Termux:Boot only runs at device boot. A
+# guarded hook in the shell profiles revives the node whenever a Termux
+# session opens, so reopening the app is enough to get back online.
+HOOK='# >>> viaduct-node autostart >>>
+case "$-" in *i*) if [ -x "$HOME/.viaduct-node/start-node.sh" ]; then sh "$HOME/.viaduct-node/start-node.sh" >/dev/null 2>&1 || true; fi ;; esac
+# <<< viaduct-node autostart >>>'
+if [ -n "${PREFIX:-}" ] && [ "${PREFIX#*com.termux}" != "$PREFIX" ]; then
+  add_hook() {
+    if [ -f "$1" ] && grep -q "viaduct-node autostart" "$1" 2>/dev/null; then
+      return 0
+    fi
+    printf '\n%s\n' "$HOOK" >> "$1"
+  }
+  mkdir -p "$PREFIX/etc/profile.d" 2>/dev/null || true
+  if [ -d "$PREFIX/etc/profile.d" ]; then
+    printf '%s\n' "$HOOK" > "$PREFIX/etc/profile.d/viaduct-node.sh"
+  fi
+  add_hook "$HOME/.profile"
+  add_hook "$HOME/.bashrc"
+  [ -f "$HOME/.bash_profile" ] && add_hook "$HOME/.bash_profile"
+  diag "termux shell-open autostart installed"
 fi
 # Stop every old loop before starting the new one. Killing the supervisor
 # scripts first stops them from reviving the children mid-upgrade; otherwise
@@ -1132,9 +1200,9 @@ nohup ./boot-report.sh >/dev/null 2>&1 &
 echo ""
 echo "NODE INSTALLED. The node is starting; give it ~30 seconds and it"
 echo "appears on the dashboard automatically."
-echo "IMPORTANT: keep Termux open (you can minimise it). If you ever"
-echo "close Termux, reopen it and run:"
-echo "  sh ~/.viaduct-node/start-node.sh"
+echo "IMPORTANT: keep Termux open (you can minimise it). If Android stops"
+echo "the node, just reopen Termux - it restarts automatically. You can"
+echo "also run: sh ~/.viaduct-node/start-node.sh"
 echo "Install the Termux:Boot add-on for autostart after device reboot."
 echo "Queue status: $BASE/q"
 `

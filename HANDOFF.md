@@ -171,6 +171,31 @@ be shortened: endurance is the one property that cannot be simulated.
 
 ## 4. Current snapshot (what exists right now)
 
+### 2026-12-15 — Android node self-recovers after a Wi-Fi drop
+
+- **Symptom:** `node-22` stayed `offline — last seen 11m ago` after the phone's
+  Wi-Fi returned. The relay log showed the 11:37→11:42 host freeze/DNS outage
+  recovered for local nodes; `node-22` never re-registered and sent no
+  node-ping reports, so its Termux agent/supervisor was not running.
+- **Fixes (`internal/nodewizard/wizard.go`):** Termux shell profiles now carry
+  an idempotent interactive-only hook (`$PREFIX/etc/profile.d/viaduct-node.sh`,
+  `~/.profile`, `~/.bashrc`, `~/.bash_profile` if present) that runs
+  `start-node.sh`, so reopening Termux restarts a killed node; `start-node.sh`
+  gained a `node.pid` fallback and detaches stdin; `run-node.sh` polls
+  `127.0.0.1:18082/stats` and recycles `zrok2 access private` after ~90 s
+  without `"connected":true` (and the agent after ~5 min); `run-zrok.sh` treats
+  signal exits (`RC >= 128`) as deliberate so watchdog restarts never wipe the
+  zrok environment.
+- **Verified:** new `TestAndroidInstallerSurvivesTermuxKill`; full
+  `go test -race ./...`, `go vet ./...`, `gofmt` clean; inner generated scripts
+  pass `bash -n`. Production rebuilt + redeployed (`fd34c64-dirty`): public URL
+  unchanged, live `/a.sh` shows the new markers, manifest android hash
+  `28c3f121…` (zrok2 unchanged), SOCKS HTTPS 200, `node-1` active /
+  `node-16` standby.
+- **Owner action:** re-run the same Termux install command from the wizard
+  link; identity reuse keeps `node-22`, only the ~9 MB viaduct binary is
+  re-downloaded.
+
 ### 2026-12-15 — Android Go resolver fixed: dnsproxyd client + installer preflight
 
 - **Root cause:** both `viaduct` and `zrok2` are built `CGO_ENABLED=0`. Go
