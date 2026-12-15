@@ -74,7 +74,15 @@ if (-not (Test-Path (Join-Path $ZrokHome "environment.json"))) {
 # snapshot it then starts duplicates (a second relay dies on bind, a second
 # private share stacks). run-shares.ps1 exits when it cannot take this mutex.
 $script:watchdogMutex = New-Object System.Threading.Mutex($false, "Global\ViaductSharesWatchdogPass")
-if (-not $script:watchdogMutex.WaitOne([TimeSpan]::FromSeconds(30))) {
+$gotWatchdogMutex = $false
+try {
+    $gotWatchdogMutex = $script:watchdogMutex.WaitOne([TimeSpan]::FromSeconds(30))
+} catch [System.Threading.AbandonedMutexException] {
+    # A prior bring-up/watchdog process exited without calling ReleaseMutex.
+    # The OS hands ownership to us; the abandoned state is informational only.
+    $gotWatchdogMutex = $true
+}
+if (-not $gotWatchdogMutex) {
     Note "WARNING: watchdog pass did not release its lock within 30s; continuing."
 }
 
@@ -281,8 +289,9 @@ goto loop
 # public one under its pinned name (so the wizard URL never changes). One
 # window owns the watchdog, so reruns never stack duplicate loops.
 $shrPs1 = Join-Path $prod "run-shares.ps1"
-if (-not (Test-Path $shrPs1)) {
-    Write-NoBom $shrPs1 (@'
+# Always regenerate: the watchdog is code that must track this script, and a
+# stale copy silently ignores mutex/republish fixes.
+Write-NoBom $shrPs1 (@'
 # Viaduct stack watchdog (one pass; looped by run-shares.bat).
 #
 # Revives every long-running production leg that a crash or a Windows DNS
@@ -310,7 +319,14 @@ $vprocs = @(Get-CimInstance Win32_Process -Filter "Name='viaduct-windows-amd64.e
 # One pass at a time: the scheduled task and the bat loop can overlap, and
 # two concurrent passes double-start processes (the loser dies on bind).
 $passMu = New-Object System.Threading.Mutex($false, "Global\ViaductSharesWatchdogPass")
-if (-not $passMu.WaitOne(0)) { exit 0 }
+$pmGot = $false
+try {
+    $pmGot = $passMu.WaitOne(0)
+} catch [System.Threading.AbandonedMutexException] {
+    # The previous pass died without releasing the mutex; we now own it.
+    $pmGot = $true
+}
+if (-not $pmGot) { exit 0 }
 
 $hasPriv   = $zprocs | Where-Object { $_.CommandLine -like '*share private -s viaduct-relay*' }
 $hasPub    = $zprocs | Where-Object { $_.CommandLine -like '*share public -n public:do591xskc0aa*' }
@@ -397,15 +413,18 @@ if (-not $nodeLoop) {
     }
 }
 '@)
-    $shrBat = Join-Path $prod "run-shares.bat"
-    Write-NoBom $shrBat (@"
+$shrBat = Join-Path $prod "run-shares.bat"
+$shrBatText = @'
 @echo off
+rem single-instance guard: bail if another loop is already alive
+powershell -NoProfile -Command "$n=@(Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | Where-Object { $_.CommandLine -like '*run-shares.bat*' }).Count; if ($n -gt 1) { exit 9 }"
+if errorlevel 9 exit /b 9
 :loop
-powershell -NoProfile -ExecutionPolicy Bypass -File "$prod\run-shares.ps1" >> "$logs\run-shares.log" 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -File "__PROD__\run-shares.ps1" >> "__LOGS__\run-shares.log" 2>&1
 %SystemRoot%\System32\timeout.exe /t 10 /nobreak >nul
 goto loop
-"@)
-}
+'@
+Write-NoBom $shrBat ($shrBatText.Replace('__PROD__', $prod).Replace('__LOGS__', $logs))
 $shrWD = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
     Where-Object { $_.CommandLine -like '*run-shares.bat*' }
 if (-not $shrWD) {
