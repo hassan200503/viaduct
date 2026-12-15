@@ -117,7 +117,23 @@ $clientPath = Join-Path $prod "client.json"
 $relay = Get-Content $relayPath -Raw | ConvertFrom-Json
 if (-not $relay.enroll) { $relay | Add-Member -NotePropertyName enroll -NotePropertyValue ([pscustomobject]@{}) }
 $cli = Get-Content $clientPath -Raw | ConvertFrom-Json
-$relay.enroll | Add-Member -NotePropertyName base_url -NotePropertyValue "PENDING" -Force
+# Preserve a previously confirmed base URL instead of writing PENDING: an
+# attempt that dies before the share is re-confirmed must never poison
+# relay.json with a value the relay refuses to start on (enroll.base_url
+# must be https://). Fall back to the last confirmed wizard URL, and only
+# then to PENDING (fresh installs with no share yet).
+$existingBase = [string]$relay.enroll.base_url
+if ($existingBase -notmatch '^https://') {
+    $pubFile0 = Join-Path $prod "zrok-public.json"
+    if (Test-Path $pubFile0) {
+        try {
+            $prev0 = Get-Content $pubFile0 -Raw | ConvertFrom-Json
+            if ($prev0.url -match '^https://') { $existingBase = $prev0.url }
+        } catch { }
+    }
+}
+if ($existingBase -notmatch '^https://') { $existingBase = "PENDING" }
+$relay.enroll | Add-Member -NotePropertyName base_url -NotePropertyValue $existingBase -Force
 $relay.enroll | Add-Member -NotePropertyName relay_addr -NotePropertyValue "127.0.0.1:7443" -Force
 $relay.enroll | Add-Member -NotePropertyName zrok_share -NotePropertyValue $RelayShareToken -Force
 $relay.enroll | Add-Member -NotePropertyName zrok_dial -NotePropertyValue $DialAddr -Force
@@ -153,8 +169,19 @@ if (-not $pubUrl) {
     Note "republishing the pinned public wizard share (URL is preserved)..."
     $env:ZROK_HOME = $ZrokHome
     $pubLog = Join-Path $logs "zrok-public.log"
-    & $Zrok2Exe delete share public:do591xskc0aa 2>&1 | Out-Null
-    & $Zrok2Exe create name do591xskc0aa 2>&1 | Out-Null
+    # zrok2 reports already-satisfied states on stderr ("name exists" 409,
+    # "share not held by a live share"); under EAP=Stop PS 5.1 turns redirected
+    # stderr into a terminating NativeCommandError, which killed every
+    # post-reboot bring-up at exactly this step. Tolerate both calls and judge
+    # success by the share answering below.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Zrok2Exe delete share public:do591xskc0aa 2>&1 | Out-Null
+        & $Zrok2Exe create name do591xskc0aa 2>&1 | Out-Null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     Start-Process -FilePath $Zrok2Exe -ArgumentList "share public -n public:do591xskc0aa --headless --open 127.0.0.1:18083" -WindowStyle Hidden `
         -RedirectStandardOutput $pubLog -RedirectStandardError (Join-Path $logs "zrok-public.err.log")
     $pubUrl = $null
@@ -257,11 +284,32 @@ $env:ZROK_HOME = $zrokHome
 $zprocs = @(Get-CimInstance Win32_Process -Filter "Name='zrok2.exe'")
 $vprocs = @(Get-CimInstance Win32_Process -Filter "Name='viaduct-windows-amd64.exe'")
 
+# One pass at a time: the scheduled task and the bat loop can overlap, and
+# two concurrent passes double-start processes (the loser dies on bind).
+$passMu = New-Object System.Threading.Mutex($false, "Global\ViaductSharesWatchdogPass")
+if (-not $passMu.WaitOne(0)) { exit 0 }
+
 $hasPriv   = $zprocs | Where-Object { $_.CommandLine -like '*share private -s viaduct-relay*' }
 $hasPub    = $zprocs | Where-Object { $_.CommandLine -like '*share public -n public:do591xskc0aa*' }
 $hasRelay  = $vprocs | Where-Object { $_.CommandLine -like '*relay -config*' -and $_.CommandLine -like '*run\production*' }
 $hasClient = $vprocs | Where-Object { $_.CommandLine -like '*client -config*' -and $_.CommandLine -like '*run\production*' }
 $hasNode1  = $vprocs | Where-Object { $_.CommandLine -like '*agent -config*' -and $_.CommandLine -like '*node-sim*' }
+
+# Self-repair: a bring-up that died mid-flight can leave enroll.base_url as
+# PENDING (the relay refuses to start on it). Heal from the last confirmed
+# wizard URL so the relay comes back on this pass instead of crash-looping.
+$relayCfgPath = "$prod\relay.json"
+try {
+    $relayCfg = Get-Content $relayCfgPath -Raw | ConvertFrom-Json
+    if ($relayCfg.enroll.base_url -and $relayCfg.enroll.base_url -notmatch '^https://') {
+        $pubCfg = Get-Content "$prod\zrok-public.json" -Raw | ConvertFrom-Json
+        if ($pubCfg.url -match '^https://') {
+            $relayCfg.enroll.base_url = $pubCfg.url
+            [System.IO.File]::WriteAllText($relayCfgPath, ($relayCfg | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+            Write-Output ("{0}: repaired enroll.base_url from zrok-public.json" -f (Get-Date -Format o))
+        }
+    }
+} catch { }
 
 if (-not $hasPriv) {
     Start-Process -FilePath $zrok `
@@ -310,6 +358,20 @@ if (-not $hasNode1) {
         -RedirectStandardOutput "$prod\node-sim\agent.log" `
         -RedirectStandardError "$prod\node-sim\agent.err"
     Write-Output ("{0}: restarted node-1" -f (Get-Date -Format o))
+}
+
+# Enrolled local node (node-16): revive its supervisor loop if this host has
+# one. Only the loop needs watchdogging - it restarts the agent itself. Its
+# own run-zrok.bat would fight the stack access leg for 17445, so it is
+# deliberately not started here.
+$nodeLoop = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
+    Where-Object { $_.CommandLine -like '*ViaductNode*run-viaduct.bat*' }
+if (-not $nodeLoop) {
+    $nodeBat = "$env:LOCALAPPDATA\ViaductNode\run-viaduct.bat"
+    if (Test-Path $nodeBat) {
+        Start-Process cmd -ArgumentList "/c", $nodeBat -WindowStyle Hidden
+        Write-Output ("{0}: restarted local node supervisor (ViaductNode)" -f (Get-Date -Format o))
+    }
 }
 '@)
     $shrBat = Join-Path $prod "run-shares.bat"
@@ -386,6 +448,23 @@ if (Test-Path $nodeCfg) {
             if (Get-NetTCPConnection -LocalPort 18093 -State Listen -ErrorAction SilentlyContinue) { $nodeOk = $true; break }
         }
         if (-not $nodeOk) { Note "WARNING: local node stats never came up; see node-sim\agent.err" }
+    }
+}
+
+# --- 5e. the enrolled local node (node-16), if this host has one --------------
+# Its supervisor (run-viaduct.bat) loops the agent every 5s, so only the loop
+# itself needs reviving after a reboot. Its own run-zrok.bat would fight the
+# stack's access leg for 127.0.0.1:17445, so it is deliberately NOT started
+# here; the shared access leg (4b) serves every local node.
+$nodeDir = Join-Path $env:LOCALAPPDATA "ViaductNode"
+if (Test-Path (Join-Path $nodeDir "run-viaduct.bat")) {
+    $nodeLoop = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
+        Where-Object { $_.CommandLine -like '*run-viaduct.bat*' }
+    if (-not $nodeLoop) {
+        Note "starting enrolled local node supervisor (ViaductNode run-viaduct.bat)..."
+        Start-Process cmd -ArgumentList "/c", (Join-Path $nodeDir "run-viaduct.bat") -WindowStyle Hidden
+    } else {
+        Note "enrolled local node supervisor already running."
     }
 }
 
