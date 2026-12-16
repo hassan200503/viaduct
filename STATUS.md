@@ -12,6 +12,7 @@ Updated: 2026-12-15
 | Protocol + auth + E2E crypto | implemented | `internal/proto`, `internal/auth`, `internal/secure`; unit tests green |
 | Relay / Agent / Client | implemented | `internal/relay`, `internal/agent`, `internal/client`; integration suite green |
 | Dashboard | implemented | `internal/client/dashboard`; state/counters asserted in tests |
+| HTTP proxy + automatic Windows system proxy | **implemented & live-verified 2026-12-15** | `internal/client/httpproxy.go`, `sysproxy_windows.go`; unit/integration/race suites and live proxy checks below |
 | Automated tests | green locally | `go test -race ./...` passes; see below |
 | Docker + netem harness | green locally | clean and impaired topologies both pass end-to-end |
 | CI on default branch | configured | `.github/workflows/ci.yml` (test, cross-compile, docker e2e) |
@@ -21,6 +22,36 @@ Updated: 2026-12-15
 | Android/Termux installs | **fixed & deployed** | `internal/androiddns` (Tailscale dnsproxyd, BSD-3-Clause); `viaduct dns`; installer DNS preflight; 14/14 WSL tests; served manifest hashes updated |
 | Node wizard + dashboard node switching | complete | RUNBOOK §0c; `internal/nodewizard`; switch UI in `internal/client/dashboard` |
 | 24 h virtual soak | **interrupted — no continuous-24 h claim** | 648 samples, 647 ok over ~21 h wall-clock; host sleep (2 large gaps) + app restart killed it at 17:24:52Z; details below |
+
+### Automatic Windows proxy (2026-12-15)
+
+The production client now listens on `127.0.0.1:11091` and enables the
+per-user Windows system proxy while it runs. The previous
+`Internet Settings` values are saved under `HKCU\Software\Viaduct\ProxyBackup`
+with a `Pending` flag and owner PID; a clean shutdown restores them, and a
+later client restores a stale backup only if its owner process is gone.
+
+Live verification on this host:
+
+- Client dashboard: connected, session active, relay agent connected, paired,
+  `http_proxy_listen=127.0.0.1:11091`, `system_proxy=true`,
+  `system_proxy_active=true`.
+- Registry: `ProxyEnable=1`, `ProxyServer=127.0.0.1:11091`,
+  `ProxyOverride=<local>;127.0.0.1;localhost;[::1]`, `AutoConfigURL` cleared;
+  backup records the prior disabled state and the live client PID.
+- `http://example.com/` and `https://example.com/` through the HTTP proxy
+  returned HTTP 200 (577-byte page); dashboard counters advanced.
+- PowerShell 5.1/.NET (system proxy) returned 200, and headless Chrome using
+  the system proxy rendered "Example Domain"; counters advanced.
+- The active egress node during this check was local `node-1`; phone `node-22`
+  was offline. This proves browser/system-proxy routing, **not** phone-node
+  egress. Non-proxy-aware apps still use the underlay, and a machine with no
+  underlay cannot reach any node.
+
+`go vet ./...`, `go test -race ./...` and a Linux cross-build pass with these
+changes. Graceful live registry restoration was covered by injectable-store
+unit tests; a real clean-shutdown restore on production was not exercised
+during this check.
 
 ## What automation proves (local runs, 2026-12-09)
 
@@ -221,3 +252,95 @@ Go suite/vet/gofmt are green, the cross-compiled `viaduct-android-arm64` and
 `zrok2-linux-arm64` are PIE AArch64 and contain `dnsproxyd`, and the public
 manifest/installer now serve the new hashes and the DNS preflight. The
 remaining step is an install on a real phone with a fresh wizard link.
+
+## Continuous availability: egress failover, path fallback, LAN candidates (2026-12-15)
+
+Implements the owner's requirement that the PC stay online whenever any node
+has internet. The honest physics boundary is documented: failover moves the
+client to a node with internet, but the PC still needs a reachable relay
+(its own WAN, or the LAN path when both are on the same network).
+
+Implemented:
+
+- **Agent egress probe:** every 5s each agent dials public targets directly
+  (`egress_probe`, default 1.1.1.1:443 / 8.8.8.8:53 / 9.9.9.9:443) and reports
+  `egress_ok`, `egress_checked_at`, `egress_error` with its stats. Parallel
+  probes, any success wins, cancelled probes never report an outage.
+- **Relay health supervisor:** for the active node, 6s of confirmed egress
+  down or stale stats promotes the best standby (fresh stats + egress up,
+  else fresh stats + unknown; never a known-down standby). 15s cooldown;
+  demoted nodes reconnect into the queue. Config: `node_health` in
+  `relay.json`; `auto_failover: false` disables it. Automated per-node egress
+  state is exposed on `/status`.
+- **Client path policy:** `connect_policy` = `tunnel_fallback` (default),
+  `tunnel`, or `direct`. Tunnel-first waits up to 4s for a reconnecting
+  tunnel, then falls back to the PC's own internet; the dashboard reports
+  fallback counts and active direct streams. `tunnel` keeps the old strict
+  behaviour.
+- **Enrollment LAN candidates:** enrolled nodes get `relay_candidates`
+  (`enroll.relay_candidates` plus the relay's private IPv4s on the data
+  port). Agents try last-good, primary, then candidates with a 6s budget per
+  address. Node-init, the Android shell installer and the Windows installer
+  reuse path all carry the array. The production script binds the relay to
+  `0.0.0.0:7443` and adds the LocalSubnet-scoped firewall rule
+  `Viaduct relay 7443` on every profile (home Wi-Fi often reports Public, so
+  a Private-only rule would silently not apply).
+- **Windows environment proxy:** `system_env_proxy` sets
+  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in `HKCU\Environment`
+  (with backup/restore and stale-owner recovery) and broadcasts
+  `WM_SETTINGCHANGE`, so newly started command-line tools use the tunnel too.
+
+Verification: full `go test -race ./...`, `go vet ./...` and `gofmt` are
+green, including new tests for egress probing, relay auto-failover (egress
+loss, known-down standby rejection, stale stats), SOCKS direct fallback and
+tunnel-only refusal, config policy/health parsing, enrollment candidates,
+and Windows env-proxy backup/restore.
+
+Deployed live on 2026-12-15 (build `cbb242a-dirty`) and verified:
+
+- Relay `/status` now carries per-node `egress_ok` / `egress_checked_at` /
+  `last_stats`; node-1 reported egress true. Relay listens on
+  `0.0.0.0:7443`. The firewall rule `Viaduct relay 7443` was created elevated
+  (TCP 7443, remote LocalSubnet, Domain/Private/Public), and a TCP connect to
+  `10.72.229.205:7443` succeeded from the host and from WSL across the
+  NAT/firewall boundary. A second physical device has not been tested yet.
+- Fresh enrollment over the public URL returned
+  `relay_candidates: ["192.168.56.1:7443","10.72.229.205:7443","172.25.0.1:7443"]`
+  (test node `node-23` was then revoked). The live `/a.sh` contains `jlist`
+  and writes the array into `agent.json`. A rejected node-3 retry also
+  proved candidate dialing: the relay logged auth attempts from both LAN
+  addresses.
+- Client dashboard shows `connect_policy: tunnel_fallback`,
+  `system_env_proxy: true/active`, and direct-fallback events. `HKCU`
+  environment holds HTTP_PROXY/HTTPS_PROXY/ALL_PROXY =
+  `http://127.0.0.1:11091` and the loopback NO_PROXY list; HTTPS through
+  SOCKS and HTTP through 11091 both returned 200.
+- **Live egress drill:** node-2 was given a synthetic egress target (a local
+  listener) and switched active; killing that listener made it report
+  `egress_ok=false`. The relay logged
+  `automatic node failover from=node-2 to=node-1 reason="egress down"` within
+  ~11s, re-paired the client to node-1, and SOCKS/HTTP traffic returned 200
+  after the move. Node-2 was then stopped and its config restored. When
+  node-1's connection later timed out during cleanup, the relay promoted the
+  first standby (node-16, legacy binary) by FIFO and logged
+  "active node unhealthy but no usable standby" while stats were briefly
+  stale; node-1 was switched back with `/api/switch`.
+- **Legacy node upgraded in place:** node-16 ran `f9c325b` with no egress
+  reporting and no candidates. Its installed `viaduct.exe` was replaced with
+  `cbb242a`, `relay_candidates` was added to its `agent.json` (identity kept),
+  and its restart loop brought it back; it now reports `egress_ok=true` and
+  connects through its primary. When the shared zrok access leg was wedged
+  (listener alive, ziti session dead) it connected over the LAN candidate
+  `192.168.56.1:7443`, a real installed-node test of candidate fallback.
+- **Availability during the wedge:** while that access leg was down for
+  several hours, node-1 was offline and the client recorded ~5,400 direct
+  fallbacks to real destinations (`Direct fallback for ... (node path
+  unavailable)`), keeping this PC online. Restarting
+  `run\production\run-access.bat` re-paired both nodes and the fallbacks
+  stopped. Tunnel throughput is much lower than direct through the zrok
+  overlay (1 MB measured ~0.25 Mbps vs ~5 Mbps direct); LAN candidates and
+  direct fallback bypass it where available.
+
+Remaining proof: a real remote-node egress outage (radio/WAN loss) rather
+than the synthetic probe target, and a LAN connect from a second physical
+device.

@@ -12,9 +12,40 @@
 
 ## 0a. State as of 2026-12-15 (read alongside section 4)
 
+- **Continuous-availability work is implemented, redeployed and drilled
+  (2026-12-15, build `cbb242a-dirty`)**: agents report a direct-internet
+  verdict, the relay auto-fails over an active node that loses egress or stops
+  sending stats, the client defaults to `tunnel_fallback` (direct fallback
+  when the node path cannot open a stream), enrollment hands nodes the relay's
+  LAN addresses as `relay_candidates`, and `system_env_proxy` publishes
+  HTTP_PROXY/HTTPS_PROXY for new programs. Live evidence: relay `/status`
+  shows `egress_ok`; LAN TCP to `10.72.229.205:7443` works; a fresh enrollment
+  returned three LAN candidates; env vars are set; and a synthetic egress
+  failure on active node-2 produced
+  `automatic node failover from=node-2 to=node-1 reason="egress down"` with the
+  client re-paired and traffic returning 200. Full `go test -race ./...`,
+  `go vet ./...` and `gofmt` are green. The `Viaduct relay 7443` firewall rule
+  now exists (TCP 7443, remote LocalSubnet, all profiles) and a TCP connect
+  from WSL across the NAT/firewall boundary succeeded. node-16 was upgraded in
+  place to the same build, kept its identity, and now reports egress; while the
+  shared zrok access leg was wedged it reconnected over a LAN candidate, and
+  ~5,400 client direct fallbacks kept the PC online until the access supervisor
+  was restarted. Tunnel throughput through the zrok overlay measured much lower
+  than direct (~0.25 vs ~5 Mbps for 1 MB). Remaining: a LAN connect from a
+  second physical device, and a real remote-node WAN-loss drill.
+- **Windows automatic proxy is live (uncommitted feature work)**: the client
+  listens on HTTP proxy `127.0.0.1:11091` and sets the current-user Windows
+  system proxy while it runs, with a registry backup/restore and owner-PID
+  stale recovery. Live checks on 2026-12-15: HTTP + HTTPS via 11091 returned
+  200, PowerShell/.NET and headless Chrome used the system proxy, and tunnel
+  counters advanced. Active node was local `node-1`; phone `node-22` was
+  offline, so phone-node egress was **not** re-proven. Non-proxy-aware apps
+  bypass this (no TUN), and an underlay is still required. Working tree is
+  uncommitted; full `go test -race ./...` and `go vet ./...` pass.
 - **Production topology is live on this laptop**: relay + zrok public wizard
   share + zrok private share (`viaduct-relay`) + zrok local access (17445) +
-  client (SOCKS5 11090, dashboard 18799) + local node-1. Current wizard URL is
+  client (SOCKS5 11090, HTTP proxy 11091, dashboard 18799) + local node-1.
+  Current wizard URL is
   in `run\production\zrok-public.json`; it is PINNED to
   `public:do591xskc0aa` and the script/watchdog republish under that same name,
   so previously minted links keep resolving. The dashboard and relay `/status`
@@ -682,6 +713,7 @@ rejected. WSL + qemu-user is the proven path.
 | D14 | Friend's existing campus machine is the campus presence (2026-12-11, after the phone fell through) | Zero new hardware: software on a machine already plugged into campus Wi-Fi; relay+agent+zrok share packaged for Windows (`scripts\plan-c-friend.ps1` -> `run\plan-c-friend\friend-package`), configs verified through the strict loader; one campus device at a time per PKI | Cloud VM "joining campus Wi-Fi" (a VM has no radio - physically impossible); leaving owned hardware on campus (ruled out by owner) |
 | D15 | The home underlay is the real bottleneck; compression is the honest multiplier (2026-12-11) | Information theory: every browsed byte crosses the home link regardless of tunnels/VPNs/relays; Opera-Mini-class server-side compression yields 2-5x effective browsing; Cloudflare Workers free tier (100k req/day, no card, Rust->WASM) hosts the proxy ("viaduct-squeeze"); zero-connectivity days are covered by pre-fetch + offline shelf (`scripts\burst.ps1`, `cmd/viaduct-shelf`) | Claiming a tunnel, VPN, or cloud VM reduces home data usage (it does not); pretending a cloud device can join campus Wi-Fi |
 | D16 | No campus device at all: the laptop itself is the channel - offline-first study sync (2026-12-11) | The owner carries the laptop to campus anyway; `scripts\study-sync.ps1` pulls the semester's material over the free campus pipe into a resumable local library, and `viaduct-shelf` serves it at home with zero connectivity; whole-reference-library ZIM downloads (Wikipedia etc.) slot into the same manifest | Live home browsing with zero campus presence and zero home link (physically impossible - no channel into the home exists); all three tunnel packages (phone/friend/laptop) stay ready for the day any campus presence appears |
+| D17 | Continuous availability by (a) agent-reported egress health with relay-side automatic failover, (b) client `tunnel_fallback` direct path, (c) enrollment LAN candidates + relay bound on the LAN, (d) `system_env_proxy` for command-line tools (2026-12-15) | Each piece is unit/race tested; failover skips standbys known to be offline; fallback keeps proxy-aware traffic flowing when a node is broken; LAN candidates are the only path that survives a home-WAN + zrok outage when a node is on the same network | Literal "PC with zero network path stays online" (physically impossible); TUN/raw-socket interception (large privileged change, rejected); promoting a node with unknown/down egress (gamble, rejected) |
 
 ---
 

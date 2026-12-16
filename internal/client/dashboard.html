@@ -436,6 +436,11 @@
       <p class="socks-note">Point browser or apps at this proxy. <strong>TCP CONNECT only</strong>; UDP associate and bind are rejected. Hostnames resolve on the campus side.</p>
       <div class="kv">
         <div class="kv-row"><span>Dashboard</span><span id="dashAddr">127.0.0.1:8787</span></div>
+        <div class="kv-row"><span>HTTP proxy</span><span id="httpProxyAddr">disabled</span></div>
+        <div class="kv-row"><span>Windows proxy</span><span id="systemProxyState">disabled</span></div>
+        <div class="kv-row"><span>Env proxy</span><span id="systemEnvProxyState">disabled</span></div>
+        <div class="kv-row"><span>Path policy</span><span id="connectPolicy">tunnel_fallback</span></div>
+        <div class="kv-row"><span>Direct fallbacks</span><span id="directFallbacks">0</span></div>
         <div class="kv-row"><span>Remote DNS</span><span>agent</span></div>
         <div class="kv-row"><span>Reconnects</span><span id="reconnectCount">0</span></div>
         <div class="kv-row"><span>Binding</span><span>loopback</span></div>
@@ -705,6 +710,11 @@
     setText("clientSince", new Date(d.now).toLocaleString([], { hour12: false }));
     setText("socksAddr", d.socks_listen);
     setText("dashAddr", d.dashboard_listen);
+    setText("httpProxyAddr", d.http_proxy_listen || "disabled");
+    setText("systemProxyState", d.system_proxy ? (d.system_proxy_active ? "active" : "error") : "disabled");
+    setText("systemEnvProxyState", d.system_env_proxy ? (d.system_env_proxy_active ? "active" : "error") : "disabled");
+    setText("connectPolicy", d.connect_policy || "tunnel_fallback");
+    setText("directFallbacks", String(d.direct_fallbacks || 0) + (d.direct_active ? " (" + d.direct_active + " active)" : ""));
   }
 
   function renderEvents(d) {

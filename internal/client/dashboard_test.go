@@ -97,7 +97,8 @@ func TestDashboardStatusJSON(t *testing.T) {
 	for _, key := range []string{
 		"version", "now", "uptime_seconds", "connected", "session_active",
 		"active_channels", "bytes_down", "bytes_up", "socks_listen",
-		"dashboard_listen", "reconnect_attempts", "last_error", "relay",
+		"http_proxy_listen", "dashboard_listen", "system_proxy",
+		"system_proxy_active", "reconnect_attempts", "last_error", "relay",
 		"history", "events",
 	} {
 		if _, ok := got[key]; !ok {

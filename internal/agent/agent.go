@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,7 +28,13 @@ import (
 	"github.com/hassan200503/viaduct/internal/version"
 )
 
-const statsInterval = 2 * time.Second
+const (
+	statsInterval       = 2 * time.Second
+	egressInterval      = 5 * time.Second
+	egressDialTimeout   = 3 * time.Second
+	egressProbeTimeout  = 4 * time.Second
+	relayAttemptTimeout = 6 * time.Second
+)
 
 // Agent is the campus-side process.
 type Agent struct {
@@ -44,6 +51,17 @@ type Agent struct {
 	bytesIn       atomic.Uint64
 	bytesOut      atomic.Uint64
 	lastPing      atomic.Int64 // unix seconds of the last reachability report
+
+	// Egress health: -1 unknown (no probe completed yet), 0 down, 1 up.
+	// Reported to the relay with every stats frame so it can move the client
+	// to a node that still has internet.
+	egressState atomic.Int32
+	egressAt    atomic.Int64 // unix nanos of the last completed probe
+	egressErr   atomic.Pointer[string]
+
+	// lastGood remembers the relay address that last authenticated, so a
+	// reconnect tries it before the rest of the candidate list.
+	lastGood atomic.Pointer[string]
 
 	mu     sync.Mutex
 	tunnel *tunnel
@@ -66,7 +84,9 @@ func New(cfg *config.AgentConfig, logger *slog.Logger) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Agent{cfg: cfg, log: logger, tlsCfg: tlsCfg, token: token, e2eKey: e2eKey, start: time.Now()}, nil
+	a := &Agent{cfg: cfg, log: logger, tlsCfg: tlsCfg, token: token, e2eKey: e2eKey, start: time.Now()}
+	a.egressState.Store(-1)
+	return a, nil
 }
 
 // Run starts the local stats endpoint and the relay connection loop.
@@ -93,19 +113,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	}()
 	a.log.Info("agent starting",
 		"relay", a.cfg.Relay, "stats", a.cfg.StatsListen, "version", version.Version)
+	go a.egressLoop(ctx)
 
 	attempt := 0
 	for ctx.Err() == nil {
-		var lnk *link.Conn
-		var info link.AuthInfo
-		var err error
-		if a.cfg.NodeID != "" {
-			// Enrolled wizard node: present its identity so the relay can
-			// queue and fail over between nodes.
-			lnk, info, err = link.DialNode(ctx, a.tlsCfg, a.cfg.Relay, "agent", a.token, a.cfg.NodeID)
-		} else {
-			lnk, info, err = link.Dial(ctx, a.tlsCfg, a.cfg.Relay, "agent", a.token)
-		}
+		lnk, info, err := a.dialRelay(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
@@ -153,7 +165,7 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) snapshot() status.AgentStats {
-	return status.AgentStats{
+	st := status.AgentStats{
 		Connected:      a.connected.Load(),
 		SessionActive:  a.sessionActive.Load(),
 		ActiveChannels: int(a.activeChans.Load()),
@@ -164,6 +176,136 @@ func (a *Agent) snapshot() status.AgentStats {
 		Runtime:        status.ReadRuntime(),
 		At:             time.Now().UTC(),
 	}
+	if state := a.egressState.Load(); state >= 0 {
+		ok := state == 1
+		at := time.Unix(0, a.egressAt.Load()).UTC()
+		st.EgressOK = &ok
+		st.EgressCheckedAt = &at
+		if errp := a.egressErr.Load(); errp != nil {
+			st.EgressError = *errp
+		}
+	}
+	return st
+}
+
+// relayAddrs returns the relay dial list: last-known-good first, then the
+// configured primary and candidates, deduplicated.
+func (a *Agent) relayAddrs() []string {
+	addrs := make([]string, 0, 1+len(a.cfg.RelayCandidates))
+	seen := make(map[string]bool, 1+len(a.cfg.RelayCandidates))
+	add := func(addr string) {
+		if addr == "" || seen[addr] {
+			return
+		}
+		seen[addr] = true
+		addrs = append(addrs, addr)
+	}
+	if good := a.lastGood.Load(); good != nil {
+		add(*good)
+	}
+	add(a.cfg.Relay)
+	for _, addr := range a.cfg.RelayCandidates {
+		add(addr)
+	}
+	return addrs
+}
+
+// dialRelay tries every candidate with a short per-attempt budget so a dead
+// public path (typically a 10s timeout) cannot stall a working LAN path in
+// the same retry cycle.
+func (a *Agent) dialRelay(ctx context.Context) (*link.Conn, link.AuthInfo, error) {
+	var lastErr error
+	for _, addr := range a.relayAddrs() {
+		if ctx.Err() != nil {
+			return nil, link.AuthInfo{}, ctx.Err()
+		}
+		dctx, cancel := context.WithTimeout(ctx, relayAttemptTimeout)
+		var lnk *link.Conn
+		var info link.AuthInfo
+		var err error
+		if a.cfg.NodeID != "" {
+			// Enrolled wizard node: present its identity so the relay can
+			// queue and fail over between nodes.
+			lnk, info, err = link.DialNode(dctx, a.tlsCfg, addr, "agent", a.token, a.cfg.NodeID)
+		} else {
+			lnk, info, err = link.Dial(dctx, a.tlsCfg, addr, "agent", a.token)
+		}
+		cancel()
+		if err == nil {
+			good := addr
+			a.lastGood.Store(&good)
+			return lnk, info, nil
+		}
+		lastErr = err
+		a.log.Debug("relay attempt failed", "addr", addr, "err", err)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("agent: no relay address configured")
+	}
+	return nil, link.AuthInfo{}, lastErr
+}
+
+// egressLoop keeps the direct-internet verdict fresh so stats frames carry a
+// recent answer. The verdict flips to down only after a probe completes: a
+// cancelled probe (shutdown) must never be reported as an outage.
+func (a *Agent) egressLoop(ctx context.Context) {
+	a.probeEgress(ctx)
+	ticker := time.NewTicker(egressInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.probeEgress(ctx)
+		}
+	}
+}
+
+// probeEgress dials every configured target in parallel and treats any
+// success as proof of internet. Targets are raw IP:port pairs, so the probe
+// needs no DNS (which may be exactly what is broken).
+func (a *Agent) probeEgress(ctx context.Context) {
+	targets := a.cfg.EgressProbe
+	if len(targets) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, egressProbeTimeout)
+	defer cancel()
+	results := make(chan error, len(targets))
+	for _, target := range targets {
+		go func(addr string) {
+			d := &net.Dialer{Timeout: egressDialTimeout}
+			conn, err := d.DialContext(ctx, "tcp", addr)
+			if err == nil {
+				_ = conn.Close()
+			}
+			results <- err
+		}(target)
+	}
+	var firstErr error
+	for range targets {
+		err := <-results
+		if err == nil {
+			a.egressState.Store(1)
+			a.egressAt.Store(time.Now().UnixNano())
+			a.egressErr.Store(nil)
+			return
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	msg := "all egress probes failed"
+	if firstErr != nil {
+		msg += ": " + firstErr.Error()
+	}
+	a.egressState.Store(0)
+	a.egressAt.Store(time.Now().UnixNano())
+	a.egressErr.Store(&msg)
 }
 
 func (a *Agent) statsHandler() http.Handler {

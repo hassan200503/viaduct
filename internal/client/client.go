@@ -41,12 +41,16 @@ type Client struct {
 	start  time.Time
 	events *logbuf.Buffer
 
-	connected     atomic.Bool
-	sessionActive atomic.Bool
-	activeChans   atomic.Int64
-	bytesDown     atomic.Uint64
-	bytesUp       atomic.Uint64
-	reconnects    atomic.Int64
+	connected            atomic.Bool
+	sessionActive        atomic.Bool
+	systemProxyActive    atomic.Bool
+	systemEnvProxyActive atomic.Bool
+	activeChans          atomic.Int64
+	bytesDown            atomic.Uint64
+	bytesUp              atomic.Uint64
+	reconnects           atomic.Int64
+	fallbackConns        atomic.Int64
+	fallbackActive       atomic.Int64
 
 	lastErrMu sync.Mutex
 	lastErr   string
@@ -116,6 +120,15 @@ func (c *Client) Run(ctx context.Context) error {
 		socksLn.Close()
 		return fmt.Errorf("client: dashboard listen %s: %w", c.cfg.DashboardListen, err)
 	}
+	var httpProxyLn net.Listener
+	if c.cfg.HTTPProxyListen != "" {
+		httpProxyLn, err = net.Listen("tcp", c.cfg.HTTPProxyListen)
+		if err != nil {
+			socksLn.Close()
+			dashLn.Close()
+			return fmt.Errorf("client: HTTP proxy listen %s: %w", c.cfg.HTTPProxyListen, err)
+		}
+	}
 	dashSrv := &http.Server{
 		Handler:           c.dashboardHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -131,9 +144,15 @@ func (c *Client) Run(ctx context.Context) error {
 			c.log.Error("dashboard server stopped", "err", err)
 		}
 	}()
-	c.events.Add("info", "Client started; SOCKS on %s", c.cfg.SOCKSListen)
+	if httpProxyLn != nil {
+		c.events.Add("info", "Client started; SOCKS on %s, HTTP proxy on %s", c.cfg.SOCKSListen, c.cfg.HTTPProxyListen)
+	} else {
+		c.events.Add("info", "Client started; SOCKS on %s", c.cfg.SOCKSListen)
+	}
 	c.log.Info("client starting",
 		"relay", c.cfg.Relay, "socks", c.cfg.SOCKSListen,
+		"http_proxy", c.cfg.HTTPProxyListen, "system_proxy", c.cfg.SystemProxy,
+		"system_env_proxy", c.cfg.SystemEnvProxy, "connect_policy", c.cfg.ConnectPolicy,
 		"dashboard", "http://"+c.cfg.DashboardListen, "version", version.Version)
 
 	c.socksWG.Add(1)
@@ -141,10 +160,76 @@ func (c *Client) Run(ctx context.Context) error {
 		defer c.socksWG.Done()
 		c.acceptSOCKS(socksLn)
 	}()
+	if httpProxyLn != nil {
+		c.socksWG.Add(1)
+		go func() {
+			defer c.socksWG.Done()
+			c.acceptHTTPProxy(httpProxyLn)
+		}()
+	}
+	if c.cfg.SystemProxy {
+		if err := enableSystemProxy(c.cfg.HTTPProxyListen); err != nil {
+			c.events.Add("warn", "System proxy enable failed: %s", shortErr(err))
+			c.log.Warn("system proxy enable failed", "err", err)
+		} else {
+			c.systemProxyActive.Store(true)
+			c.events.Add("info", "Windows system proxy set to %s", c.cfg.HTTPProxyListen)
+			c.log.Info("system proxy enabled", "proxy", c.cfg.HTTPProxyListen)
+		}
+		defer func() {
+			restored, err := restoreSystemProxy()
+			c.systemProxyActive.Store(false)
+			if err != nil {
+				c.log.Warn("restoring previous system proxy failed", "err", err)
+			} else if restored {
+				c.events.Add("info", "Restored previous Windows system proxy settings")
+				c.log.Info("restored previous system proxy settings")
+			}
+		}()
+	} else {
+		restored, err := restoreStaleSystemProxy()
+		if err != nil {
+			c.log.Warn("restoring stale system proxy failed", "err", err)
+		} else if restored {
+			c.events.Add("info", "Restored previous Windows system proxy settings")
+			c.log.Info("restored stale system proxy settings")
+		}
+	}
+	if c.cfg.SystemEnvProxy {
+		if err := enableSystemEnvProxy(c.cfg.HTTPProxyListen); err != nil {
+			c.events.Add("warn", "System environment proxy enable failed: %s", shortErr(err))
+			c.log.Warn("system environment proxy enable failed", "err", err)
+		} else {
+			c.systemEnvProxyActive.Store(true)
+			c.events.Add("info", "HTTP_PROXY/HTTPS_PROXY set to %s for new programs", c.cfg.HTTPProxyListen)
+			c.log.Info("system environment proxy enabled", "proxy", c.cfg.HTTPProxyListen)
+		}
+		defer func() {
+			restored, err := restoreSystemEnvProxy()
+			c.systemEnvProxyActive.Store(false)
+			if err != nil {
+				c.log.Warn("restoring previous environment proxy failed", "err", err)
+			} else if restored {
+				c.events.Add("info", "Restored previous HTTP_PROXY/HTTPS_PROXY settings")
+				c.log.Info("restored previous environment proxy settings")
+			}
+		}()
+	} else {
+		restored, err := restoreStaleSystemEnvProxy()
+		if err != nil {
+			c.log.Warn("restoring stale environment proxy failed", "err", err)
+		} else if restored {
+			c.events.Add("info", "Restored previous HTTP_PROXY/HTTPS_PROXY settings")
+			c.log.Info("restored stale environment proxy settings")
+		}
+	}
 	go c.sampleLoop(ctx)
 	go func() {
 		<-ctx.Done()
 		socksLn.Close()
+		if httpProxyLn != nil {
+			httpProxyLn.Close()
+		}
 		c.closeSOCKSConns()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -154,6 +239,9 @@ func (c *Client) Run(ctx context.Context) error {
 	c.connectLoop(ctx)
 
 	socksLn.Close()
+	if httpProxyLn != nil {
+		httpProxyLn.Close()
+	}
 	c.closeSOCKSConns()
 	c.socksWG.Wait()
 	shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

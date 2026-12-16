@@ -8,14 +8,16 @@
 #   friend nodes   --zrok(private tcpTunnel, share "viaduct-relay")--> relay
 #   local node     --zrok(access private, 127.0.0.1:17445)--> relay
 #   your laptop    --127.0.0.1:7443--> relay  (client + dashboard + node local)
+#   LAN nodes      --192.168.x.x:7443--> relay  (fallback when zrok/public path is down)
 #
 # Ports (all disjoint from the soak 17443/17444/18081/18082/19000/11080/18787
 # and the smoke rig 18443/18091/11081/18797/18181-18183):
-#   relay data      127.0.0.1:7443      (zrok private share target)
+#   relay data      0.0.0.0:7443        (LAN fallback; zrok private share target)
 #   relay health    127.0.0.1:18083     (wizard front; zrok public share target)
 #   node zrok dial  127.0.0.1:17445     (local zrok access to the private share)
 #   node stats      127.0.0.1:18093     (local node-1 health)
 #   client socks    127.0.0.1:11090
+#   client http     127.0.0.1:11091     (Windows system proxy auto-enabled)
 #   client dash     127.0.0.1:18799
 #
 # Idempotent as a bring-up: every rerun performs a clean restart of exactly the
@@ -57,7 +59,7 @@ function Die($msg)  { throw "[prod] $msg" }
 function Write-NoBom($path, $text) { [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false))) }
 # PS 5.1 Invoke-WebRequest can hang past -TimeoutSec on slow-drip bodies; curl.exe honors -m strictly.
 function HttpBody($url, $timeoutSec) {
-    & curl.exe -s -m $timeoutSec $url 2>$null
+    & curl.exe -s -m $timeoutSec --noproxy "*" $url 2>$null
 }
 function HttpOk($url, $expect, $timeoutSec) {
     $b = HttpBody $url $timeoutSec
@@ -125,15 +127,29 @@ foreach ($z in @("zrok2-linux-arm64", "zrok2-linux-amd64", "zrok2-windows-amd64.
 if (-not (Test-Path (Join-Path $prod "relay.json"))) {
     Note "generating production PKI fixture in run\production..."
     & $exe init --relay-host 127.0.0.1 --out $prod --force `
-        --relay-listen 127.0.0.1:7443 --relay-health-listen 127.0.0.1:18083 `
-        --socks-listen 127.0.0.1:11090 --dashboard-listen 127.0.0.1:18799
+        --relay-listen 0.0.0.0:7443 --relay-health-listen 127.0.0.1:18083 `
+        --socks-listen 127.0.0.1:11090 --http-proxy-listen 127.0.0.1:11091 --system-proxy `
+        --dashboard-listen 127.0.0.1:18799
     if ($LASTEXITCODE -ne 0) { Die "viaduct init failed" }
 }
 $relayPath = Join-Path $prod "relay.json"
 $clientPath = Join-Path $prod "client.json"
 $relay = Get-Content $relayPath -Raw | ConvertFrom-Json
 if (-not $relay.enroll) { $relay | Add-Member -NotePropertyName enroll -NotePropertyValue ([pscustomobject]@{}) }
+# Bind the data port on all interfaces: zrok still targets 127.0.0.1, while a
+# node on the same LAN can fall back to the relay's private IP when the public
+# path is down. Authentication stays mTLS + per-node tokens.
+$relay | Add-Member -NotePropertyName listen -NotePropertyValue "0.0.0.0:7443" -Force
+if (-not $relay.node_health) { $relay | Add-Member -NotePropertyName node_health -NotePropertyValue ([pscustomobject]@{}) }
+$relay.node_health | Add-Member -NotePropertyName egress_timeout_seconds -NotePropertyValue 10 -Force
+$relay.node_health | Add-Member -NotePropertyName stats_timeout_seconds -NotePropertyValue 30 -Force
+$relay.node_health | Add-Member -NotePropertyName switch_cooldown_seconds -NotePropertyValue 15 -Force
 $cli = Get-Content $clientPath -Raw | ConvertFrom-Json
+$cli | Add-Member -NotePropertyName http_proxy_listen -NotePropertyValue "127.0.0.1:11091" -Force
+$cli | Add-Member -NotePropertyName system_proxy -NotePropertyValue $true -Force
+$cli | Add-Member -NotePropertyName system_env_proxy -NotePropertyValue $true -Force
+$cli | Add-Member -NotePropertyName connect_policy -NotePropertyValue "tunnel_fallback" -Force
+Write-NoBom $clientPath ($cli | ConvertTo-Json -Depth 8)
 # Preserve a previously confirmed base URL instead of writing PENDING: an
 # attempt that dies before the share is re-confirmed must never poison
 # relay.json with a value the relay refuses to start on (enroll.base_url
@@ -237,7 +253,20 @@ $relay.enroll | Add-Member -NotePropertyName base_url -NotePropertyValue $pubUrl
 Write-NoBom $relayPath ($relay | ConvertTo-Json -Depth 8)
 
 # --- 4. relay + private share ------------------------------------------------
-Note "starting relay (data 127.0.0.1:7443, health 127.0.0.1:18083)..."
+# Allow enrolled LAN nodes to reach the data port. Scope it to the local subnet
+# and every profile: home Wi-Fi often reports itself as Public, and a
+# Private-only rule would silently not apply. The rule is best-effort: a
+# non-elevated shell cannot create it, and the stack still works through zrok.
+try {
+    if (-not (Get-NetFirewallRule -DisplayName "Viaduct relay 7443" -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -DisplayName "Viaduct relay 7443" -Direction Inbound -Action Allow `
+            -Protocol TCP -LocalPort 7443 -Profile Any -RemoteAddress LocalSubnet | Out-Null
+        Note "created firewall rule 'Viaduct relay 7443' (TCP 7443 from the local subnet)"
+    }
+} catch {
+    Note "WARNING: could not create the LAN firewall rule for 7443 (run elevated to enable LAN fallback)"
+}
+Note "starting relay (data 0.0.0.0:7443, health 127.0.0.1:18083)..."
 Start-Process -FilePath $exe -ArgumentList "relay -config `"$relayPath`"" -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logs "relay.log") -RedirectStandardError (Join-Path $logs "relay.err.log")
 
@@ -464,7 +493,7 @@ if (-not $zAlive) { Note "WARNING: no zrok2 share process visible; check $logs\z
 if (Get-NetTCPConnection -LocalPort 18799 -State Listen -ErrorAction SilentlyContinue) {
     Note "client already running (dashboard listening on 18799)."
 } else {
-    Note "starting client (SOCKS5 127.0.0.1:11090, dashboard http://127.0.0.1:18799)..."
+    Note "starting client (SOCKS5 127.0.0.1:11090, HTTP proxy 127.0.0.1:11091, dashboard http://127.0.0.1:18799)..."
     Start-Process -FilePath $exe -ArgumentList "client -config `"$clientPath`"" -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $logs "client.log") -RedirectStandardError (Join-Path $logs "client.err.log")
     $cliOk = $false
@@ -517,6 +546,7 @@ Write-Output ""
 Write-Output "================ VIADUCT PRODUCTION IS UP ================"
 Write-Output $linksOut
 Write-Output "Client + dashboard: http://127.0.0.1:18799   SOCKS5: 127.0.0.1:11090"
+Write-Output "HTTP proxy / Windows system proxy: 127.0.0.1:11091"
 Write-Output "Local node-1 stats: http://127.0.0.1:18093/stats"
 Write-Output "Queue status: $pubUrl/q"
 Write-Output "Logs: $logs"

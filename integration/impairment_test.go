@@ -45,6 +45,7 @@ func TestImpairedLinkStaysCorrect(t *testing.T) {
 	env.startRelay(t)
 	env.startAgent(t)
 	env.startClient(t)
+	t.Cleanup(env.Stop)
 	env.WaitTunnel(t)
 
 	measure := func(label string) float64 {

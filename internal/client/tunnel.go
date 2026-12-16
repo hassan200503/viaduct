@@ -488,9 +488,25 @@ func (t *tunnel) open(local net.Conn, host string, port int) (*channel, error) {
 }
 
 func (t *tunnel) pumpLocal(c *channel) {
+	t.pumpLocalFrom(c, c.conn, nil)
+}
+
+func (t *tunnel) pumpLocalFrom(c *channel, r io.Reader, prefix []byte) {
+	for len(prefix) > 0 {
+		n := len(prefix)
+		if n > proto.MaxDataLen {
+			n = proto.MaxDataLen
+		}
+		if sendErr := t.sendChannelData(c, prefix[:n]); sendErr != nil {
+			c.close()
+			return
+		}
+		t.c.bytesUp.Add(uint64(n))
+		prefix = prefix[n:]
+	}
 	buf := make([]byte, proto.MaxDataLen)
 	for {
-		n, err := c.conn.Read(buf)
+		n, err := r.Read(buf)
 		if n > 0 {
 			if sendErr := t.sendChannelData(c, buf[:n]); sendErr != nil {
 				c.close()

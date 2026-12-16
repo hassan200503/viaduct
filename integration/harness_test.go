@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -192,9 +193,9 @@ func (p *pki) agentConfig(t *testing.T, relayAddr string, statsPort int) *config
 	return cfg
 }
 
-func (p *pki) clientConfig(t *testing.T, relayAddr string, socksPort, dashPort int) *config.ClientConfig {
+func (p *pki) clientConfig(t *testing.T, relayAddr string, socksPort, dashPort int, httpProxyPort ...int) *config.ClientConfig {
 	t.Helper()
-	path := p.writeConfig(t, "client.json", config.ClientConfig{
+	cfg := config.ClientConfig{
 		Role:            "client",
 		Relay:           relayAddr,
 		ServerName:      "relay.test",
@@ -204,12 +205,16 @@ func (p *pki) clientConfig(t *testing.T, relayAddr string, socksPort, dashPort i
 		SOCKSListen:     fmt.Sprintf("127.0.0.1:%d", socksPort),
 		DashboardListen: fmt.Sprintf("127.0.0.1:%d", dashPort),
 		LogLevel:        "info",
-	})
-	cfg, err := config.LoadClient(path)
+	}
+	if len(httpProxyPort) > 0 && httpProxyPort[0] > 0 {
+		cfg.HTTPProxyListen = fmt.Sprintf("127.0.0.1:%d", httpProxyPort[0])
+	}
+	path := p.writeConfig(t, "client.json", cfg)
+	loaded, err := config.LoadClient(path)
 	if err != nil {
 		t.Fatalf("client config: %v", err)
 	}
-	return cfg
+	return loaded
 }
 
 // origin is the deterministic HTTP server the agent reaches through the tunnel.
@@ -261,12 +266,14 @@ type Env struct {
 	OriginHost string
 	OriginPort int
 
-	RelayAddr  string
-	HealthAddr string
-	StatsAddr  string
-	SOCKSHost  string
-	SOCKSPort  int
-	Dashboard  string
+	RelayAddr     string
+	HealthAddr    string
+	StatsAddr     string
+	SOCKSHost     string
+	SOCKSPort     int
+	HTTPProxyHost string
+	HTTPProxyPort int
+	Dashboard     string
 
 	relayCfg  *config.RelayConfig
 	agentCfg  *config.AgentConfig
@@ -309,6 +316,7 @@ func Start(t *testing.T, agentRelayAddr, clientRelayAddr string) *Env {
 	healthPort := freePort(t)
 	statsPort := freePort(t)
 	socksPort := freePort(t)
+	httpProxyPort := freePort(t)
 	dashPort := freePort(t)
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
 	if agentRelayAddr == "" {
@@ -324,10 +332,11 @@ func Start(t *testing.T, agentRelayAddr, clientRelayAddr string) *Env {
 		RelayAddr: relayAddr, HealthAddr: fmt.Sprintf("127.0.0.1:%d", healthPort),
 		StatsAddr: fmt.Sprintf("127.0.0.1:%d", statsPort),
 		SOCKSHost: "127.0.0.1", SOCKSPort: socksPort,
+		HTTPProxyHost: "127.0.0.1", HTTPProxyPort: httpProxyPort,
 		Dashboard:  fmt.Sprintf("http://127.0.0.1:%d", dashPort),
 		relayCfg:   p.relayConfig(t, relayPort, healthPort),
 		agentCfg:   p.agentConfig(t, agentRelayAddr, statsPort),
-		clientCfg:  p.clientConfig(t, clientRelayAddr, socksPort, dashPort),
+		clientCfg:  p.clientConfig(t, clientRelayAddr, socksPort, dashPort, httpProxyPort),
 		relayDone:  make(chan struct{}),
 		agentDone:  make(chan struct{}),
 		clientDone: make(chan struct{}),
@@ -488,6 +497,9 @@ type Status struct {
 	ActiveChannels    int    `json:"active_channels"`
 	BytesDown         uint64 `json:"bytes_down"`
 	BytesUp           uint64 `json:"bytes_up"`
+	HTTPProxyListen   string `json:"http_proxy_listen"`
+	SystemProxy       bool   `json:"system_proxy"`
+	SystemProxyActive bool   `json:"system_proxy_active"`
 	ReconnectAttempts int64  `json:"reconnect_attempts"`
 	LastError         string `json:"last_error"`
 	Relay             *struct {
@@ -561,6 +573,27 @@ func (e *Env) WaitCond(t *testing.T, what string, d time.Duration, cond func(Sta
 // SOCKS returns the proxy URL for http.Client.
 func (e *Env) SOCKS() string {
 	return fmt.Sprintf("socks5://%s:%d", e.SOCKSHost, e.SOCKSPort)
+}
+
+func (e *Env) HTTPProxyAddr() string {
+	return fmt.Sprintf("%s:%d", e.HTTPProxyHost, e.HTTPProxyPort)
+}
+
+func (e *Env) HTTPProxyURL() string {
+	return "http://" + e.HTTPProxyAddr()
+}
+
+func (e *Env) HTTPProxyClient(timeout time.Duration) *http.Client {
+	proxyURL, _ := url.Parse(e.HTTPProxyURL())
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:               http.ProxyURL(proxyURL),
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 100,
+			IdleConnTimeout:     30 * time.Second,
+		},
+	}
 }
 
 // HTTPClient builds a client whose every request goes through the tunnel.

@@ -27,7 +27,9 @@ type Options struct {
 	RelayListen       string
 	RelayHealthListen string
 	SocksListen       string
+	HTTPProxyListen   string
 	DashboardListen   string
+	SystemProxy       bool
 	AgentStatsListen  string
 	Force             bool
 }
@@ -66,6 +68,24 @@ func Run(opts Options) error {
 	} {
 		if err := checkHostPort(a.addr); err != nil {
 			return fmt.Errorf("wizard: --%s: %w", a.name, err)
+		}
+	}
+	if opts.HTTPProxyListen != "" {
+		if err := checkHostPort(opts.HTTPProxyListen); err != nil {
+			return fmt.Errorf("wizard: --http-proxy-listen: %w", err)
+		}
+	}
+	if opts.SystemProxy {
+		if opts.HTTPProxyListen == "" {
+			return errors.New("wizard: --http-proxy-listen is required when --system-proxy is enabled")
+		}
+		host, _, err := net.SplitHostPort(opts.HTTPProxyListen)
+		if err != nil {
+			return fmt.Errorf("wizard: --http-proxy-listen: %w", err)
+		}
+		ip := net.ParseIP(host)
+		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+			return errors.New("wizard: --http-proxy-listen must use a loopback address when --system-proxy is enabled")
 		}
 	}
 
@@ -174,7 +194,9 @@ func Run(opts Options) error {
 		Token:           auth.Encode(clientToken),
 		E2EKey:          auth.Encode(e2eKey),
 		SOCKSListen:     opts.SocksListen,
+		HTTPProxyListen: opts.HTTPProxyListen,
 		DashboardListen: opts.DashboardListen,
+		SystemProxy:     opts.SystemProxy,
 		LogLevel:        "info",
 	}
 	for name, v := range map[string]any{"relay.json": relayCfg, "agent.json": agentCfg, "client.json": clientCfg} {

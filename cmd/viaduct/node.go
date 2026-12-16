@@ -16,17 +16,18 @@ import (
 
 // nodePayload is the /enroll response.
 type nodePayload struct {
-	NodeID     string `json:"node_id"`
-	Relay      string `json:"relay"`
-	ServerName string `json:"server_name"`
-	ZrokShare  string `json:"zrok_share,omitempty"`
-	Dial       string `json:"dial,omitempty"`
-	PingURL    string `json:"ping_url,omitempty"`
-	CA         string `json:"ca"`
-	Cert       string `json:"cert"`
-	Key        string `json:"key"`
-	Token      string `json:"token"`
-	E2EKey     string `json:"e2e_key"`
+	NodeID          string   `json:"node_id"`
+	Relay           string   `json:"relay"`
+	ServerName      string   `json:"server_name"`
+	ZrokShare       string   `json:"zrok_share,omitempty"`
+	Dial            string   `json:"dial,omitempty"`
+	PingURL         string   `json:"ping_url,omitempty"`
+	RelayCandidates []string `json:"relay_candidates,omitempty"`
+	CA              string   `json:"ca"`
+	Cert            string   `json:"cert"`
+	Key             string   `json:"key"`
+	Token           string   `json:"token"`
+	E2EKey          string   `json:"e2e_key"`
 }
 
 func runNodeInit(args []string) int {
@@ -98,6 +99,13 @@ func runNodeInit(args []string) int {
 	if np.Dial != "" {
 		agentRelay = np.Dial
 	}
+	candidates, err := json.Marshal(np.RelayCandidates)
+	if err != nil {
+		return failNodeInit(err)
+	}
+	if len(candidates) == 0 || string(candidates) == "null" {
+		candidates = []byte("[]")
+	}
 	agentJSON := fmt.Sprintf(`{
   "role": "agent",
   "relay": %q,
@@ -106,11 +114,13 @@ func runNodeInit(args []string) int {
   "tls": {"ca": %q, "cert": %q, "key": %q},
   "token": %q,
   "e2e_key": %q,
+  "relay_candidates": %s,
   "stats_listen": %q,
   "ping_url": %q,
   "log_level": "info"
 }`,
-		agentRelay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey, *stats, np.PingURL)
+		agentRelay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey,
+		candidates, *stats, np.PingURL)
 	agentPath := filepath.Join(*dir, "agent.json")
 	if err := writeSecret(agentPath, []byte(agentJSON)); err != nil {
 		return failNodeInit(err)

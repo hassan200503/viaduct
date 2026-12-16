@@ -479,11 +479,16 @@ func getJSON(t *testing.T, url string) string {
 
 func decodeField(t *testing.T, body, field string) string {
 	t.Helper()
-	var m map[string]string
+	var m map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(body), &m); err != nil {
 		t.Fatalf("decode %s: %v", field, err)
 	}
-	v := m[field]
+	var v string
+	if raw, ok := m[field]; ok {
+		if err := json.Unmarshal(raw, &v); err != nil {
+			t.Fatalf("field %s is not a string in %s: %v", field, body, err)
+		}
+	}
 	if v == "" {
 		t.Fatalf("field %s empty in %s", field, body)
 	}

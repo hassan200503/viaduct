@@ -79,9 +79,21 @@ func startRelay(t *testing.T, withEnroll bool) *fixture {
 	return startRelayAt(t, t.TempDir(), withEnroll)
 }
 
+// startRelayWith is startRelay plus a hook to adjust the config before the
+// relay starts (health timings, policy).
+func startRelayWith(t *testing.T, withEnroll bool, mutate func(*config.RelayConfig)) *fixture {
+	t.Helper()
+	return startRelayWithAt(t, t.TempDir(), withEnroll, mutate)
+}
+
 // startRelayAt is startRelay with a caller-owned state directory, so a test
 // can restart the relay on the same state (tokens.json, presence.json).
 func startRelayAt(t *testing.T, dir string, withEnroll bool) *fixture {
+	t.Helper()
+	return startRelayWithAt(t, dir, withEnroll, nil)
+}
+
+func startRelayWithAt(t *testing.T, dir string, withEnroll bool, mutate func(*config.RelayConfig)) *fixture {
 	t.Helper()
 	ca, err := certgen.NewCA("viaduct-test")
 	if err != nil {
@@ -135,6 +147,9 @@ func startRelayAt(t *testing.T, dir string, withEnroll bool) *fixture {
 			MaxNodes:   16,
 			BinDir:     filepath.Join(dir, "bin"),
 		}
+	}
+	if mutate != nil {
+		mutate(cfg)
 	}
 	logger := discardLogger()
 	srv, err := New(cfg, logger)

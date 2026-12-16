@@ -149,6 +149,53 @@ func TestLoadClientDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadClientHTTPProxyValidation(t *testing.T) {
+	dir := t.TempDir()
+	base := func(extra string) string {
+		return `{"role":"client","relay":"127.0.0.1:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(5) + `","e2e_key":"` + testE2EKey(6) + `"` + extra + `}`
+	}
+	path := writeConfig(t, dir, "valid.json", base(`,"http_proxy_listen":"127.0.0.1:11091","system_proxy":true`))
+	c, err := LoadClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.HTTPProxyListen != "127.0.0.1:11091" || !c.SystemProxy {
+		t.Fatalf("http proxy settings = %q / %v", c.HTTPProxyListen, c.SystemProxy)
+	}
+
+	path = writeConfig(t, dir, "disabled.json", base(``))
+	c, err = LoadClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.HTTPProxyListen != "" || c.SystemProxy {
+		t.Fatalf("default http proxy settings = %q / %v", c.HTTPProxyListen, c.SystemProxy)
+	}
+
+	cases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"system without listen", `,"system_proxy":true`, "http_proxy_listen is required"},
+		{"system non-loopback", `,"http_proxy_listen":"0.0.0.0:11091","system_proxy":true`, "loopback"},
+		{"system unspecified ipv6", `,"http_proxy_listen":"[::]:11091","system_proxy":true`, "loopback"},
+		{"bad listen port", `,"http_proxy_listen":"127.0.0.1:0"`, "invalid port"},
+		{"bad listen address", `,"http_proxy_listen":"not-address"`, "http_proxy_listen"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeConfig(t, dir, tc.name+".json", base(tc.extra))
+			_, err := LoadClient(p)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoadRejectsBadConfigs(t *testing.T) {
 	cases := []struct {
 		name string
@@ -233,5 +280,159 @@ func TestLoadRelayZrokValidation(t *testing.T) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func relayBody(extra string) string {
+	return `{"role":"relay","listen":"0.0.0.0:7443",` +
+		`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+		`"agent_token":"` + testToken(1) + `","client_token":"` + testToken(2) + `"` + extra + `}`
+}
+
+func TestLoadRelayNodeHealth(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfig(t, dir, "health.json", relayBody(`,"node_health":{"egress_timeout_seconds":7,"stats_timeout_seconds":9,"switch_cooldown_seconds":11}`))
+	c, err := LoadRelay(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AutoFailoverEnabled() {
+		t.Fatal("auto failover should default to enabled")
+	}
+	if c.EgressTimeout() != 7 || c.StatsTimeout() != 9 || c.SwitchCooldown() != 11 {
+		t.Fatalf("node health = %d/%d/%d", c.EgressTimeout(), c.StatsTimeout(), c.SwitchCooldown())
+	}
+
+	path = writeConfig(t, dir, "off.json", relayBody(`,"node_health":{"auto_failover":false}`))
+	c, err = LoadRelay(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AutoFailoverEnabled() {
+		t.Fatal("auto failover = true after auto_failover:false")
+	}
+	if c.EgressTimeout() != 0 || c.StatsTimeout() != 0 || c.SwitchCooldown() != 0 {
+		t.Fatal("unset node health fields should report 0 (relay defaults)")
+	}
+
+	path = writeConfig(t, dir, "negative.json", relayBody(`,"node_health":{"egress_timeout_seconds":-1}`))
+	if _, err := LoadRelay(path); err == nil || !strings.Contains(err.Error(), "egress_timeout_seconds") {
+		t.Fatalf("negative timeout error = %v", err)
+	}
+}
+
+func TestLoadEnrollRelayCandidates(t *testing.T) {
+	dir := t.TempDir()
+	enrollBase := `"base_url":"https://wiz.example.test","relay_addr":"127.0.0.1:7443","server_name":"localhost",` +
+		`"ca_cert":"ca.pem","ca_key":"ca.pem","e2e_key":"` + testE2EKey(3) + `","state_file":"tokens.json"`
+	path := writeConfig(t, dir, "ok.json", relayBody(`,"enroll":{`+enrollBase+`,"relay_candidates":["192.168.1.5:7443"]}`))
+	c, err := LoadRelay(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Enroll == nil || len(c.Enroll.RelayCandidates) != 1 || c.Enroll.RelayCandidates[0] != "192.168.1.5:7443" {
+		t.Fatalf("relay candidates = %+v", c.Enroll)
+	}
+
+	path = writeConfig(t, dir, "bad.json", relayBody(`,"enroll":{`+enrollBase+`,"relay_candidates":["no-port"]}`))
+	if _, err := LoadRelay(path); err == nil || !strings.Contains(err.Error(), "relay_candidates") {
+		t.Fatalf("bad candidate error = %v", err)
+	}
+}
+
+func TestLoadAgentRelayCandidatesAndEgressProbe(t *testing.T) {
+	dir := t.TempDir()
+	base := func(extra string) string {
+		return `{"role":"agent","relay":"relay.example.com:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(3) + `","e2e_key":"` + testE2EKey(4) + `"` + extra + `}`
+	}
+
+	path := writeConfig(t, dir, "defaults.json", base(``))
+	c, err := LoadAgent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.EgressProbe) != len(DefaultEgressProbe) {
+		t.Fatalf("default egress probe = %v", c.EgressProbe)
+	}
+
+	path = writeConfig(t, dir, "set.json", base(`,"relay_candidates":["192.168.1.5:7443"],"egress_probe":["203.0.113.9:443"]`))
+	c, err = LoadAgent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.RelayCandidates) != 1 || len(c.EgressProbe) != 1 || c.EgressProbe[0] != "203.0.113.9:443" {
+		t.Fatalf("candidates/probe = %v / %v", c.RelayCandidates, c.EgressProbe)
+	}
+
+	path = writeConfig(t, dir, "bad.json", base(`,"relay_candidates":["nope"]`))
+	if _, err := LoadAgent(path); err == nil || !strings.Contains(err.Error(), "relay_candidates") {
+		t.Fatalf("bad candidate error = %v", err)
+	}
+}
+
+func TestLoadClientConnectPolicy(t *testing.T) {
+	dir := t.TempDir()
+	base := func(extra string) string {
+		return `{"role":"client","relay":"127.0.0.1:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(5) + `","e2e_key":"` + testE2EKey(6) + `"` + extra + `}`
+	}
+
+	path := writeConfig(t, dir, "default.json", base(``))
+	c, err := LoadClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ConnectPolicy != ConnectPolicyTunnelFallback || !c.TunnelEnabled() || !c.DirectEnabled() {
+		t.Fatalf("default policy = %q (%v/%v)", c.ConnectPolicy, c.TunnelEnabled(), c.DirectEnabled())
+	}
+
+	for policy, want := range map[string][2]bool{
+		ConnectPolicyTunnel: {true, false},
+		ConnectPolicyDirect: {false, true},
+	} {
+		path := writeConfig(t, dir, policy+".json", base(`,"connect_policy":"`+policy+`"`))
+		c, err := LoadClient(path)
+		if err != nil {
+			t.Fatalf("%s: %v", policy, err)
+		}
+		if c.TunnelEnabled() != want[0] || c.DirectEnabled() != want[1] {
+			t.Fatalf("%s: tunnel=%v direct=%v", policy, c.TunnelEnabled(), c.DirectEnabled())
+		}
+	}
+
+	path = writeConfig(t, dir, "bad.json", base(`,"connect_policy":"weird"`))
+	if _, err := LoadClient(path); err == nil || !strings.Contains(err.Error(), "connect_policy") {
+		t.Fatalf("bad policy error = %v", err)
+	}
+}
+
+func TestLoadClientEnvProxyValidation(t *testing.T) {
+	dir := t.TempDir()
+	base := func(extra string) string {
+		return `{"role":"client","relay":"127.0.0.1:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(5) + `","e2e_key":"` + testE2EKey(6) + `"` + extra + `}`
+	}
+
+	path := writeConfig(t, dir, "ok.json", base(`,"http_proxy_listen":"127.0.0.1:11091","system_env_proxy":true`))
+	c, err := LoadClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.SystemEnvProxy {
+		t.Fatal("system_env_proxy not set")
+	}
+
+	path = writeConfig(t, dir, "nolisten.json", base(`,"system_env_proxy":true`))
+	if _, err := LoadClient(path); err == nil || !strings.Contains(err.Error(), "http_proxy_listen is required") {
+		t.Fatalf("missing listen error = %v", err)
+	}
+
+	path = writeConfig(t, dir, "public.json", base(`,"http_proxy_listen":"0.0.0.0:11091","system_env_proxy":true`))
+	if _, err := LoadClient(path); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("non-loopback error = %v", err)
 	}
 }

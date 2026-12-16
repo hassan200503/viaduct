@@ -141,6 +141,21 @@ forever with backoff; unpaired nodes wait in the queue until a slot opens.
   (`/q` shows positions).
 - When the active node disconnects, the first standby is promoted immediately
   and connected clients are told to re-pair with the promoted node.
+- The relay also supervises node health (`node_health` in `relay.json`). Each
+  agent probes direct internet every 5s (`egress_probe`, default public DNS
+  endpoints) and reports it with its stats. If the active node reports egress
+  down for 6s, or stops sending stats for `stats_timeout_seconds` (default
+  30), the relay moves the client to a standby that has fresh stats and is
+  not known to be offline. A known-offline standby is never promoted. Switch
+  cooldown defaults to 15s; `auto_failover: false` disables the supervisor.
+- Agents try their relay address, then `relay_candidates` (the enrollment
+  service appends the relay's private LAN addresses automatically). A node on
+  the same Wi-Fi can therefore reconnect over the LAN when the public path is
+  down. Candidates are snapshotted at enrollment: after the relay's LAN
+  address changes (a hotspot renumbering 10.72.229.x -> 192.168.180.x did
+  exactly this on 2026-12-16), mint fresh links or patch `agent.json`, or the
+  stale entries are dead 6s dials. Expect the zrok overlay to be slower than
+  direct; LAN candidates bypass it for nodes on the relay's LAN.
 - Anonymous (legacy, non-enrolled) agents keep the previous behaviour: newest
   connection wins.
 - Client configs with a node id are rejected: nodes are never clients.
@@ -238,8 +253,8 @@ exhaustion, per-node revocation and node-cap interaction).
 
 `scripts\production-up.ps1` brings up the full production topology on the
 laptop with zero paid infrastructure. It is idempotent, soak-safe (its ports
-7443/18083/17445/11090/18799 are disjoint from the soak and smoke rigs), and
-never touches WSL.
+7443/18083/17445/11090/11091/18799 are disjoint from the soak and smoke rigs),
+and never touches WSL.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\production-up.ps1
@@ -254,10 +269,12 @@ friend devices  --zrok public HTTPS-->  wizard page (enroll, scripts, bins)
 friend nodes    --local zrok2 access--> zrok private share "viaduct-relay"
                                             | (account-free on the node side)
                                             v
-                relay data 127.0.0.1:7443  <- your client dials directly
+                relay data 0.0.0.0:7443    <- your client dials 127.0.0.1:7443
                 relay health/wizard 127.0.0.1:18083 (zrok public share target)
+                LAN nodes  <-- 192.168.x.x:7443 fallback when zrok is down
                 node zrok dial 127.0.0.1:17445
-                client socks 11090 / dashboard 18799
+                client socks 11090 / http proxy 11091 / dashboard 18799
+                Windows proxy + HTTP_PROXY -> 127.0.0.1:11091 (current user)
 ```
 
 What one run does: builds dist + wizard binaries (including the static
@@ -277,13 +294,89 @@ restart and start duplicate shares or relays.
 Operations:
 
 - Client: `dist\viaduct-windows-amd64.exe client -config run\production\client.json`
-  (SOCKS5 127.0.0.1:11090, dashboard http://127.0.0.1:18799 with the node
-  switch button and the live nodes table).
+  (SOCKS5 127.0.0.1:11090, HTTP proxy 127.0.0.1:11091, dashboard
+  http://127.0.0.1:18799 with the node switch button and the live nodes
+  table). `production-up.ps1` writes `http_proxy_listen`, `system_proxy`,
+  `system_env_proxy: true` and `connect_policy: tunnel_fallback` into the
+  client config. The script also binds the relay data port on
+  `0.0.0.0:7443` and adds the firewall rule `Viaduct relay 7443` (TCP 7443,
+  remote `LocalSubnet`, all profiles - home Wi-Fi often reports Public, so a
+  Private-only rule would silently not apply). Run it elevated once to create
+  the rule; non-elevated runs still work through zrok but LAN fallback stays
+  closed.
 - Queue: `https://<public-url>/q`; relay: `curl http://127.0.0.1:18083/status`.
 - Links: `dist\viaduct-windows-amd64.exe enroll -config run\production\relay.json -list | -revoke <id>`.
 - Stop everything: close the client and kill the `viaduct`/`zrok2` processes
   whose command lines contain `run\production` or `viaduct-relay` (the
   script's step 0 does exactly this on the next run).
+
+### Windows system proxy (automatic)
+
+When `system_proxy` is true and `http_proxy_listen` is a loopback address, the
+client sets `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+to use its HTTP proxy, records the previous values under
+`HKCU\Software\Viaduct\ProxyBackup`, and asks WinINET to refresh. On clean
+shutdown it restores the previous settings. A forcibly killed client leaves a
+`Pending` backup with its `OwnerPID`; a later client start restores it only if
+that process is gone.
+
+Check the live state and end-to-end path:
+
+```powershell
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' |
+  Select-Object ProxyEnable,ProxyServer,ProxyOverride,AutoConfigURL
+curl.exe -sS --noproxy "none.invalid" --proxy http://127.0.0.1:11091 `
+  -o NUL -w "%{http_code}`n" http://example.com/
+curl.exe -sS --noproxy "none.invalid" --proxy http://127.0.0.1:11091 `
+  -o NUL -w "%{http_code}`n" https://example.com/
+# System-proxy-aware Windows app (PowerShell 5.1 / .NET):
+(Invoke-WebRequest http://example.com/ -UseBasicParsing).StatusCode
+```
+
+This covers proxy-aware apps only. There is no transparent TUN here, so
+non-proxy-aware programs still use the local network; the machine also needs a
+working underlay to reach the relay at all.
+
+### Client path policy and direct fallback
+
+`connect_policy` in `client.json` picks the data path for every proxied
+connection:
+
+- `tunnel_fallback` (default): prefer the node tunnel, wait up to 4s for a
+  reconnecting tunnel, and if the node path still cannot open the stream,
+  dial the target directly with the PC's own internet. The dashboard shows
+  `direct_fallbacks` and active direct streams, and the event log records
+  each fallback.
+- `tunnel`: never bypass the nodes; a failed tunnel open fails the SOCKS
+  request.
+- `direct`: always use the PC's own internet (bypass the fleet).
+
+Fallback is what keeps the PC online when the active node or relay leg is
+down; it does not help when the PC's own WAN is down (only a LAN candidate to
+a live node/relay can).
+
+### Windows environment proxy (HTTP_PROXY/HTTPS_PROXY)
+
+When `system_env_proxy` is true, the client also sets `HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` under `HKCU\Environment`
+(`NO_PROXY=localhost,127.0.0.1,::1`), updates its own process environment,
+and broadcasts `WM_SETTINGCHANGE` so newly started shells and package
+managers inherit the proxy. The previous values are saved under
+`HKCU\Software\Viaduct\EnvProxyBackup` and restored on clean shutdown; a
+stale backup is restored on the next start only if its `OwnerPID` is gone.
+Already-running programs keep their old environment; the WinINET system proxy
+above remains the browser path.
+
+```powershell
+# New shell required for the user environment to be inherited:
+Get-ItemProperty HKCU:\Environment | Select-Object HTTP_PROXY,HTTPS_PROXY,ALL_PROXY,NO_PROXY
+curl.exe -sS -o NUL -w "%{http_code}`n" http://example.com/
+``` On 2026-12-15 the production client
+was verified live: HTTP and HTTPS returned 200 through 11091, PowerShell/.NET
+and headless Chrome both returned the page through the system proxy, and
+dashboard byte counters advanced through the tunnel. The active node was
+`node-1` (the phone `node-22` was offline), so this proves proxy routing, not
+phone egress.
 
 Honest limits of this deployment: the public wizard URL changes when the
 public share is recreated (links minted before that stop resolving; mint
@@ -301,6 +394,17 @@ connection through the private share, HTTPS 200 through
 client -> relay -> zrok -> node, one-click switch (active_before=node-1 ->
 active=node-2), and auto-failover on killing the active node (client
 reconnects: 0, traffic restored).
+
+Verified again on 2026-12-15 (build `cbb242a-dirty`): enrollment over the
+public URL returned three LAN `relay_candidates`; relay `/status` exposed
+`egress_ok`; environment proxy variables were set; and a synthetic egress
+outage on active node-2 produced
+`automatic node failover from=node-2 to=node-1 reason="egress down"` with the
+client re-paired and SOCKS/HTTP 200 after the move. The firewall rule
+`Viaduct relay 7443` was created elevated (TCP 7443, remote `LocalSubnet`,
+Domain/Private/Public); a TCP connect to the LAN address succeeded from the
+host and from WSL across the NAT/firewall boundary. A connect from a second
+physical device is still the final LAN check.
 
 ---
 
@@ -326,7 +430,9 @@ Proven in this repository by automated tests (CI and local, `go test -race`):
 - That campus Wi-Fi permits the outbound TLS session and sustained traffic.
 - Real uplink throughput/latency from the Pi's location to your VPS.
 - That the Pi survives reboots, power cuts and day-long runs under systemd.
-- Real browser behaviour through the SOCKS proxy.
+- Real browser behaviour through the SOCKS proxy (HTTP proxy/system proxy was
+  verified with headless Chrome on this host; other browsers/apps and the
+  phone-node egress path remain to be checked).
 - Anything about policy compliance.
 
 ---
@@ -563,9 +669,11 @@ Task Manager on Windows). A healthy run: zero/marginal failures, flat memory.
 
 The SOCKS proxy only carries proxy-aware traffic. To prevent leaks:
 
-- **Windows:** set the browser/system proxy to `127.0.0.1:1080` and add
-  firewall rules blocking browser processes from any other egress; or use a
-  per-app firewall (e.g. Windows Firewall outbound rules for `firefox.exe`).
+- **Windows:** the client can set the per-user system proxy automatically to
+  its HTTP listener (`127.0.0.1:11091` in production) when `system_proxy` is
+  enabled; otherwise configure the browser/system proxy manually. Add a
+  per-app firewall (e.g. outbound rules for `firefox.exe`) to stop
+  non-proxy-aware leaks.
 - **macOS/Linux:** use an application-level firewall (Little Snitch, pf,
   nftables rules) allowing only `viaduct` → relay IP:7443 and blocking direct
   browser egress.

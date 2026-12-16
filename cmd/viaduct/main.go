@@ -223,7 +223,9 @@ func runInit(args []string) int {
 	fs.StringVar(&opts.RelayListen, "relay-listen", "0.0.0.0:7443", "relay mTLS listen address")
 	fs.StringVar(&opts.RelayHealthListen, "relay-health-listen", "127.0.0.1:8081", "relay health/status listen address")
 	fs.StringVar(&opts.SocksListen, "socks-listen", "127.0.0.1:1080", "client SOCKS5 listen address")
+	fs.StringVar(&opts.HTTPProxyListen, "http-proxy-listen", "", "optional client HTTP proxy listen address (empty disables)")
 	fs.StringVar(&opts.DashboardListen, "dashboard-listen", "127.0.0.1:8787", "client dashboard listen address")
+	fs.BoolVar(&opts.SystemProxy, "system-proxy", false, "automatically set the Windows per-user system proxy to the client HTTP proxy")
 	fs.StringVar(&opts.AgentStatsListen, "agent-stats-listen", "127.0.0.1:8082", "agent stats listen address")
 	fs.BoolVar(&opts.Force, "force", false, "overwrite an existing non-empty output directory")
 	if err := fs.Parse(args); err != nil {

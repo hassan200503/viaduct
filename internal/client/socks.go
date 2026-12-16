@@ -66,13 +66,7 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	t := c.currentTunnel()
-	if t == nil {
-		_ = writeSocksReply(conn, socksRepGeneralFailure)
-		c.log.Debug("SOCKS request while tunnel is down")
-		return
-	}
-	ch, err := t.open(conn, host, port)
+	stream, err := c.openStream(conn, host, port)
 	if err != nil {
 		_ = writeSocksReply(conn, socksFailureCode(err))
 		c.log.Debug("SOCKS open failed", "err", err)
@@ -80,12 +74,12 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := writeSocksReply(conn, socksRepSucceeded); err != nil {
-		ch.close()
+		stream.close()
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
 	owned = true
-	go t.pumpLocal(ch)
+	stream.pump(conn, br, nil)
 }
 
 const (

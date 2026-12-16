@@ -690,6 +690,8 @@ dl() {
 # jget <file> <field>: pull one top-level JSON string field. Enrollment
 # payloads are flat and machine-generated, so a grep/sed extractor is enough.
 jget() { grep -o "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$1" | head -1 | sed "s/^\"$2\"[[:space:]]*:[[:space:]]*\"//; s/\"\$//"; }
+# jlist <file> <field>: pull one top-level JSON string array verbatim.
+jlist() { grep -o "\"$2\"[[:space:]]*:[[:space:]]*\[[^]]*\]" "$1" | head -1 | sed "s/^\"$2\"[[:space:]]*:[[:space:]]*//"; }
 # Identity reuse: an installed node already has everything it needs to keep
 # its place in the queue. Re-running this installer must NEVER exchange the
 # link for a new node - that is how duplicate/burned nodes appeared. Only a
@@ -836,13 +838,21 @@ if [ "$HAVE_ID" = 0 ]; then
   printf '%b' "$(jget "$ENROLL_SRC" key)" > agent-key.pem
   NID=$(jget "$ENROLL_SRC" node_id); SNAME=$(jget "$ENROLL_SRC" server_name)
   TOK=$(jget "$ENROLL_SRC" token);    E2E=$(jget "$ENROLL_SRC" e2e_key)
+  CANDJSON=$(jlist "$ENROLL_SRC" relay_candidates)
 else
   NID=$(jget agent.json node_id); SNAME=$(jget agent.json server_name)
   TOK=$(jget agent.json token);    E2E=$(jget agent.json e2e_key)
+  CANDJSON=$(jlist agent.json relay_candidates)
 fi
+[ -n "$CANDJSON" ] || CANDJSON="[]"
 PURL="$BASE"
 ARELAY=""
 if [ -n "$ZROK" ] && [ -n "$DIAL" ]; then ARELAY="$DIAL"; fi
+if [ -z "$ARELAY" ]; then
+  # No zrok on this device: prefer the relay's LAN address (the primary
+  # "relay" field is often 127.0.0.1 on the relay host itself).
+  ARELAY=$(printf '%s' "$CANDJSON" | sed -n 's/^\[[[:space:]]*"\([^"]*\)".*/\1/p')
+fi
 [ -n "$ARELAY" ] || ARELAY="$RELAY_DIRECT"
 MOK=1
 for f in ca.pem agent.pem agent-key.pem; do
@@ -863,6 +873,7 @@ cat > agent.json <<EOJ
   "tls": {"ca": "ca.pem", "cert": "agent.pem", "key": "agent-key.pem"},
   "token": "$TOK",
   "e2e_key": "$E2E",
+  "relay_candidates": $CANDJSON,
   "stats_listen": "127.0.0.1:18082",
   "ping_url": "$PURL",
   "log_level": "info"
@@ -1302,7 +1313,7 @@ if exist node.json move /y node.json enrollment.json >nul 2>&1
 goto :id_ready
 :reuse_id
 echo   keeping this device's enrolled identity - certificates, node id and token.
-powershell -NoProfile -Command "$p='%DIR%\agent.json'; $c=Get-Content -Raw $p | ConvertFrom-Json; if ('%REL%' -ne '') { $c.relay='%REL%' }; if ($c.PSObject.Properties['ping_url']) { $c.ping_url='%BASE%' } else { $c | Add-Member -NotePropertyName ping_url -NotePropertyValue '%BASE%' -Force }; $c | ConvertTo-Json -Depth 8 | Set-Content -Encoding ASCII $p"
+powershell -NoProfile -Command "$p='%DIR%\agent.json'; $c=Get-Content -Raw $p | ConvertFrom-Json; if ('%REL%' -ne '') { $c.relay='%REL%' }; if ($c.PSObject.Properties['ping_url']) { $c.ping_url='%BASE%' } else { $c | Add-Member -NotePropertyName ping_url -NotePropertyValue '%BASE%' -Force }; if (Test-Path '%DIR%\enrollment.json') { $n=Get-Content -Raw '%DIR%\enrollment.json' | ConvertFrom-Json; if ($n.relay_candidates) { $c | Add-Member -NotePropertyName relay_candidates -NotePropertyValue $n.relay_candidates -Force } }; $c | ConvertTo-Json -Depth 8 | Set-Content -Encoding ASCII $p"
 if errorlevel 1 goto :fail
 :id_ready
 rem Self-update script: written line-by-line (no parenthesized block) so

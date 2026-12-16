@@ -28,7 +28,15 @@ type dashStatus struct {
 	BytesDown         uint64              `json:"bytes_down"`
 	BytesUp           uint64              `json:"bytes_up"`
 	SOCKSListen       string              `json:"socks_listen"`
+	HTTPProxyListen   string              `json:"http_proxy_listen"`
 	DashboardListen   string              `json:"dashboard_listen"`
+	SystemProxy       bool                `json:"system_proxy"`
+	SystemProxyActive bool                `json:"system_proxy_active"`
+	SystemEnvProxy    bool                `json:"system_env_proxy"`
+	SystemEnvActive   bool                `json:"system_env_proxy_active"`
+	ConnectPolicy     string              `json:"connect_policy"`
+	DirectFallbacks   int64               `json:"direct_fallbacks"`
+	DirectActive      int64               `json:"direct_active"`
 	ReconnectAttempts int64               `json:"reconnect_attempts"`
 	LastError         string              `json:"last_error"`
 	Relay             *status.RelayStatus `json:"relay"`
@@ -49,7 +57,15 @@ func (c *Client) dashboardPayload() dashStatus {
 		BytesDown:         c.bytesDown.Load(),
 		BytesUp:           c.bytesUp.Load(),
 		SOCKSListen:       c.cfg.SOCKSListen,
+		HTTPProxyListen:   c.cfg.HTTPProxyListen,
 		DashboardListen:   c.cfg.DashboardListen,
+		SystemProxy:       c.cfg.SystemProxy,
+		SystemProxyActive: c.systemProxyActive.Load(),
+		SystemEnvProxy:    c.cfg.SystemEnvProxy,
+		SystemEnvActive:   c.systemEnvProxyActive.Load(),
+		ConnectPolicy:     c.cfg.ConnectPolicy,
+		DirectFallbacks:   c.fallbackConns.Load(),
+		DirectActive:      c.fallbackActive.Load(),
 		ReconnectAttempts: c.reconnects.Load(),
 		LastError:         c.lastError(),
 		Relay:             c.relaySnapshot(),

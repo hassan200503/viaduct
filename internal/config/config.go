@@ -16,6 +16,13 @@ import (
 	"github.com/hassan200503/viaduct/internal/secure"
 )
 
+// Client connect policies.
+const (
+	ConnectPolicyTunnel         = "tunnel"
+	ConnectPolicyTunnelFallback = "tunnel_fallback"
+	ConnectPolicyDirect         = "direct"
+)
+
 // TLSFiles points at the CA and leaf certificate/key used for mTLS.
 type TLSFiles struct {
 	CA   string `json:"ca"`
@@ -25,14 +32,36 @@ type TLSFiles struct {
 
 // RelayConfig configures the relay role.
 type RelayConfig struct {
-	Role         string        `json:"role"`
-	Listen       string        `json:"listen"`
-	HealthListen string        `json:"health_listen"`
-	TLS          TLSFiles      `json:"tls"`
-	AgentToken   string        `json:"agent_token"`
-	ClientToken  string        `json:"client_token"`
-	LogLevel     string        `json:"log_level"`
-	Enroll       *EnrollConfig `json:"enroll,omitempty"`
+	Role         string            `json:"role"`
+	Listen       string            `json:"listen"`
+	HealthListen string            `json:"health_listen"`
+	TLS          TLSFiles          `json:"tls"`
+	AgentToken   string            `json:"agent_token"`
+	ClientToken  string            `json:"client_token"`
+	LogLevel     string            `json:"log_level"`
+	Enroll       *EnrollConfig     `json:"enroll,omitempty"`
+	NodeHealth   *NodeHealthConfig `json:"node_health,omitempty"`
+}
+
+// NodeHealthConfig controls relay-side node health supervision. The relay
+// watches the agent stats each node reports (including its egress probe) and
+// can move the client session to a standby node that still has internet.
+// All fields are optional; zero values take the documented defaults.
+type NodeHealthConfig struct {
+	// AutoFailover enables switching the paired client to a healthy standby
+	// when the active node's egress is down or its stats have gone stale.
+	// Defaults to true when the section is present.
+	AutoFailover *bool `json:"auto_failover,omitempty"`
+	// EgressTimeoutSeconds is how long an egress result stays believable.
+	// Defaults to 10.
+	EgressTimeoutSeconds int `json:"egress_timeout_seconds,omitempty"`
+	// StatsTimeoutSeconds is how long a node may go without stats before it
+	// is considered wedged even if the TCP session is still alive. Defaults
+	// to 30.
+	StatsTimeoutSeconds int `json:"stats_timeout_seconds,omitempty"`
+	// SwitchCooldownSeconds is the minimum gap between automatic switches.
+	// Defaults to 15.
+	SwitchCooldownSeconds int `json:"switch_cooldown_seconds,omitempty"`
 }
 
 // EnrollConfig enables the Node Wizard: one-click enrollment links for
@@ -51,6 +80,11 @@ type EnrollConfig struct {
 	BinDir     string `json:"bin_dir"`              // directory of downloadable node binaries
 	StateFile  string `json:"state_file"`           // token/node store (JSON), e.g. run/wizard/tokens.json
 	MaxNodes   int    `json:"max_nodes,omitempty"`
+	// RelayCandidates are additional relay addresses handed to every
+	// enrolled node. The relay auto-appends its private LAN addresses at
+	// enroll time so a node on the same network can reach the relay even
+	// when the public path is down. Entries must be host:port.
+	RelayCandidates []string `json:"relay_candidates,omitempty"`
 }
 
 // AgentConfig configures the agent role.
@@ -68,8 +102,16 @@ type AgentConfig struct {
 	// relay through the data path, it reports that here so the dashboard can
 	// distinguish a dark device from one that is trying and failing. Empty
 	// disables the reporting (legacy configs).
-	PingURL  string `json:"ping_url,omitempty"`
-	LogLevel string `json:"log_level"`
+	PingURL string `json:"ping_url,omitempty"`
+	// RelayCandidates are alternate relay addresses the agent tries when
+	// the primary relay address fails (e.g. the relay's LAN address when
+	// the public zrok path is down). Entries must be host:port.
+	RelayCandidates []string `json:"relay_candidates,omitempty"`
+	// EgressProbe is the set of host:port targets the agent dials directly
+	// to prove this node still has internet. Defaults to public DNS
+	// endpoints when empty.
+	EgressProbe []string `json:"egress_probe,omitempty"`
+	LogLevel    string   `json:"log_level"`
 }
 
 // ClientConfig configures the client role.
@@ -81,8 +123,22 @@ type ClientConfig struct {
 	Token           string   `json:"token"`
 	E2EKey          string   `json:"e2e_key"`
 	SOCKSListen     string   `json:"socks_listen"`
+	HTTPProxyListen string   `json:"http_proxy_listen,omitempty"`
 	DashboardListen string   `json:"dashboard_listen"`
-	LogLevel        string   `json:"log_level"`
+	SystemProxy     bool     `json:"system_proxy,omitempty"`
+	// SystemEnvProxy publishes the HTTP proxy through the user's environment
+	// (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) so command-line package managers
+	// that ignore the Windows Internet Settings proxy still traverse the
+	// nodes. It is restored on shutdown like system_proxy.
+	SystemEnvProxy bool `json:"system_env_proxy,omitempty"`
+	// ConnectPolicy picks the data path for proxied connections:
+	//   tunnel          - only the node tunnel (legacy)
+	//   tunnel_fallback - try the tunnel, fall back to a direct connection
+	//                     when the tunnel is down or cannot open a stream
+	//   direct          - only direct connections
+	// Defaults to tunnel_fallback.
+	ConnectPolicy string `json:"connect_policy,omitempty"`
+	LogLevel      string `json:"log_level"`
 }
 
 // LoadRelay reads, validates and resolves a relay configuration.
@@ -119,7 +175,60 @@ func LoadRelay(path string) (*RelayConfig, error) {
 		}
 		resolveEnrollPaths(path, c.Enroll)
 	}
+	if c.NodeHealth != nil {
+		if err := validateNodeHealth(c.NodeHealth); err != nil {
+			return nil, err
+		}
+	}
 	return &c, nil
+}
+
+func validateNodeHealth(n *NodeHealthConfig) error {
+	for _, f := range []struct {
+		name string
+		val  int
+	}{
+		{"node_health.egress_timeout_seconds", n.EgressTimeoutSeconds},
+		{"node_health.stats_timeout_seconds", n.StatsTimeoutSeconds},
+		{"node_health.switch_cooldown_seconds", n.SwitchCooldownSeconds},
+	} {
+		if f.val < 0 {
+			return fmt.Errorf("config: %s must be >= 0", f.name)
+		}
+	}
+	return nil
+}
+
+// AutoFailoverEnabled reports whether relay-side node health supervision is
+// on. It defaults to true: a relay that receives egress stats should act on
+// them unless the operator explicitly opts out.
+func (c *RelayConfig) AutoFailoverEnabled() bool {
+	return c.NodeHealth == nil || c.NodeHealth.AutoFailover == nil || *c.NodeHealth.AutoFailover
+}
+
+// EgressTimeout returns the configured egress freshness window, or 0 when
+// unset so the relay can apply its own default.
+func (c *RelayConfig) EgressTimeout() int {
+	if c.NodeHealth == nil {
+		return 0
+	}
+	return c.NodeHealth.EgressTimeoutSeconds
+}
+
+// StatsTimeout returns the configured stats freshness window, or 0 when unset.
+func (c *RelayConfig) StatsTimeout() int {
+	if c.NodeHealth == nil {
+		return 0
+	}
+	return c.NodeHealth.StatsTimeoutSeconds
+}
+
+// SwitchCooldown returns the configured minimum gap between switches, or 0.
+func (c *RelayConfig) SwitchCooldown() int {
+	if c.NodeHealth == nil {
+		return 0
+	}
+	return c.NodeHealth.SwitchCooldownSeconds
 }
 
 // resolveEnrollPaths makes enroll file paths relative to the config file's
@@ -191,6 +300,9 @@ func validateEnroll(e *EnrollConfig) error {
 	if e.BinDir == "" {
 		e.BinDir = filepath.Join(filepath.Dir(e.StateFile), "bin")
 	}
+	if err := validateHostPortList("enroll.relay_candidates", e.RelayCandidates); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -233,8 +345,26 @@ func LoadAgent(path string) (*AgentConfig, error) {
 			return nil, fmt.Errorf("config: dns_server %q: must be host:port", c.DNSServer)
 		}
 	}
+	if err := validateHostPortList("relay_candidates", c.RelayCandidates); err != nil {
+		return nil, err
+	}
+	if err := validateHostPortList("egress_probe", c.EgressProbe); err != nil {
+		return nil, err
+	}
+	if len(c.EgressProbe) == 0 {
+		c.EgressProbe = append([]string(nil), DefaultEgressProbe...)
+	}
 	c.LogLevel = normalizeLogLevel(c.LogLevel)
 	return &c, nil
+}
+
+// DefaultEgressProbe is the small set of direct targets the agent dials to
+// decide whether this node still has internet. Multiple independent
+// providers keep a single outage or filter from producing false negatives.
+var DefaultEgressProbe = []string{
+	"1.1.1.1:443",
+	"8.8.8.8:53",
+	"9.9.9.9:443",
 }
 
 // LoadClient reads, validates and resolves a client configuration.
@@ -277,8 +407,65 @@ func LoadClient(path string) (*ClientConfig, error) {
 	if err := validateListen("dashboard_listen", c.DashboardListen); err != nil {
 		return nil, err
 	}
+	if c.HTTPProxyListen != "" {
+		if err := validateListen("http_proxy_listen", c.HTTPProxyListen); err != nil {
+			return nil, err
+		}
+	}
+	if c.SystemProxy {
+		if c.HTTPProxyListen == "" {
+			return nil, errors.New("config: http_proxy_listen is required when system_proxy is enabled")
+		}
+		if err := requireLoopback("http_proxy_listen", c.HTTPProxyListen); err != nil {
+			return nil, err
+		}
+	}
+	if c.SystemEnvProxy {
+		if c.HTTPProxyListen == "" {
+			return nil, errors.New("config: http_proxy_listen is required when system_env_proxy is enabled")
+		}
+		if err := requireLoopback("http_proxy_listen", c.HTTPProxyListen); err != nil {
+			return nil, err
+		}
+	}
+	switch c.ConnectPolicy {
+	case "":
+		c.ConnectPolicy = ConnectPolicyTunnelFallback
+	case ConnectPolicyTunnel, ConnectPolicyTunnelFallback, ConnectPolicyDirect:
+	default:
+		return nil, fmt.Errorf("config: connect_policy %q: must be %q, %q or %q", c.ConnectPolicy,
+			ConnectPolicyTunnel, ConnectPolicyTunnelFallback, ConnectPolicyDirect)
+	}
 	c.LogLevel = normalizeLogLevel(c.LogLevel)
 	return &c, nil
+}
+
+// TunnelEnabled reports whether proxied connections may use the node tunnel.
+func (c *ClientConfig) TunnelEnabled() bool {
+	return c.ConnectPolicy != ConnectPolicyDirect
+}
+
+// DirectEnabled reports whether proxied connections may use a direct path.
+func (c *ClientConfig) DirectEnabled() bool {
+	return c.ConnectPolicy != ConnectPolicyTunnel
+}
+
+func requireLoopback(field, addr string) error {
+	host, _, _ := net.SplitHostPort(addr)
+	ip := net.ParseIP(host)
+	if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+		return fmt.Errorf("config: %s must bind to a loopback address", field)
+	}
+	return nil
+}
+
+func validateHostPortList(field string, addrs []string) error {
+	for _, a := range addrs {
+		if _, _, err := net.SplitHostPort(a); err != nil {
+			return fmt.Errorf("config: %s %q: must be host:port", field, a)
+		}
+	}
+	return nil
 }
 
 // AgentTokenBytes decodes the relay's agent token.

@@ -41,6 +41,19 @@ const (
 	heartbeat      = 20
 	statusInterval = 2 * time.Second
 	maxPending     = 16
+
+	defaultEgressTimeout  = 10 * time.Second
+	defaultStatsTimeout   = 30 * time.Second
+	defaultSwitchCooldown = 15 * time.Second
+)
+
+// Tuning knobs as vars so tests can run the supervisor fast; production keeps
+// the defaults: supervise every 2s and require a down verdict to persist 6s
+// (the agent probes every 5s, so that means a second probe confirmed it
+// instead of one transient dial failure).
+var (
+	healthInterval  = 2 * time.Second
+	failoverConfirm = 6 * time.Second
 )
 
 var errRejected = errors.New("relay: connection rejected")
@@ -96,6 +109,10 @@ type Server struct {
 	presencePath string
 	persistKick  chan struct{}
 	statusKick   chan struct{}
+	// lastAutoSwitch is when automatic failover last moved the active slot
+	// (guarded by mu). It enforces the switch cooldown so a flapping node
+	// cannot thrash the client between standbys.
+	lastAutoSwitch time.Time
 
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -119,6 +136,70 @@ type peer struct {
 	ready  atomic.Bool
 	sendMu sync.Mutex
 	closed sync.Once
+
+	// health is the node's own last self-report, recorded from every
+	// AGENT_STATS frame (active and standby alike). It lets the relay see a
+	// node whose tunnel is up but whose internet is not.
+	healthMu sync.Mutex
+	health   peerHealth
+}
+
+// peerHealth is the last health self-report from one agent. Zero statsAt
+// means the peer has never sent stats (legacy agents send them too, so this
+// is only a short window right after connecting).
+type peerHealth struct {
+	statsAt     time.Time
+	egressOK    int8 // -1 unknown, 0 down, 1 up
+	egressAt    time.Time
+	egressAtSet time.Time
+	egressErr   string
+	downSince   time.Time
+}
+
+// recordStats merges one AGENT_STATS frame into the peer's health. The
+// egress fields are optional: a legacy agent leaves the verdict unknown and
+// the relay never fails over on egress alone for it.
+func (p *peer) recordStats(st status.AgentStats, now time.Time) {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	p.health.statsAt = now
+	if st.EgressOK == nil {
+		return
+	}
+	if st.EgressCheckedAt != nil {
+		p.health.egressAt = *st.EgressCheckedAt
+	}
+	p.health.egressAtSet = now
+	p.health.egressErr = st.EgressError
+	if *st.EgressOK {
+		p.health.egressOK = 1
+		p.health.downSince = time.Time{}
+		return
+	}
+	if p.health.egressOK != 0 {
+		p.health.downSince = now
+	}
+	p.health.egressOK = 0
+}
+
+// healthSnapshot returns a consistent copy of the peer's health.
+func (p *peer) healthSnapshot() peerHealth {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	return p.health
+}
+
+func (h peerHealth) statsFresh(now time.Time, max time.Duration) bool {
+	return !h.statsAt.IsZero() && now.Sub(h.statsAt) <= max
+}
+
+// egressFresh reports the current egress verdict when it is fresh enough to
+// act on. A stale verdict (probes stopped) is treated as unknown.
+func (h peerHealth) egressFresh(now time.Time, max time.Duration) (known, up bool) {
+	if h.egressOK < 0 || h.egressAtSet.IsZero() || now.Sub(h.egressAtSet) > max {
+		return false, false
+	}
+	return true, h.egressOK == 1
 }
 
 // New validates configuration material and prepares the relay.
@@ -162,18 +243,19 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 			s.loadPresence()
 		}
 		svc, err := enroll.New(enroll.EnrollOptions{
-			BaseURL:    cfg.Enroll.BaseURL,
-			RelayAddr:  cfg.Enroll.RelayAddr,
-			ServerName: cfg.Enroll.ServerName,
-			CACertPath: cfg.Enroll.CACert,
-			CAKeyPath:  cfg.Enroll.CAKey,
-			E2EKey:     cfg.Enroll.E2EKey,
-			StateFile:  cfg.Enroll.StateFile,
-			MaxNodes:   cfg.Enroll.MaxNodes,
-			Heartbeat:  heartbeat,
-			ZrokShare:  cfg.Enroll.ZrokShare,
-			ZrokDial:   cfg.Enroll.ZrokDial,
-			ZrokToken:  cfg.Enroll.ZrokToken,
+			BaseURL:         cfg.Enroll.BaseURL,
+			RelayAddr:       cfg.Enroll.RelayAddr,
+			ServerName:      cfg.Enroll.ServerName,
+			CACertPath:      cfg.Enroll.CACert,
+			CAKeyPath:       cfg.Enroll.CAKey,
+			E2EKey:          cfg.Enroll.E2EKey,
+			StateFile:       cfg.Enroll.StateFile,
+			MaxNodes:        cfg.Enroll.MaxNodes,
+			Heartbeat:       heartbeat,
+			ZrokShare:       cfg.Enroll.ZrokShare,
+			ZrokDial:        cfg.Enroll.ZrokDial,
+			ZrokToken:       cfg.Enroll.ZrokToken,
+			RelayCandidates: cfg.Enroll.RelayCandidates,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("relay: enroll service: %w", err)
@@ -219,6 +301,8 @@ func (s *Server) Run(ctx context.Context) error {
 	defer cancelRun()
 	statusDone := make(chan struct{})
 	go s.statusLoop(runCtx, statusDone)
+	healthDone := make(chan struct{})
+	go s.healthLoop(runCtx, healthDone)
 	presenceStop := make(chan struct{})
 	presenceDone := make(chan struct{})
 	go s.presenceLoop(presenceStop, presenceDone)
@@ -280,6 +364,7 @@ acceptLoop:
 	shutdown()
 	s.wg.Wait()
 	<-statusDone
+	<-healthDone
 	// Flush diagnostics only after every peer handler has recorded its
 	// final drop, so the last-seen timestamps of a relay shutdown survive.
 	close(presenceStop)
@@ -322,6 +407,132 @@ func (s *Server) statusLoop(ctx context.Context, done chan<- struct{}) {
 			push()
 		}
 	}
+}
+
+// healthLoop supervises the active node. A node can hold the active slot
+// while its own internet is gone (the relay's TCP session survives a WAN
+// outage as long as the node's local access leg is up). When that happens the
+// client is moved to a standby that still reports egress, which is what makes
+// "the PC stays online while any node has internet" true without an operator.
+func (s *Server) healthLoop(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(healthInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.autoFailover(time.Now())
+		}
+	}
+}
+
+func (s *Server) autoFailover(now time.Time) {
+	if !s.cfg.AutoFailoverEnabled() {
+		return
+	}
+	egressTimeout := durationOr(s.cfg.EgressTimeout(), defaultEgressTimeout)
+	statsTimeout := durationOr(s.cfg.StatsTimeout(), defaultStatsTimeout)
+	cooldown := durationOr(s.cfg.SwitchCooldown(), defaultSwitchCooldown)
+
+	s.mu.Lock()
+	active := s.agent
+	standbys := append([]*peer(nil), s.standbys...)
+	lastSwitch := s.lastAutoSwitch
+	s.mu.Unlock()
+
+	if active == nil || active.nodeID == "" || len(standbys) == 0 {
+		return
+	}
+	if !lastSwitch.IsZero() && now.Sub(lastSwitch) < cooldown {
+		return
+	}
+
+	ah := active.healthSnapshot()
+	statsStale := !ah.statsFresh(now, statsTimeout)
+	egressKnown, egressUp := ah.egressFresh(now, egressTimeout)
+	egressDown := egressKnown && !egressUp && !ah.downSince.IsZero() &&
+		now.Sub(ah.downSince) >= failoverConfirm
+	if !statsStale && !egressDown {
+		return
+	}
+
+	// Rank candidates: fresh stats + fresh egress-up is best; fresh stats
+	// with no verdict is a gamble worth taking only because the active node
+	// is already known bad; a known-down standby is never selected.
+	var chosen *peer
+	bestScore := -1
+	for _, sp := range standbys {
+		h := sp.healthSnapshot()
+		if !h.statsFresh(now, statsTimeout) {
+			continue
+		}
+		known, up := h.egressFresh(now, egressTimeout)
+		score := 1
+		if known {
+			if !up {
+				continue
+			}
+			score = 2
+		}
+		if score > bestScore {
+			chosen, bestScore = sp, score
+		}
+	}
+	if chosen == nil {
+		s.log.Warn("active node unhealthy but no usable standby",
+			"active", active.nodeID, "stats_stale", statsStale, "egress_down", egressDown)
+		return
+	}
+
+	s.mu.Lock()
+	if s.agent != active {
+		// An operator (or a reconnect) changed the slot while we evaluated.
+		s.mu.Unlock()
+		return
+	}
+	removed := false
+	for i, sp := range s.standbys {
+		if sp == chosen {
+			s.standbys = append(s.standbys[:i], s.standbys[i+1:]...)
+			removed = true
+			break
+		}
+	}
+	if !removed {
+		s.mu.Unlock()
+		return
+	}
+	s.agent = chosen
+	s.agentStats = nil
+	s.lastAutoSwitch = now
+	client := s.client
+	s.mu.Unlock()
+
+	reason := "egress down"
+	if statsStale {
+		reason = "stats stale"
+	}
+	s.log.Warn("automatic node failover", "from", active.nodeID, "to", chosen.nodeID, "reason", reason)
+	s.kickStatus()
+	s.kickPresence()
+	// Closing the old node makes its supervisor reconnect it into the
+	// standby queue, so it can take the active slot back once healthy.
+	active.close()
+	if client != nil && client.ready.Load() {
+		if err := client.sendJSON(proto.TPeerLost, proto.PeerLost{Role: "agent"}); err != nil {
+			client.close()
+		}
+	}
+	s.repairPairing()
+}
+
+func durationOr(seconds int, fallback time.Duration) time.Duration {
+	if seconds <= 0 {
+		return fallback
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // kickStatus requests an immediate STATUS frame for the connected client.
@@ -802,6 +1013,7 @@ func (s *Server) forceSwitch(target string) (newActive, code, message string) {
 	}
 	s.agent = chosen
 	s.agentStats = nil
+	s.lastAutoSwitch = time.Now()
 	client := s.client
 	s.mu.Unlock()
 	s.kickStatus()
@@ -859,6 +1071,9 @@ func (s *Server) handle(p *peer, f proto.Frame) error {
 		if err := proto.Unmarshal(f.Payload, &st); err != nil {
 			return err
 		}
+		// Record health for every agent, not just the active one: standbys
+		// are exactly the failover candidates the relay needs to rank.
+		p.recordStats(st, time.Now())
 		s.mu.Lock()
 		if s.agent == p { // only the active node's stats represent the tunnel
 			s.agentStats = &st
@@ -1140,6 +1355,23 @@ func (s *Server) nodeState(p *peer, state string, pos int, since *time.Time) sta
 		ns.PublicIP = p.info.PublicIP
 		if ns.PublicIP != "" {
 			ns.Location = s.geoCache[ns.PublicIP]
+		}
+	}
+	if p.role == "agent" {
+		h := p.healthSnapshot()
+		if !h.statsAt.IsZero() {
+			at := h.statsAt
+			ns.LastStats = &at
+		}
+		if h.egressOK >= 0 && !h.egressAtSet.IsZero() {
+			ok := h.egressOK == 1
+			at := h.egressAt
+			if at.IsZero() {
+				at = h.egressAtSet
+			}
+			ns.EgressOK = &ok
+			ns.EgressCheckedAt = &at
+			ns.EgressError = h.egressErr
 		}
 	}
 	return ns

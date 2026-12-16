@@ -35,7 +35,14 @@ type AgentStats struct {
 	UptimeSeconds  int64        `json:"uptime_seconds"`
 	Version        string       `json:"version"`
 	Runtime        RuntimeStats `json:"runtime"`
-	At             time.Time    `json:"at"`
+	// EgressOK is the result of the agent's most recent direct-internet
+	// probe (dialing a public target without the tunnel). Nil means the
+	// agent does not probe (legacy build): the relay then never fails over
+	// on egress alone.
+	EgressOK        *bool      `json:"egress_ok,omitempty"`
+	EgressCheckedAt *time.Time `json:"egress_checked_at,omitempty"`
+	EgressError     string     `json:"egress_error,omitempty"`
+	At              time.Time  `json:"at"`
 }
 
 // NodeState describes one enrolled node in the relay's queue.
@@ -68,6 +75,14 @@ type NodeState struct {
 	// distinguish a dark device from one that is trying and failing.
 	LastAttempt *time.Time `json:"last_attempt,omitempty"`
 	LastError   string     `json:"last_error,omitempty"`
+	// EgressOK/EgressCheckedAt/EgressError mirror the active or last-known
+	// self-report from this node: whether its own internet works even while
+	// the data path is degraded. LastStats is when the relay last heard any
+	// stats from it (freshness is also used by automatic failover).
+	EgressOK        *bool      `json:"egress_ok,omitempty"`
+	EgressCheckedAt *time.Time `json:"egress_checked_at,omitempty"`
+	EgressError     string     `json:"egress_error,omitempty"`
+	LastStats       *time.Time `json:"last_stats,omitempty"`
 }
 
 // RelayStatus is the relay's view of the world. It is safe to expose on the

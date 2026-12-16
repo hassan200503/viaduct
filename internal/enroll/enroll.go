@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -79,13 +81,18 @@ type NodeConfig struct {
 	// PingURL is the public wizard base: when the data path is down the
 	// agent reports diagnostics to <ping_url>/node-ping so the owner's
 	// dashboard can tell a dark device from one that is trying and failing.
-	PingURL   string `json:"ping_url,omitempty"`
-	CA        string `json:"ca"`
-	Cert      string `json:"cert"`
-	Key       string `json:"key"`
-	Token     string `json:"token"`
-	E2EKey    string `json:"e2e_key"`
-	Heartbeat int    `json:"heartbeat_seconds,omitempty"`
+	PingURL string `json:"ping_url,omitempty"`
+	// RelayCandidates are alternate relay addresses the agent tries when the
+	// primary (zrok access) leg fails. The relay fills these with its private
+	// LAN addresses at enrollment time, so a phone node on the same Wi-Fi can
+	// keep the home PC online even when the public path is down.
+	RelayCandidates []string `json:"relay_candidates,omitempty"`
+	CA              string   `json:"ca"`
+	Cert            string   `json:"cert"`
+	Key             string   `json:"key"`
+	Token           string   `json:"token"`
+	E2EKey          string   `json:"e2e_key"`
+	Heartbeat       int      `json:"heartbeat_seconds,omitempty"`
 }
 
 type store struct {
@@ -118,7 +125,10 @@ type EnrollOptions struct {
 	E2EKey     string
 	StateFile  string
 	MaxNodes   int
-	Heartbeat  int
+	// RelayCandidates are operator-supplied alternates for enrolled nodes;
+	// private LAN addresses of the relay host are appended automatically.
+	RelayCandidates []string
+	Heartbeat       int
 }
 
 // New loads (or creates) the persistent store and prepares the service.
@@ -527,18 +537,61 @@ func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
 		return nil, fmt.Errorf("enroll: leaf cert: %w", err)
 	}
 	return &NodeConfig{
-		NodeID:     node.ID,
-		Relay:      s.cfg.RelayAddr,
-		ZrokShare:  s.cfg.ZrokShare,
-		Dial:       s.cfg.ZrokDial,
-		ServerName: s.cfg.ServerName,
-		CA:         string(s.ca.CertPEM),
-		Cert:       string(leaf.CertPEM),
-		Key:        string(leaf.KeyPEM),
-		Token:      node.Token,
-		E2EKey:     s.cfg.E2EKey,
-		Heartbeat:  s.cfg.Heartbeat,
+		NodeID:          node.ID,
+		Relay:           s.cfg.RelayAddr,
+		ZrokShare:       s.cfg.ZrokShare,
+		Dial:            s.cfg.ZrokDial,
+		ServerName:      s.cfg.ServerName,
+		RelayCandidates: s.relayCandidates(),
+		CA:              string(s.ca.CertPEM),
+		Cert:            string(leaf.CertPEM),
+		Key:             string(leaf.KeyPEM),
+		Token:           node.Token,
+		E2EKey:          s.cfg.E2EKey,
+		Heartbeat:       s.cfg.Heartbeat,
 	}, nil
+}
+
+// relayCandidates returns the operator-supplied alternates followed by the
+// relay host's private LAN addresses on the relay's data port. Nodes on the
+// same network can then reach the relay even when the public path (zrok) is
+// down. Addresses are advisory: unreachable candidates only cost one short
+// dial attempt each.
+func (s *Service) relayCandidates() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" || seen[addr] {
+			return
+		}
+		seen[addr] = true
+		out = append(out, addr)
+	}
+	for _, addr := range s.cfg.RelayCandidates {
+		add(addr)
+	}
+	_, port, err := net.SplitHostPort(s.cfg.RelayAddr)
+	if err != nil {
+		return out
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return out
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		// IPv4 only: a dead candidate costs one 6s dial on every reconnect,
+		// and a typical dual-stack LAN already has a usable IPv4 address.
+		if !ok || ipn.IP.To4() == nil || ipn.IP.IsLoopback() || !ipn.IP.IsPrivate() {
+			continue
+		}
+		add(net.JoinHostPort(ipn.IP.String(), port))
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
 }
 
 func newNodeToken() (string, error) {

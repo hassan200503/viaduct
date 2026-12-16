@@ -122,4 +122,33 @@ func TestRunValidation(t *testing.T) {
 	if err := Run(Options{Out: t.TempDir(), RelayHost: "relay.test", SocksListen: "nope"}); err == nil {
 		t.Fatal("invalid listen address should fail")
 	}
+	if err := Run(Options{Out: t.TempDir(), RelayHost: "relay.test", HTTPProxyListen: "nope"}); err == nil {
+		t.Fatal("invalid HTTP proxy listen address should fail")
+	}
+	if err := Run(Options{Out: t.TempDir(), RelayHost: "relay.test", SystemProxy: true}); err == nil {
+		t.Fatal("system proxy without HTTP proxy listen should fail")
+	}
+	if err := Run(Options{Out: t.TempDir(), RelayHost: "relay.test", HTTPProxyListen: "0.0.0.0:1081", SystemProxy: true}); err == nil {
+		t.Fatal("system proxy with non-loopback HTTP proxy should fail")
+	}
+}
+
+func TestRunHTTPProxyOptions(t *testing.T) {
+	out := t.TempDir()
+	opts := Options{
+		Out:             out,
+		RelayHost:       "relay.test",
+		HTTPProxyListen: "127.0.0.1:11091",
+		SystemProxy:     true,
+	}
+	if err := Run(opts); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadClient(filepath.Join(out, "client.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTPProxyListen != "127.0.0.1:11091" || !cfg.SystemProxy {
+		t.Fatalf("client HTTP proxy settings = %q / %v", cfg.HTTPProxyListen, cfg.SystemProxy)
+	}
 }

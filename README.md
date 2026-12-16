@@ -63,6 +63,19 @@ explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
 
 - SOCKS5 proxy on the client (loopback by default) with TCP `CONNECT`,
   IPv4, IPv6 and domain targets; domain names are resolved at the egress.
+- Optional HTTP proxy on the client (loopback, `CONNECT` plus plain HTTP) and
+  automatic Windows per-user system proxy; no administrator rights needed.
+  This covers browsers and other proxy-aware apps, not raw-socket traffic.
+  `system_env_proxy` additionally publishes `HTTP_PROXY`/`HTTPS_PROXY` for new
+  command-line programs.
+- **Direct fallback** (`connect_policy: tunnel_fallback`, the default): if the
+  node path cannot open a stream, the client dials the target with its own
+  internet so a node-side outage does not take the PC offline. `tunnel` and
+  `direct` force one path.
+- **Relay-side node health supervision:** agents probe direct internet every
+  5s and report it with their stats. If the active node loses internet (or its
+  stats stop), the relay moves the client to a standby that still reports
+  internet within seconds; it never promotes a node known to be offline.
 - Multiplexed channels over one TLS connection; per-channel framing with
   strict bounds (`internal/proto`).
 - End-to-end AES-256-GCM between client and agent with sequence numbers; the
@@ -76,6 +89,12 @@ explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
 - Only the queue head is active; standbys wait in FIFO order and the next one
   is promoted the moment the active node disconnects. Connected clients
   re-pair automatically.
+- The relay also supervises node health: an active node that loses internet
+  (or stops sending stats) is replaced automatically by a standby that still
+  has internet.
+- Enrolled nodes receive the relay's private LAN addresses as
+  `relay_candidates`, so a node on the same network can reconnect over the
+  LAN when the public zrok path is down.
 - One-click node switching from the dashboard (promote any online node).
 - Per-node revocation; revoking a shared wizard link revokes every node it
   enrolled.
@@ -124,8 +143,9 @@ explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
   certificates, tokens and the E2E key locally, writes them with restrictive
   permissions, and they are excluded from version control. Enrollment tokens
   are bearer secrets — treat wizard links like passwords.
-- **Loopback defaults.** SOCKS5 and dashboard bind to `127.0.0.1`; neither is
-  ever exposed to the network by configuration accident.
+- **Loopback defaults.** SOCKS5, the optional HTTP proxy and the dashboard
+  bind to `127.0.0.1` by default. Keep them there; they have no authentication
+  layer of their own.
 
 Full protocol, threat discussion and failure-mode table:
 [`docs/architecture.md`](docs/architecture.md).
@@ -137,8 +157,9 @@ Full protocol, threat discussion and failure-mode table:
 One command brings up the complete system on a Windows laptop with zero paid
 infrastructure: the relay, a zrok public share serving the wizard over the
 internet, the reserved zrok private share that nodes dial account-free, your
-client with SOCKS5 + dashboard, and your first minted wizard links. It is
-idempotent and safe to re-run.
+client with SOCKS5 + HTTP proxy + dashboard, and your first minted wizard
+links. On Windows the HTTP proxy is also installed as the per-user system
+proxy automatically. It is idempotent and safe to re-run.
 
 ```powershell
 git clone https://github.com/hassan200503/viaduct.git
@@ -151,6 +172,8 @@ You get:
 | Endpoint | Where |
 | --- | --- |
 | SOCKS5 proxy | `127.0.0.1:11090` |
+| HTTP proxy | `127.0.0.1:11091` |
+| Windows system proxy | set automatically while the client runs |
 | Dashboard | `http://127.0.0.1:18799` |
 | Wizard + public queue | printed by the script (a `*.shares.zrok.io` HTTPS URL) |
 
@@ -164,7 +187,9 @@ and send to a friend.
 
 Point any browser or application at the SOCKS5 listener ("SOCKS5 with remote
 DNS", e.g. `curl --socks5-hostname 127.0.0.1:11090`), and send the wizard URL
-to anyone whose network you want to borrow.
+to anyone whose network you want to borrow. On Windows, browsers and other
+system-proxy-aware apps use `127.0.0.1:11091` automatically; apps that ignore
+the system proxy are not redirected.
 
 Deploying the relay on a real VPS instead of zrok is the same binary with a
 `relay.json`; see [`RUNBOOK.md`](RUNBOOK.md) for both paths.
@@ -295,7 +320,7 @@ cmd/viaduct-origin/    deterministic HTTP origin for verification
 cmd/viaduct-wan/       userspace WAN impairment proxy (test-only)
 cmd/viaduct-shelf/     utility commands
 internal/agent/        egress node: dials relay, opens target connections
-internal/client/       SOCKS5 listener, dashboard, switch requests
+internal/client/       SOCKS5/HTTP proxy listeners, dashboard, system proxy
 internal/relay/        pairing, node queue, promotion, enrollment server
 internal/enroll/       wizard-link minting, shared links, per-node revocation
 internal/nodewizard/   one-click wizard page (platform detection, installers)
@@ -320,6 +345,22 @@ docs/                  architecture, research decisions, virtual-hardware design
 
 - **TCP only.** SOCKS5 `UDP ASSOCIATE` and `BIND` are rejected; there is no
   UDP inside the tunnel. Domain names are resolved at the egress.
+- **Automatic system proxy is Windows-only and proxy-aware-only.** It updates
+  the per-user WinINET/Internet Settings proxy while the client runs and
+  restores the previous settings on clean shutdown; `system_env_proxy` does
+  the same for `HTTP_PROXY`/`HTTPS_PROXY` inherited by newly started
+  programs. Apps that ignore both (many games, raw sockets, some updaters)
+  still use the local underlay.
+- **Failover needs one honest path.** Automatic relay-side failover moves the
+  client to another node that has internet, but the PC must still be able to
+  reach that node's relay: over its own internet (normal case) or over the LAN
+  when the PC's WAN is down and an enrolled node is on the same network. A PC
+  with no network path at all cannot be kept online; the LAN candidates make
+  the same-LAN case work (relay bound to the LAN, firewall port 7443 open).
+- **Throughput follows the path.** The zrok overlay adds a round trip between
+  relay and node and measured far below direct in production (1 MB: ~0.25 Mbps
+  tunnel vs ~5 Mbps direct). Direct fallback and LAN candidates avoid it when
+  available, but Viaduct is not a bandwidth accelerator.
 - **Single user, single relay, one active node.** The standby pool exists for
   availability, not for bandwidth aggregation.
 - **Streams are not resumed** across a relay/agent restart: the tunnel
@@ -329,7 +370,8 @@ docs/                  architecture, research decisions, virtual-hardware design
 - **The relay sees metadata** (timing, sizes, channel counts) and can deny
   service. It cannot decrypt payloads. There is no traffic obfuscation or DPI
   evasion — this is a personal tunnel, not a censorship-resistance tool.
-- **Dashboard and SOCKS5 are loopback-only** by design. Do not expose them.
+- **Dashboard, SOCKS5 and the HTTP proxy are loopback-only** by design. Do
+  not expose them.
 - **Physical claims are bounded.** Real campus Wi-Fi behaviour, a physical
   Raspberry Pi, real VPS throughput and (until the current run completes) the
   24-hour soak on the production path are validated by emulation or pending,
