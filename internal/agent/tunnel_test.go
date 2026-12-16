@@ -224,3 +224,68 @@ func TestTunnelFailAllClosesChannels(t *testing.T) {
 		t.Fatal("target connection still open")
 	}
 }
+
+func TestTunnelSlowTargetDoesNotStallReader(t *testing.T) {
+	tt, a, fl := testTunnel(t)
+	init, sid := sessionInitFrame(t)
+	if err := tt.handle(init); err != nil {
+		t.Fatalf("SESSION_INIT: %v", err)
+	}
+	id, err := base64.RawURLEncoding.DecodeString(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSess, err := secure.NewSession(a.e2eKey, id, "client")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target, app := net.Pipe()
+	defer app.Close()
+	c := newChannel(9, tt, tt.session.Load())
+	if !c.setConn(target) {
+		t.Fatal("setConn failed")
+	}
+	tt.chMu.Lock()
+	tt.channels[c.id] = c
+	tt.chMu.Unlock()
+	a.activeChans.Add(1)
+	go tt.writeTarget(c)
+	t.Cleanup(c.close)
+
+	frames := make([]proto.Frame, 3)
+	for i := range frames {
+		frames[i], err = clientSess.SealFrame(proto.TData, c.id, []byte("blocked"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		for _, f := range frames {
+			if err := tt.handle(f); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- tt.handle(proto.Frame{Version: proto.Version, Type: proto.TPing})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("handle: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tunnel reader stalled behind a slow target write")
+	}
+	pong := false
+	for _, f := range fl.snapshot() {
+		if f.Type == proto.TPong {
+			pong = true
+		}
+	}
+	if !pong {
+		t.Fatal("no PONG after slow target write")
+	}
+}

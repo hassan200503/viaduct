@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	dialTimeout  = 10 * time.Second
-	writeTimeout = 30 * time.Second
-	maxChannels  = 1024
+	dialTimeout    = 10 * time.Second
+	writeTimeout   = 30 * time.Second
+	maxChannels    = 1024
+	chanQueueDepth = 16
 )
 
 var errSessionChanged = errors.New("agent: session changed")
@@ -265,7 +266,7 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 		t.chMu.Unlock()
 		return t.openError(ch, "too_many_channels", "channel limit reached")
 	}
-	c := &channel{id: ch, t: t, session: sess}
+	c := newChannel(ch, t, sess)
 	t.channels[ch] = c
 	t.a.activeChans.Add(1)
 	t.chMu.Unlock()
@@ -308,7 +309,30 @@ func (t *tunnel) dialChannel(c *channel, host string, port int) {
 		c.close()
 		return
 	}
+	go t.writeTarget(c)
 	go t.readTarget(c)
+}
+
+func (t *tunnel) writeTarget(c *channel) {
+	for {
+		select {
+		case <-c.done:
+			return
+		case req := <-c.out:
+			if req.closeWrite {
+				if c.markWriteClosed() {
+					c.close()
+				}
+				continue
+			}
+			if err := c.write(req.data); err != nil {
+				_ = t.sendEncrypted(proto.TClose, c.id, nil, c.session)
+				c.close()
+				return
+			}
+			t.a.bytesOut.Add(uint64(len(req.data)))
+		}
+	}
 }
 
 func (t *tunnel) readTarget(c *channel) {
@@ -344,12 +368,12 @@ func (t *tunnel) onData(ch uint32, pt []byte) error {
 	if c == nil {
 		return nil
 	}
-	if err := c.write(pt); err != nil {
-		_ = t.sendEncrypted(proto.TClose, ch, nil, c.session)
+	if !c.enqueue(writeReq{data: pt}) {
+		go func() {
+			_ = t.sendEncrypted(proto.TClose, ch, nil, c.session)
+		}()
 		c.close()
-		return nil
 	}
-	t.a.bytesOut.Add(uint64(len(pt)))
 	return nil
 }
 
@@ -361,7 +385,7 @@ func (t *tunnel) onClose(ch uint32, pt []byte) error {
 	if c == nil {
 		return nil
 	}
-	if c.markWriteClosed() {
+	if !c.enqueue(writeReq{closeWrite: true}) {
 		c.close()
 	}
 	return nil
@@ -457,11 +481,48 @@ type channel struct {
 	t       *tunnel
 	session *secure.Session
 
+	out  chan writeReq
+	done chan struct{}
+
 	mu        sync.Mutex
 	conn      net.Conn
 	closed    bool
 	writeDone bool
 	readDone  bool
+}
+
+type writeReq struct {
+	data       []byte
+	closeWrite bool
+}
+
+func newChannel(id uint32, t *tunnel, sess *secure.Session) *channel {
+	return &channel{
+		id:      id,
+		t:       t,
+		session: sess,
+		out:     make(chan writeReq, chanQueueDepth),
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *channel) enqueue(req writeReq) bool {
+	if c.out == nil || c.done == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	select {
+	case c.out <- req:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
 }
 
 func (c *channel) setConn(conn net.Conn) bool {
@@ -534,6 +595,9 @@ func (c *channel) close() {
 	c.closed = true
 	conn := c.conn
 	c.mu.Unlock()
+	if c.done != nil {
+		close(c.done)
+	}
 	if conn != nil {
 		_ = conn.Close()
 	}

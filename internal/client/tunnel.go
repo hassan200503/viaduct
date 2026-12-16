@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	openTimeout = 15 * time.Second
-	ackTimeout  = 15 * time.Second
-	writeDead   = 30 * time.Second
-	maxChannels = 1024
+	openTimeout    = 15 * time.Second
+	ackTimeout     = 15 * time.Second
+	writeDead      = 30 * time.Second
+	maxChannels    = 1024
+	chanQueueDepth = 16
 )
 
 var (
@@ -402,12 +403,10 @@ func (t *tunnel) onData(ch uint32, pt []byte) error {
 		t.sendUnknownClose(ch)
 		return nil
 	}
-	if err := c.writeLocal(pt); err != nil {
-		t.sendClose(c)
+	if !c.enqueue(writeReq{data: pt}) {
+		go t.sendClose(c)
 		c.close()
-		return nil
 	}
-	t.c.bytesDown.Add(uint64(len(pt)))
 	return nil
 }
 
@@ -419,7 +418,7 @@ func (t *tunnel) onClose(ch uint32, pt []byte) error {
 	if c == nil {
 		return nil
 	}
-	if c.remoteClosed() {
+	if !c.enqueue(writeReq{closeWrite: true}) {
 		c.close()
 	}
 	return nil
@@ -455,6 +454,8 @@ func (t *tunnel) open(local net.Conn, host string, port int) (*channel, error) {
 	}
 	c := &channel{
 		id: id, t: t, session: sess, conn: local, result: make(chan error, 1),
+		out:  make(chan writeReq, chanQueueDepth),
+		done: make(chan struct{}),
 	}
 	t.channels[id] = c
 	t.c.activeChans.Add(1)
@@ -476,6 +477,7 @@ func (t *tunnel) open(local net.Conn, host string, port int) (*channel, error) {
 			return nil, err
 		}
 		c.opened.Store(true)
+		go t.writeLocalLoop(c)
 		return c, nil
 	case <-timer.C:
 		t.sendClose(c)
@@ -484,6 +486,28 @@ func (t *tunnel) open(local net.Conn, host string, port int) (*channel, error) {
 	case <-t.done:
 		c.fail(errTunnelClosed)
 		return nil, errTunnelClosed
+	}
+}
+
+func (t *tunnel) writeLocalLoop(c *channel) {
+	for {
+		select {
+		case <-c.done:
+			return
+		case req := <-c.out:
+			if req.closeWrite {
+				if c.remoteClosed() {
+					c.close()
+				}
+				continue
+			}
+			if err := c.writeLocal(req.data); err != nil {
+				t.sendClose(c)
+				c.close()
+				return
+			}
+			t.c.bytesDown.Add(uint64(len(req.data)))
+		}
 	}
 }
 
@@ -610,6 +634,9 @@ type channel struct {
 	session *secure.Session
 	conn    net.Conn
 
+	out  chan writeReq
+	done chan struct{}
+
 	result     chan error
 	resultOnce sync.Once
 	opened     atomic.Bool
@@ -618,6 +645,30 @@ type channel struct {
 	mu         sync.Mutex
 	localDone  bool
 	remoteDone bool
+}
+
+type writeReq struct {
+	data       []byte
+	closeWrite bool
+}
+
+func (c *channel) enqueue(req writeReq) bool {
+	if c.out == nil || c.done == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	select {
+	case c.out <- req:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
 }
 
 func (c *channel) signal(err error) {
@@ -672,6 +723,9 @@ func (c *channel) removeOnly() {
 func (c *channel) close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if c.done != nil {
+		close(c.done)
 	}
 	_ = c.conn.Close()
 	c.t.removeChannel(c)

@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-15
+Updated: 2026-12-16
 
 ## Current state
 
@@ -16,7 +16,7 @@ Updated: 2026-12-15
 | Automated tests | green locally | `go test -race ./...` passes; see below |
 | Docker + netem harness | green locally | clean and impaired topologies both pass end-to-end |
 | CI on default branch | configured | `.github/workflows/ci.yml` (test, cross-compile, docker e2e) |
-| Real hardware validation | **not performed** — replaced by the emulation proof; physical proof remains unproven | `RUNBOOK.md` is the procedure; `docs/virtual-hardware.md` states the limits |
+| Real hardware validation | **partial (2026-12-16)** — a same-LAN phone node carried client traffic; a remote-node WAN-loss drill still needs independent egress | `RUNBOOK.md`; LAN drill below; no-link case is physically impossible |
 | Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
 | Production deployment on zrok (no VPS) | **deployed & verified live** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log |
 | Android/Termux installs | **fixed & deployed** | `internal/androiddns` (Tailscale dnsproxyd, BSD-3-Clause); `viaduct dns`; installer DNS preflight; 14/14 WSL tests; served manifest hashes updated |
@@ -341,6 +341,51 @@ Deployed live on 2026-12-15 (build `cbb242a-dirty`) and verified:
   overlay (1 MB measured ~0.25 Mbps vs ~5 Mbps direct); LAN candidates and
   direct fallback bypass it where available.
 
-Remaining proof: a real remote-node egress outage (radio/WAN loss) rather
-than the synthetic probe target, and a LAN connect from a second physical
-device.
+### Same-LAN phone egress proven; tunnel head-of-line stall fixed (2026-12-16)
+
+Real-device drill (phone `node-22`, build `24a36d1`):
+
+- The phone connected to the relay over the LAN candidate, not zrok: agent log
+  `relay connected relay=192.168.180.24:7443`; relay log
+  `peer authenticated ... remote=192.168.180.107` (the phone's hotspot IP).
+  A browser TLS warning at `https://192.168.180.24:7443` proved the same
+  TCP/TLS path from the phone before enrollment.
+- With `node-22` switched active, the relay paired the client over that LAN
+  path (`pairing established agent=192.168.180.107:60196
+  client=127.0.0.1:58570`), SOCKS HTTPS returned 200, and
+  `direct_fallbacks` did not advance. The strict test then restarted the
+  client with `connect_policy: tunnel` (direct disabled) while `node-22` was
+  already active: `pairing established agent=192.168.180.107:36550`, HTTPS
+  200, `direct_fallbacks=0`. Production was restored to `node-1` /
+  `tunnel_fallback`.
+- The phone is only stable while Termux stays awake; Android kills it when
+  backgrounded. A rescue node people rely on should be always-on hardware.
+
+The drill exposed a real availability bug: a switch request under
+`connect_policy: tunnel` under live tunneled load timed out writing to the
+relay (`write tcp ... i/o timeout`), the relay dropped the client link at its
+read deadline, and with direct disabled the PC lost all proxied traffic until
+reconnect (~4s). Under the default fallback policy the same stall showed as
+bursts of `Direct fallback for ... (node path unavailable)`.
+
+Root cause: the agent and client performed blocking target/app socket writes
+on the link-reader goroutine (`internal/agent/tunnel.go` `onData`,
+`internal/client/tunnel.go` `onData`). One slow destination or app socket
+stalled the whole multiplexed reader; the relay then blocked writing to that
+peer, stopped reading the other side, heartbeats/control replies starved, and
+the link died at the read deadline.
+
+Fix: bounded per-channel write queues (16 frames) and per-channel writer
+goroutines on both ends. `CLOSE` half-close is queued behind the data so it
+cannot truncate; queue overflow or a socket write error closes that channel
+only. Regression tests use a `net.Pipe` target/app that never reads and prove
+the tunnel reader still answers `PING` in under 2s. `go vet ./...`,
+`go build ./...` and full `go test ./...` are green.
+
+Deployed build: the 2026-12-16 fix commit. Remaining limits are unchanged:
+the PC needs a reachable path to the relay; with no network link at all no
+software can provide connectivity, and a node 2-5 km away still needs a
+physical transport (Ethernet, point-to-point wireless, or an off-PC relay
+reachable over the internet). The proxies carry TCP only; UDP/QUIC and
+full-OS transparent routing (live streaming, non-proxy-aware apps) require a
+TUN datapath and UDP relay, which this build does not implement.

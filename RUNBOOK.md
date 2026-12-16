@@ -355,6 +355,14 @@ Fallback is what keeps the PC online when the active node or relay leg is
 down; it does not help when the PC's own WAN is down (only a LAN candidate to
 a live node/relay can).
 
+On builds before the 2026-12-16 per-channel queue fix, a single slow
+destination could stall the whole tunnel: bursts of
+`Direct fallback ... (node path unavailable)`, a dashboard switch failing
+with `write tcp 127.0.0.1:...->127.0.0.1:7443: i/o timeout`, and the relay
+dropping the client link with `read tunnel: i/o timeout`. Upgrade both the
+client and the agents; the fix gives each channel its own bounded write
+queue so a stuck stream fails alone instead of starving control frames.
+
 ### Windows environment proxy (HTTP_PROXY/HTTPS_PROXY)
 
 When `system_env_proxy` is true, the client also sets `HTTP_PROXY`,

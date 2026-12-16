@@ -31,17 +31,35 @@
   shared zrok access leg was wedged it reconnected over a LAN candidate, and
   ~5,400 client direct fallbacks kept the PC online until the access supervisor
   was restarted. Tunnel throughput through the zrok overlay measured much lower
-  than direct (~0.25 vs ~5 Mbps for 1 MB). Remaining: a LAN connect from a
-  second physical device, and a real remote-node WAN-loss drill.
-- **Windows automatic proxy is live (uncommitted feature work)**: the client
+  than direct (~0.25 vs ~5 Mbps for 1 MB). Remaining: a real remote-node
+  WAN-loss drill.
+- **2026-12-16 — same-LAN phone egress proven; tunnel head-of-line stall
+  fixed**: phone `node-22` on build `24a36d1` connected via the LAN candidate
+  (`relay connected relay=192.168.180.24:7443`; relay saw
+  `remote=192.168.180.107`) and, switched active, carried client traffic
+  (`pairing established agent=192.168.180.107:60196`; SOCKS HTTPS 200 with
+  `direct_fallbacks` unchanged). The strict `connect_policy: tunnel` test
+  (direct disabled) also passed with `agent=192.168.180.107:36550` and
+  `direct_fallbacks=0`; production was restored to node-1/fallback. The same
+  drill found head-of-line blocking: agent and client wrote to slow sockets on
+  the link-reader goroutine, so one stuck stream starved PINGs/switch replies
+  and the relay dropped the link at the read deadline (`i/o timeout`, switch
+  502, bursts of `node path unavailable`). Bounded per-channel queues (16) +
+  writer goroutines now isolate a slow stream; regression tests prove PING is
+  answered while a target/app write is blocked. `go vet`/build/full tests
+  green. Phone caveat: Termux must stay awake; a phone is not a reliable
+  always-on rescue node. A no-network PC still cannot be helped by any node;
+  a 2-5 km node needs a physical transport, and UDP/live streaming needs a TUN
+  datapath this build does not have.
+- **Windows automatic proxy is live (committed in `24a36d1`)**: the client
   listens on HTTP proxy `127.0.0.1:11091` and sets the current-user Windows
   system proxy while it runs, with a registry backup/restore and owner-PID
   stale recovery. Live checks on 2026-12-15: HTTP + HTTPS via 11091 returned
   200, PowerShell/.NET and headless Chrome used the system proxy, and tunnel
-  counters advanced. Active node was local `node-1`; phone `node-22` was
-  offline, so phone-node egress was **not** re-proven. Non-proxy-aware apps
-  bypass this (no TUN), and an underlay is still required. Working tree is
-  uncommitted; full `go test -race ./...` and `go vet ./...` pass.
+  counters advanced. Active node was local `node-1`; phone-node egress was
+  later re-proven on 2026-12-16 (above). Non-proxy-aware apps bypass this (no
+  TUN), and an underlay is still required. Committed in `24a36d1`; full
+  `go test -race ./...` and `go vet ./...` pass.
 - **Production topology is live on this laptop**: relay + zrok public wizard
   share + zrok private share (`viaduct-relay`) + zrok local access (17445) +
   client (SOCKS5 11090, HTTP proxy 11091, dashboard 18799) + local node-1.
