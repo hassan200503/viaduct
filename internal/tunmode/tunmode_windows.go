@@ -111,6 +111,16 @@ func Run(ctx context.Context, cfg *config.TunConfig, logger *slog.Logger) error 
 		}
 	}
 
+	// Defers run LIFO: the device/route cleanup below runs first, closing dev
+	// so stack.Wait() can finish. Waiting before dev.Close() deadlocks on the
+	// TUN reader, which blocks until the device is closed.
+	var stopStack func()
+	defer func() {
+		if stopStack != nil {
+			stopStack()
+		}
+	}()
+
 	routesAdded := false
 	defer func() {
 		if routesAdded {
@@ -137,10 +147,10 @@ func Run(ctx context.Context, cfg *config.TunConfig, logger *slog.Logger) error 
 	if err != nil {
 		return fmt.Errorf("tun: create stack: %w", err)
 	}
-	defer func() {
+	stopStack = func() {
 		stk.Close()
 		stk.Wait()
-	}()
+	}
 
 	for _, prefix := range splitRoutes {
 		if err := addRoute(name, prefix); err != nil {
