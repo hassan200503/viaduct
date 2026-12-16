@@ -148,7 +148,7 @@ $cli = Get-Content $clientPath -Raw | ConvertFrom-Json
 $cli | Add-Member -NotePropertyName http_proxy_listen -NotePropertyValue "127.0.0.1:11091" -Force
 $cli | Add-Member -NotePropertyName system_proxy -NotePropertyValue $true -Force
 $cli | Add-Member -NotePropertyName system_env_proxy -NotePropertyValue $true -Force
-$cli | Add-Member -NotePropertyName connect_policy -NotePropertyValue "tunnel_fallback" -Force
+$cli | Add-Member -NotePropertyName connect_policy -NotePropertyValue "tunnel" -Force
 Write-NoBom $clientPath ($cli | ConvertTo-Json -Depth 8)
 # Preserve a previously confirmed base URL instead of writing PENDING: an
 # attempt that dies before the share is re-confirmed must never poison
@@ -245,12 +245,23 @@ if (-not $pubUrl) {
         }
         if ($pubUrl) { break }
     }
-    if (-not $pubUrl) { Die "zrok public share produced no URL; see $pubErr" }
-    Write-NoBom $pubFile (@{ url = $pubUrl; created_utc = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json)
-    Note "public wizard share: $pubUrl"
+    if (-not $pubUrl) {
+        # The wizard share is not on the data path. Never abort bring-up here:
+        # leaving the client down with the system proxy still pointing at it
+        # would make the PC look offline even though Wi-Fi works.
+        $pubUrl = $existingBase
+        Note "WARNING: zrok public share did not confirm; keeping existing base URL ($pubUrl). See $pubErr"
+    } else {
+        Write-NoBom $pubFile (@{ url = $pubUrl; created_utc = (Get-Date).ToUniversalTime().ToString("o") } | ConvertTo-Json)
+        Note "public wizard share: $pubUrl"
+    }
 }
-$relay.enroll | Add-Member -NotePropertyName base_url -NotePropertyValue $pubUrl -Force
-Write-NoBom $relayPath ($relay | ConvertTo-Json -Depth 8)
+if ($pubUrl -match '^https://') {
+    $relay.enroll | Add-Member -NotePropertyName base_url -NotePropertyValue $pubUrl -Force
+    Write-NoBom $relayPath ($relay | ConvertTo-Json -Depth 8)
+} else {
+    Note "WARNING: no confirmed HTTPS wizard URL; keeping relay.enroll.base_url unchanged"
+}
 
 # --- 4. relay + private share ------------------------------------------------
 # Allow enrolled LAN nodes to reach the data port. Scope it to the local subnet
