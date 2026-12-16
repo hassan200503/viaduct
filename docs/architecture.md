@@ -136,6 +136,14 @@ Channels:
    nothing is left hanging. Existing streams are not resumable in v1. After
    reconnect and a new `SESSION_INIT`, new channels work normally.
 
+UDP uses the same framing with `OPEN{network:"udp"}`. The Agent dials a
+connected `udp` socket to the target; each `DATA` frame is one datagram, and
+`CLOSE` releases the association. Because UDP has no backpressure, a full
+per-channel queue drops that datagram and keeps the association alive (the
+opposite of TCP, where queue overflow closes the channel). The Client enforces
+the 32 KiB plaintext bound per datagram; SOCKS5 fragments (`FRAG != 0`),
+reserved-byte violations and port 0 are rejected.
+
 ### 2.5 Metadata and status
 
 The Relay never decrypts inner frames. It counts forwarded bytes and observes
@@ -144,6 +152,33 @@ channels, byte counters, uptime, runtime heap/goroutines). The Relay combines
 that with its own state and sends `STATUS` JSON to the Client every 2 s. The
 Client merges its local state with the latest Relay status for the dashboard.
 The Relay's health/status HTTP listener binds to loopback by default.
+
+### 2.6 Optional TUN front end (Windows)
+
+`viaduct tun` turns the SOCKS5 UDP path into an OS-wide route for apps that
+cannot use SOCKS5 (browsers, WebRTC). It is a separate, elevated process so
+the client keeps its least-privilege loopback posture:
+
+1. Create (or reuse) a Wintun adapter named `Viaduct` inside a gVisor netstack
+   (`xjasonlyu/tun2socks/v2`), assign `198.18.0.1/15` and MTU 1400, and install
+   `0.0.0.0/1` + `128.0.0.0/1` via the adapter. These split defaults override
+   the physical default route without replacing it.
+2. The netstack dialer is split. Every captured UDP flow is carried by the
+   client's SOCKS5 `UDP ASSOCIATE`; every captured TCP flow is dialed directly
+   on the physical adapter with `IP_UNICAST_IF`, so relay/zrok TCP never
+   hairpins through the node.
+3. DNS is installed on the adapter (public resolvers) and therefore also
+   travels the split path. IPv6 and link-local multicast are not captured in
+   v1.
+4. On exit the routes are deleted and the adapter's address/DNS are reset.
+   Routes use `store=active` so a crash cannot survive a reboot; the next run
+   deletes stale split routes before choosing the physical adapter.
+
+An agent that shares the PC with the TUN must set `egress_interface`; its
+target, DNS and probe dials are then bound to the physical adapter as well.
+Without that, UDP target datagrams re-enter the TUN and loop through the
+tunnel. Tests cover interface detection (`GetBestInterface`) and a bound dial;
+end-to-end TUN validation still requires an elevated run.
 
 ## 3. State and failure modes
 
@@ -185,7 +220,10 @@ The Relay's health/status HTTP listener binds to loopback by default.
 
 - Not a general-purpose VPN or a replacement for WireGuard/Tailscale.
 - Not multi-user or multi-tenant: exactly one Relay, one Agent, one Client.
-- TCP only. SOCKS5 `UDP ASSOCIATE` and `BIND` are rejected.
+- SOCKS5 `CONNECT` and `UDP ASSOCIATE` are supported; `BIND` is rejected.
+- The bundled TUN front end is Windows-only, IPv4-only and split: UDP goes
+  through the node, TCP goes direct. It needs administrator rights and is not
+  a full-device VPN.
 - No resumable streams across reconnects; no transparent IP forwarding.
 - No web admin for the Relay; no remote dashboard exposure by default.
 - No Windows service installer in v1 (documented start/stop scripts instead).

@@ -1,0 +1,10 @@
+{
+  "role": "tun",
+  "proxy": "socks5://127.0.0.1:11090",
+  "name": "Viaduct",
+  "address": "198.18.0.1/15",
+  "mtu": 1400,
+  "dns": ["1.1.1.1", "8.8.8.8"],
+  "udp_timeout_seconds": 120,
+  "log_level": "info"
+}

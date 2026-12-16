@@ -87,7 +87,7 @@ type SessionAck struct {
 	SessionID string `json:"session_id"`
 }
 
-// OpenRequest asks the agent to dial a TCP target.
+// OpenRequest asks the agent to dial a TCP or UDP target.
 type OpenRequest struct {
 	Network string `json:"network"`
 	Host    string `json:"host"`

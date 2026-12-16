@@ -21,6 +21,7 @@ import (
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/logging"
 	"github.com/hassan200503/viaduct/internal/relay"
+	"github.com/hassan200503/viaduct/internal/tunmode"
 	"github.com/hassan200503/viaduct/internal/version"
 	"github.com/hassan200503/viaduct/internal/wizard"
 )
@@ -34,7 +35,7 @@ func main() {
 
 // knownCommands is the set of first tokens run() dispatches on.
 var knownCommands = map[string]bool{
-	"relay": true, "agent": true, "client": true, "init": true,
+	"relay": true, "agent": true, "client": true, "tun": true, "init": true,
 	"node-init": true, "enroll": true, "version": true, "argv": true,
 	"dns": true, "help": true, "-version": true, "--version": true,
 	"-h": true, "--help": true,
@@ -70,6 +71,8 @@ func run(args []string) int {
 		return runAgent(args[1:])
 	case "client":
 		return runClient(args[1:])
+	case "tun":
+		return runTun(args[1:])
 	case "init":
 		return runInit(args[1:])
 	case "node-init":
@@ -99,6 +102,7 @@ Usage:
   viaduct relay    -config relay.json
   viaduct agent    -config agent.json
   viaduct client   -config client.json
+  viaduct tun      -config tun.json            (Windows, elevated)
   viaduct init     --relay-host HOST [--relay-ip IP ...] [--out DIR]
   viaduct node-init -config node.json -dir DIR   (install scripts; writes agent config)
   viaduct enroll   -config relay.json [-n 3] [-list] [-revoke ID]
@@ -111,6 +115,7 @@ Roles:
             queues additional nodes with automatic failover
   agent     campus device that opens outbound TCP connections
   client    home device with SOCKS5 proxy and dashboard
+  tun       Windows TUN front end: UDP through the client, direct TCP
   init      generate the private CA, certificates, tokens and role configs
   enroll    mint single-use wizard links for additional nodes
 
@@ -206,6 +211,32 @@ func runClient(args []string) int {
 	defer stop()
 	if err := c.Run(ctx); err != nil {
 		logger.Error("client exited", "err", err)
+		return 1
+	}
+	return 0
+}
+
+func runTun(args []string) int {
+	fs := flag.NewFlagSet("tun", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "path to tun.json")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *cfgPath == "" {
+		fmt.Fprintln(os.Stderr, "viaduct tun: -config is required")
+		return 2
+	}
+	cfg, err := config.LoadTun(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "viaduct tun: %v\n", err)
+		return 1
+	}
+	logger := logging.New(cfg.LogLevel, os.Stderr).With("service", "tun")
+	ctx, stop := signalContext()
+	defer stop()
+	if err := tunmode.Run(ctx, cfg, logger); err != nil {
+		logger.Error("tun exited", "err", err)
 		return 1
 	}
 	return 0

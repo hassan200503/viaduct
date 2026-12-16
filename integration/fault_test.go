@@ -1,9 +1,13 @@
 package integration
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -238,34 +242,172 @@ func TestWrongVersionFailsClosed(t *testing.T) {
 	}
 }
 
-// TestSOCKSRejectsUnsupported proves the proxy answers a UDP ASSOCIATE request
-// with a proper SOCKS5 error instead of hanging.
+// TestSOCKSRejectsUnsupported proves the proxy answers a BIND request with a
+// proper SOCKS5 error instead of hanging.
 func TestSOCKSRejectsUnsupported(t *testing.T) {
 	env := Start(t, "", "")
+	conn, br := socksRequest(t, env, socksCmdBind, "127.0.0.1", 53)
+	defer conn.Close()
+	rep, _, _ := readSocksReply(t, br)
+	if rep == socksRepSucceeded {
+		t.Fatal("BIND was not rejected")
+	}
+}
+
+// TestSOCKSUDPAssociateEcho drives a full UDP ASSOCIATE round trip: the client
+// sends a SOCKS UDP datagram, the agent dials the echo target over UDP, and the
+// reply travels back through the tunnel to the client.
+func TestSOCKSUDPAssociateEcho(t *testing.T) {
+	env := Start(t, "", "")
+
+	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, src, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(buf[:n], src)
+		}
+	}()
+	echoAddr := echo.LocalAddr().(*net.UDPAddr)
+
+	ctrl, br := socksRequest(t, env, socksCmdUDPAssociate, "0.0.0.0", 0)
+	defer ctrl.Close()
+	rep, relayHost, relayPort := readSocksReply(t, br)
+	if rep != socksRepSucceeded {
+		t.Fatalf("UDP ASSOCIATE reply = %#x", rep)
+	}
+	relayAddr := &net.UDPAddr{IP: net.ParseIP(relayHost), Port: relayPort}
+
+	app, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	payload := []byte("hello udp via viaduct")
+	datagram := []byte{0, 0, 0, 0x01}
+	datagram = append(datagram, echoAddr.IP.To4()...)
+	datagram = append(datagram, byte(echoAddr.Port>>8), byte(echoAddr.Port))
+	datagram = append(datagram, payload...)
+	if _, err := app.WriteToUDP(datagram, relayAddr); err != nil {
+		t.Fatalf("send to relay: %v", err)
+	}
+	_ = app.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := app.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read relayed datagram: %v", err)
+	}
+	if n < 10 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 || buf[3] != 0x01 {
+		t.Fatalf("bad relayed header: %x", buf[:n])
+	}
+	if !net.IP(buf[4:8]).Equal(echoAddr.IP) || int(binary.BigEndian.Uint16(buf[8:10])) != echoAddr.Port {
+		t.Fatalf("relayed source = %s:%d, want %s", net.IP(buf[4:8]), binary.BigEndian.Uint16(buf[8:10]), echoAddr)
+	}
+	if !bytes.Equal(buf[10:n], payload) {
+		t.Fatalf("relayed payload = %q", buf[10:n])
+	}
+}
+
+const (
+	socksRepSucceeded uint8 = 0x00
+	socksTestTimeout        = 10 * time.Second
+
+	socksCmdBind         byte = 0x02
+	socksCmdUDPAssociate byte = 0x03
+)
+
+// socksRequest negotiates no-auth SOCKS5 and sends one CONNECT/BIND/ASSOCIATE
+// request. The returned reader may already hold buffered reply bytes.
+func socksRequest(t *testing.T, env *Env, cmd byte, host string, port int) (net.Conn, *bufio.Reader) {
+	t.Helper()
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", env.SOCKSHost, env.SOCKSPort), 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(socksTestTimeout))
 	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+		conn.Close()
 		t.Fatal(err)
 	}
 	var greet [2]byte
-	if n, err := conn.Read(greet[:]); err != nil || n != 2 {
-		t.Fatalf("greeting: %v %d", err, n)
+	if _, err := io.ReadFull(conn, greet[:]); err != nil {
+		conn.Close()
+		t.Fatalf("greeting: %v", err)
 	}
-	// UDP ASSOCIATE (0x03) to 127.0.0.1:53.
-	if _, err := conn.Write([]byte{5, 3, 0, 1, 127, 0, 0, 1, 0, 53}); err != nil {
+	if greet[0] != 5 || greet[1] != 0 {
+		conn.Close()
+		t.Fatalf("greeting = %v", greet)
+	}
+	req := []byte{5, cmd, 0}
+	if ip := net.ParseIP(host).To4(); ip != nil {
+		req = append(req, 0x01)
+		req = append(req, ip...)
+	} else {
+		if len(host) > 255 {
+			conn.Close()
+			t.Fatal("host too long")
+		}
+		req = append(req, 0x03, byte(len(host)))
+		req = append(req, host...)
+	}
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := conn.Write(req); err != nil {
+		conn.Close()
 		t.Fatal(err)
 	}
-	var rep [10]byte
-	if _, err := conn.Read(rep[:]); err != nil {
+	_ = conn.SetReadDeadline(time.Now().Add(socksTestTimeout))
+	return conn, bufio.NewReader(conn)
+}
+
+func readSocksReply(t *testing.T, br *bufio.Reader) (byte, string, int) {
+	t.Helper()
+	var head [4]byte
+	if _, err := io.ReadFull(br, head[:]); err != nil {
 		t.Fatalf("reply: %v", err)
 	}
-	if rep[0] != 5 || rep[1] == 0 {
-		t.Fatalf("UDP ASSOCIATE was not rejected: %x", rep)
+	if head[0] != 5 {
+		t.Fatalf("reply version = %d", head[0])
 	}
+	var host string
+	switch head[3] {
+	case 0x01:
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(br, b); err != nil {
+			t.Fatal(err)
+		}
+		host = net.IP(b).String()
+	case 0x04:
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(br, b); err != nil {
+			t.Fatal(err)
+		}
+		host = net.IP(b).String()
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(br, l[:]); err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(br, b); err != nil {
+			t.Fatal(err)
+		}
+		host = string(b)
+	default:
+		t.Fatalf("reply address type = %d", head[3])
+	}
+	var pb [2]byte
+	if _, err := io.ReadFull(br, pb[:]); err != nil {
+		t.Fatal(err)
+	}
+	return head[1], host, int(binary.BigEndian.Uint16(pb[:]))
 }
 
 // TestRelayStatusReflectsDisconnect is covered by TestDashboardReflectsAgentLoss;

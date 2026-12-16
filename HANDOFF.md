@@ -33,6 +33,17 @@
   was restarted. Tunnel throughput through the zrok overlay measured much lower
   than direct (~0.25 vs ~5 Mbps for 1 MB). Remaining: a real remote-node
   WAN-loss drill.
+- **UDP data plane + Windows TUN implemented in the working tree
+  (2026-12-16, uncommitted)**: the client and agent now carry SOCKS5 UDP
+  `ASSOCIATE` over per-datagram tunnel channels (drop-on-full instead of
+  teardown), and `viaduct tun` embeds tun2socks/gVisor behind a Wintun adapter
+  with split defaults (`0.0.0.0/1`, `128.0.0.0/1`), UDP through the tunnel and
+  TCP direct on the physical adapter; the local agent can set
+  `egress_interface` to avoid a UDP loop. Unit and integration tests pass
+  (`go test ./...`, `go vet ./...`), including a live UDP echo through the
+  tunnel and bound-dial/interface-detection checks. **Not deployed and not
+  end-to-end validated**: the privileged TUN run, WebRTC on the A05 hotspot
+  and the remote 2-5 km node remain open.
 - **2026-12-16 — same-LAN phone egress proven; tunnel head-of-line stall
   fixed**: phone `node-22` on build `24a36d1` connected via the LAN candidate
   (`relay connected relay=192.168.180.24:7443`; relay saw
@@ -49,16 +60,18 @@
   answered while a target/app write is blocked. `go vet`/build/full tests
   green. Phone caveat: Termux must stay awake; a phone is not a reliable
   always-on rescue node. A no-network PC still cannot be helped by any node;
-  a 2-5 km node needs a physical transport, and UDP/live streaming needs a TUN
-  datapath this build does not have.
+  a 2-5 km node needs a physical transport. The deployed build at that time
+  had no UDP/TUN datapath; the working tree now does (see the first bullet in
+  this section), pending a privileged end-to-end run.
 - **Windows automatic proxy is live (committed in `24a36d1`)**: the client
   listens on HTTP proxy `127.0.0.1:11091` and sets the current-user Windows
   system proxy while it runs, with a registry backup/restore and owner-PID
   stale recovery. Live checks on 2026-12-15: HTTP + HTTPS via 11091 returned
   200, PowerShell/.NET and headless Chrome used the system proxy, and tunnel
   counters advanced. Active node was local `node-1`; phone-node egress was
-  later re-proven on 2026-12-16 (above). Non-proxy-aware apps bypass this (no
-  TUN), and an underlay is still required. Committed in `24a36d1`; full
+  later re-proven on 2026-12-16 (above). Non-proxy-aware apps bypass this
+  (the optional TUN closes the UDP/WebRTC gap; see the working-tree bullet
+  above), and an underlay is still required. Committed in `24a36d1`; full
   `go test -race ./...` and `go vet ./...` pass.
 - **Production topology is live on this laptop**: relay + zrok public wizard
   share + zrok private share (`viaduct-relay`) + zrok local access (17445) +
@@ -732,6 +745,7 @@ rejected. WSL + qemu-user is the proven path.
 | D15 | The home underlay is the real bottleneck; compression is the honest multiplier (2026-12-11) | Information theory: every browsed byte crosses the home link regardless of tunnels/VPNs/relays; Opera-Mini-class server-side compression yields 2-5x effective browsing; Cloudflare Workers free tier (100k req/day, no card, Rust->WASM) hosts the proxy ("viaduct-squeeze"); zero-connectivity days are covered by pre-fetch + offline shelf (`scripts\burst.ps1`, `cmd/viaduct-shelf`) | Claiming a tunnel, VPN, or cloud VM reduces home data usage (it does not); pretending a cloud device can join campus Wi-Fi |
 | D16 | No campus device at all: the laptop itself is the channel - offline-first study sync (2026-12-11) | The owner carries the laptop to campus anyway; `scripts\study-sync.ps1` pulls the semester's material over the free campus pipe into a resumable local library, and `viaduct-shelf` serves it at home with zero connectivity; whole-reference-library ZIM downloads (Wikipedia etc.) slot into the same manifest | Live home browsing with zero campus presence and zero home link (physically impossible - no channel into the home exists); all three tunnel packages (phone/friend/laptop) stay ready for the day any campus presence appears |
 | D17 | Continuous availability by (a) agent-reported egress health with relay-side automatic failover, (b) client `tunnel_fallback` direct path, (c) enrollment LAN candidates + relay bound on the LAN, (d) `system_env_proxy` for command-line tools (2026-12-15) | Each piece is unit/race tested; failover skips standbys known to be offline; fallback keeps proxy-aware traffic flowing when a node is broken; LAN candidates are the only path that survives a home-WAN + zrok outage when a node is on the same network | Literal "PC with zero network path stays online" (physically impossible); TUN/raw-socket interception (large privileged change, rejected); promoting a node with unknown/down egress (gamble, rejected) |
+| D18 | UDP data plane plus an embedded Windows TUN front end (2026-12-16; supersedes the TUN half of D17's rejected option) | Browser WebRTC/broadcast needs OS-wide UDP; SOCKS5 UDP is now carried end-to-end, and `viaduct tun` embeds tun2socks v2.6.0 + wireguard-go + the signed Wintun DLL (all license-compatible) instead of requiring an external privileged front end. Split TCP on the physical adapter keeps the relay/zrok and local agent off the tunnel; `egress_interface` prevents the local agent's UDP loop | Tailscale exit node (owner rejected); external tun2socks/sing-box (extra privileged moving part, version skew); sending all TCP through the node (recursive zrok/loop and phone-data cost); capturing IPv6/multicast in v1 (deferred) |
 
 ---
 

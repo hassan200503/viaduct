@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/netif"
 	"github.com/hassan200503/viaduct/internal/proto"
 	"github.com/hassan200503/viaduct/internal/secure"
 )
@@ -246,8 +247,9 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 	if err := proto.Unmarshal(pt, &req); err != nil {
 		return err
 	}
-	if req.Network != "tcp" {
-		return t.openError(ch, "unsupported_network", "only tcp is supported")
+	network := strings.ToLower(strings.TrimSpace(req.Network))
+	if network != "tcp" && network != "udp" {
+		return t.openError(ch, "unsupported_network", "only tcp and udp are supported")
 	}
 	host := strings.TrimSpace(req.Host)
 	if host == "" || req.Port < 1 || req.Port > 65535 {
@@ -266,12 +268,12 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 		t.chMu.Unlock()
 		return t.openError(ch, "too_many_channels", "channel limit reached")
 	}
-	c := newChannel(ch, t, sess)
+	c := newChannel(ch, t, sess, network == "udp")
 	t.channels[ch] = c
 	t.a.activeChans.Add(1)
 	t.chMu.Unlock()
 
-	go t.dialChannel(c, host, req.Port)
+	go t.dialChannel(c, host, req.Port, network)
 	return nil
 }
 
@@ -280,21 +282,27 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 // an agent running under Termux sets dns_server in its config instead
 // (Go issue #10714: the pure-Go resolver needs an explicit server there).
 func dnsResolver(server string) *net.Resolver {
+	return dnsResolverBound(server, nil)
+}
+
+func dnsResolverBound(server string, egress *netif.Binder) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
+			d := &net.Dialer{}
+			egress.Apply(d)
 			return d.DialContext(ctx, network, server)
 		},
 	}
 }
 
-func (t *tunnel) dialChannel(c *channel, host string, port int) {
+func (t *tunnel) dialChannel(c *channel, host string, port int, network string) {
 	d := &net.Dialer{Timeout: dialTimeout, KeepAlive: 15 * time.Second}
+	t.a.egress.Apply(d)
 	if srv := t.a.cfg.DNSServer; srv != "" {
-		d.Resolver = dnsResolver(srv)
+		d.Resolver = dnsResolverBound(srv, t.a.egress)
 	}
-	conn, err := d.DialContext(t.ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	conn, err := d.DialContext(t.ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		_ = t.sendEncrypted(proto.TOpenErr, c.id, proto.Marshal(proto.OpenReply{
 			Code: "dial_failed", Message: truncate(err.Error(), 300),
@@ -320,6 +328,10 @@ func (t *tunnel) writeTarget(c *channel) {
 			return
 		case req := <-c.out:
 			if req.closeWrite {
+				if c.udp {
+					c.close()
+					return
+				}
 				if c.markWriteClosed() {
 					c.close()
 				}
@@ -348,6 +360,10 @@ func (t *tunnel) readTarget(c *channel) {
 		}
 		if err != nil {
 			_ = t.sendEncrypted(proto.TClose, c.id, nil, c.session)
+			if c.udp {
+				c.close()
+				return
+			}
 			if errors.Is(err, io.EOF) {
 				if c.markReadDone() {
 					c.close()
@@ -369,6 +385,11 @@ func (t *tunnel) onData(ch uint32, pt []byte) error {
 		return nil
 	}
 	if !c.enqueue(writeReq{data: pt}) {
+		if c.udp {
+			// UDP is lossy by design: a full queue drops the datagram
+			// instead of tearing down the whole association.
+			return nil
+		}
 		go func() {
 			_ = t.sendEncrypted(proto.TClose, ch, nil, c.session)
 		}()
@@ -474,12 +495,13 @@ func truncate(s string, n int) string {
 	return s[:n]
 }
 
-// channel is one proxied TCP stream. Its mutex guards conn and the half-close
-// flags; socket I/O happens outside the mutex.
+// channel is one proxied TCP stream or UDP target. Its mutex guards conn and
+// the half-close flags; socket I/O happens outside the mutex.
 type channel struct {
 	id      uint32
 	t       *tunnel
 	session *secure.Session
+	udp     bool
 
 	out  chan writeReq
 	done chan struct{}
@@ -496,11 +518,12 @@ type writeReq struct {
 	closeWrite bool
 }
 
-func newChannel(id uint32, t *tunnel, sess *secure.Session) *channel {
+func newChannel(id uint32, t *tunnel, sess *secure.Session, udp bool) *channel {
 	return &channel{
 		id:      id,
 		t:       t,
 		session: sess,
+		udp:     udp,
 		out:     make(chan writeReq, chanQueueDepth),
 		done:    make(chan struct{}),
 	}

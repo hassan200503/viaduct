@@ -386,6 +386,8 @@ Deployed build: the 2026-12-16 fix commit. Remaining limits are unchanged:
 the PC needs a reachable path to the relay; with no network link at all no
 software can provide connectivity, and a node 2-5 km away still needs a
 physical transport (Ethernet, point-to-point wireless, or an off-PC relay
-reachable over the internet). The proxies carry TCP only; UDP/QUIC and
-full-OS transparent routing (live streaming, non-proxy-aware apps) require a
-TUN datapath and UDP relay, which this build does not implement.
+reachable over the internet). The **deployed** production build still carries
+TCP only. The repository now also contains the SOCKS5 UDP data plane and an
+optional Windows TUN front end (`viaduct tun`), but neither is deployed or
+end-to-end validated yet; UDP/QUIC and browser WebRTC still fail against the
+running TCP-only node.

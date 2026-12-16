@@ -21,8 +21,10 @@ Client (home laptop) ══ mTLS ══▶ Relay ◀══ mTLS ══ Agent (eg
         (relay forwards ciphertext only)          internet targets
 ```
 
-- **Client** — runs at home. Exposes a loopback SOCKS5 proxy (TCP `CONNECT`,
-  IPv4/IPv6/domain targets with remote DNS) and a live dashboard.
+- **Client** — runs at home. Exposes a loopback SOCKS5 proxy (TCP `CONNECT`
+  and UDP `ASSOCIATE`, IPv4/IPv6/domain targets with remote DNS) and a live
+  dashboard. The optional Windows TUN front end (`viaduct tun`) extends that
+  UDP path to apps that cannot speak SOCKS5, including browser WebRTC.
 - **Relay** — the only publicly reachable component. Pairs one client with the
   head of a node queue, authenticates every peer with mutual TLS plus
   role-specific challenge tokens, and forwards **ciphertext only**.
@@ -30,11 +32,13 @@ Client (home laptop) ══ mTLS ══▶ Relay ◀══ mTLS ══ Agent (eg
   internet connections; every other enrolled node waits in a FIFO standby
   queue and is promoted automatically when the active node disappears.
 
-One Go binary implements all three roles (`relay`, `agent`, `client`) plus
-`init` (PKI generation), `node-init` (node configuration), `enroll`
-(wizard-link management) and a `dns` diagnostic used by the Android installer.
-The only third-party Go dependency is `golang.org/x/net` (BSD-3-Clause), used
-by the Android DNS resolver; see `THIRD_PARTY_NOTICES.md`.
+One Go binary implements all roles (`relay`, `agent`, `client`, and `tun` on
+Windows) plus `init` (PKI generation), `node-init` (node configuration),
+`enroll` (wizard-link management) and a `dns` diagnostic used by the Android
+installer. The core tunnel imports only `golang.org/x/net` and the Go
+standard library. The optional Windows TUN front end embeds
+`xjasonlyu/tun2socks/v2` (MIT), `wireguard-go` (MIT) and the signed Wintun
+DLL; see `THIRD_PARTY_NOTICES.md`.
 
 ---
 
@@ -61,8 +65,14 @@ explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
 
 **Tunnel and data path**
 
-- SOCKS5 proxy on the client (loopback by default) with TCP `CONNECT`,
-  IPv4, IPv6 and domain targets; domain names are resolved at the egress.
+- SOCKS5 proxy on the client (loopback by default) with TCP `CONNECT` and UDP
+  `ASSOCIATE`, IPv4, IPv6 and domain targets; domain names are resolved at the
+  egress.
+- **Windows TUN front end** (`viaduct tun`, elevated): captures the IPv4
+  default routes with Wintun and sends UDP (WebRTC media, QUIC, games) through
+  the tunnel while TCP takes the physical adapter directly. This is what makes
+  a browser broadcast work without a SOCKS5-aware app. See
+  [TUN mode](#tun-mode-browser-webrtc-and-udp).
 - Optional HTTP proxy on the client (loopback, `CONNECT` plus plain HTTP) and
   automatic Windows per-user system proxy; no administrator rights needed.
   This covers browsers and other proxy-aware apps, not raw-socket traffic.
@@ -193,6 +203,70 @@ the system proxy are not redirected.
 
 Deploying the relay on a real VPS instead of zrok is the same binary with a
 `relay.json`; see [`RUNBOOK.md`](RUNBOOK.md) for both paths.
+
+---
+
+## TUN mode (browser WebRTC and UDP)
+
+Browser broadcasts (YouTube, Facebook, Meet) use UDP for the media path. The
+SOCKS5 UDP proxy only helps apps that speak SOCKS5; Chrome does not. The
+optional Windows TUN front end closes that gap:
+
+- IPv4 UDP (STUN/RTP/RTCP, QUIC) is captured and sent through the Viaduct
+  tunnel to the active node.
+- TCP stays on the physical adapter by default (`split_tcp: true`) so the
+  relay, zrok and ordinary browsing do not hairpin through the tunnel.
+- DNS is installed on the TUN adapter (public resolvers by default) so
+  name resolution does not depend on a node-local resolver.
+
+Prerequisites: Windows, an **elevated** terminal, the client already running,
+an agent built with the UDP data plane, and `wintun.dll` next to the binary.
+
+```powershell
+# One-time: download the signed Wintun DLL into dist\ plus its license
+.\scripts\fetch-wintun.ps1
+
+# Build the Windows binary (dist\viaduct-windows-amd64.exe)
+.\scripts\build.ps1
+
+# Elevated: start the client first, then the TUN front end.
+# Uses run\production\tun.json when present, else scripts\tun.example.json.
+.\scripts\run-tun.ps1
+```
+
+The launcher requests elevation itself if needed. Edit the config's `proxy`
+field to match the client's `socks_listen` (production uses
+`127.0.0.1:11090`). The config installs `198.18.0.1/15` on a Wintun adapter
+named `Viaduct`. Stop with **Ctrl+C**; the split routes and adapter DNS are
+removed on exit. If the process is killed, the routes are marked
+`store=active` and disappear on reboot; the next run deletes them before
+starting.
+
+Equivalent manual start from an elevated prompt:
+
+```powershell
+.\dist\viaduct-windows-amd64.exe tun -config .\run\production\tun.json
+```
+
+**Agent on the same PC.** Without help, the agent's own target sockets follow
+the new TUN routes. TCP survives as a detour, but UDP would loop through the
+tunnel. Set `egress_interface` in `agent.json` to the physical adapter name
+(e.g. `"Wi-Fi"`) so the agent dials targets, DNS and its egress probes
+directly:
+
+```json
+{
+  "egress_interface": "Wi-Fi"
+}
+```
+
+Remote nodes do not need this field. When TUN mode is active, prefer
+`"connect_policy": "tunnel"` in `client.json`: direct fallback is still safe
+with `split_tcp`, but strict tunnel mode keeps proxied TCP on the node.
+
+This is a Windows-only, IPv4-only v1. IPv6 traffic still leaves through the
+physical adapter, link-local/multicast discovery may be affected, and BIND is
+still rejected.
 
 ---
 
@@ -343,8 +417,13 @@ docs/                  architecture, research decisions, virtual-hardware design
 
 ## Limitations (stated plainly)
 
-- **TCP only.** SOCKS5 `UDP ASSOCIATE` and `BIND` are rejected; there is no
-  UDP inside the tunnel. Domain names are resolved at the egress.
+- **SOCKS5 TCP and UDP, plus an optional Windows TUN.** `CONNECT` and
+  `UDP ASSOCIATE` are carried through the tunnel; `BIND` is rejected. Browser
+  WebRTC needs the bundled `viaduct tun` front end (or another TUN-to-SOCKS
+  tool) because browsers ignore the SOCKS5 UDP proxy. TUN mode is
+  Windows-only, IPv4-only and needs administrator rights; it is a split
+  tunnel (TCP direct, UDP through the node), not a full VPN. Domain names are
+  resolved at the egress.
 - **Automatic system proxy is Windows-only and proxy-aware-only.** It updates
   the per-user WinINET/Internet Settings proxy while the client runs and
   restores the previous settings on clean shutdown; `system_env_proxy` does

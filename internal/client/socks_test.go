@@ -107,6 +107,73 @@ func TestWriteSocksReply(t *testing.T) {
 	}
 }
 
+func TestParseSocksUDP(t *testing.T) {
+	v4 := []byte{0, 0, 0, 0x01, 192, 0, 2, 9, 0x1f, 0x90, 'h', 'i'}
+	hdr, payload, err := parseSocksUDP(v4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.host != "192.0.2.9" || hdr.port != 8080 || string(payload) != "hi" {
+		t.Fatalf("got %+v %q", hdr, payload)
+	}
+
+	domain := append([]byte{0, 0, 0, 0x03, 11}, []byte("example.com")...)
+	domain = append(domain, 0, 53, 'x')
+	hdr, payload, err = parseSocksUDP(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.host != "example.com" || hdr.port != 53 || string(payload) != "x" {
+		t.Fatalf("got %+v %q", hdr, payload)
+	}
+
+	v6 := []byte{0, 0, 0, 0x04}
+	v6 = append(v6, net.ParseIP("2001:db8::1").To16()...)
+	v6 = append(v6, 0x01, 0xbb)
+	hdr, payload, err = parseSocksUDP(v6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.host != "2001:db8::1" || hdr.port != 443 || len(payload) != 0 {
+		t.Fatalf("got %+v %q", hdr, payload)
+	}
+}
+
+func TestParseSocksUDPRejects(t *testing.T) {
+	cases := map[string][]byte{
+		"short":            {0, 0, 0},
+		"reserved":         {1, 0, 0, 0x01, 127, 0, 0, 1, 0, 1},
+		"fragmented":       {0, 0, 1, 0x01, 127, 0, 0, 1, 0, 1},
+		"bad atyp":         {0, 0, 0, 0x09, 127, 0, 0, 1, 0, 1},
+		"empty domain":     {0, 0, 0, 0x03, 0, 0, 1},
+		"truncated v4":     {0, 0, 0, 0x01, 127, 0, 0},
+		"truncated domain": {0, 0, 0, 0x03, 3, 'a', 'b'},
+		"zero port":        {0, 0, 0, 0x01, 127, 0, 0, 1, 0, 0},
+	}
+	for name, in := range cases {
+		if _, _, err := parseSocksUDP(in); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+}
+
+func TestAppendSocksUDPHeaderRoundTrip(t *testing.T) {
+	for _, hdr := range []socksUDPHeader{
+		{host: "192.0.2.9", port: 8080},
+		{host: "example.com", port: 53},
+		{host: "2001:db8::1", port: 443},
+	} {
+		b := appendSocksUDPHeader(nil, hdr)
+		got, payload, err := parseSocksUDP(append(b, 'x'))
+		if err != nil {
+			t.Fatalf("%+v: %v", hdr, err)
+		}
+		if got != hdr || string(payload) != "x" {
+			t.Fatalf("round trip %+v -> %+v %q", hdr, got, payload)
+		}
+	}
+}
+
 func TestSocksFailureCode(t *testing.T) {
 	cases := []struct {
 		err  error

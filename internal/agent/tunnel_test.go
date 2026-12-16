@@ -242,7 +242,7 @@ func TestTunnelSlowTargetDoesNotStallReader(t *testing.T) {
 
 	target, app := net.Pipe()
 	defer app.Close()
-	c := newChannel(9, tt, tt.session.Load())
+	c := newChannel(9, tt, tt.session.Load(), false)
 	if !c.setConn(target) {
 		t.Fatal("setConn failed")
 	}

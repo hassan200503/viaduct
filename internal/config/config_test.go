@@ -436,3 +436,58 @@ func TestLoadClientEnvProxyValidation(t *testing.T) {
 		t.Fatalf("non-loopback error = %v", err)
 	}
 }
+
+func TestLoadTunDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfig(t, dir, "tun.json", `{"role":"tun"}`)
+	c, err := LoadTun(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Proxy != DefaultTunProxy || c.Name != DefaultTunName || c.Address != DefaultTunAddress {
+		t.Fatalf("defaults = %q %q %q", c.Proxy, c.Name, c.Address)
+	}
+	if c.MTU != DefaultTunMTU || c.UDPTimeout() != DefaultTunUDPTimeout {
+		t.Fatalf("mtu/timeout = %d %s", c.MTU, c.UDPTimeout())
+	}
+	if !c.SplitTCPEnabled() {
+		t.Fatal("split TCP should default on")
+	}
+	if len(c.DNS) != len(DefaultTunDNS) {
+		t.Fatalf("dns = %v", c.DNS)
+	}
+}
+
+func TestLoadTunValidation(t *testing.T) {
+	dir := t.TempDir()
+	body := func(extra string) string { return `{"role":"tun"` + extra + `}` }
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"badrole", `{"role":"client"}`, "role"},
+		{"badproxy", body(`,"proxy":"http://127.0.0.1:1080"`), "scheme"},
+		{"noport", body(`,"proxy":"socks5://127.0.0.1"`), "host:port"},
+		{"badaddr", body(`,"address":"198.18.0.1/33"`), "address"},
+		{"v6addr", body(`,"address":"fd00::1/64"`), "IPv4"},
+		{"badmtu", body(`,"mtu":100`), "mtu"},
+		{"baddns", body(`,"dns":["1.1.1.1","not-an-ip"]`), "dns"},
+		{"badtimeout", body(`,"udp_timeout_seconds":-5`), "udp_timeout"},
+		{"badname", body(`,"name":"123"`), "numeric"},
+	} {
+		path := writeConfig(t, dir, tc.name+".json", tc.body)
+		if _, err := LoadTun(path); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: error = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+
+	path := writeConfig(t, dir, "off.json", body(`,"split_tcp":false,"udp_timeout_seconds":30`))
+	c, err := LoadTun(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.SplitTCPEnabled() || c.UDPTimeout().Seconds() != 30 {
+		t.Fatalf("split/timeout = %v %s", c.SplitTCPEnabled(), c.UDPTimeout())
+	}
+}

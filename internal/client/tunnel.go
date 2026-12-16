@@ -403,6 +403,14 @@ func (t *tunnel) onData(ch uint32, pt []byte) error {
 		t.sendUnknownClose(ch)
 		return nil
 	}
+	if c.udp {
+		if !c.enqueueUDP(pt) {
+			// UDP is lossy by design: a full queue drops the datagram
+			// instead of tearing down the whole association.
+			return nil
+		}
+		return nil
+	}
 	if !c.enqueue(writeReq{data: pt}) {
 		go t.sendClose(c)
 		c.close()
@@ -418,14 +426,34 @@ func (t *tunnel) onClose(ch uint32, pt []byte) error {
 	if c == nil {
 		return nil
 	}
+	if c.udp {
+		c.close()
+		return nil
+	}
 	if !c.enqueue(writeReq{closeWrite: true}) {
 		c.close()
 	}
 	return nil
 }
 
-// open dials a target through the agent and returns an established channel.
+// open dials a TCP target through the agent and returns an established channel.
 func (t *tunnel) open(local net.Conn, host string, port int) (*channel, error) {
+	c, err := t.openChannel("tcp", host, port, local)
+	if err != nil {
+		return nil, err
+	}
+	go t.writeLocalLoop(c)
+	return c, nil
+}
+
+// openUDP opens a UDP target through the agent. Datagrams from the target are
+// delivered on c.udpOut; callers send with sendChannelData. There is no local
+// socket for UDP, so no read/write pump is started here.
+func (t *tunnel) openUDP(host string, port int) (*channel, error) {
+	return t.openChannel("udp", host, port, nil)
+}
+
+func (t *tunnel) openChannel(network, host string, port int, local net.Conn) (*channel, error) {
 	t.writeMu.Lock()
 	if t.negotiating || t.closed.Load() {
 		t.writeMu.Unlock()
@@ -457,10 +485,15 @@ func (t *tunnel) open(local net.Conn, host string, port int) (*channel, error) {
 		out:  make(chan writeReq, chanQueueDepth),
 		done: make(chan struct{}),
 	}
+	if network == "udp" {
+		c.udp = true
+		c.out = nil
+		c.udpOut = make(chan []byte, chanQueueDepth)
+	}
 	t.channels[id] = c
 	t.c.activeChans.Add(1)
 	t.chMu.Unlock()
-	req := proto.OpenRequest{Network: "tcp", Host: host, Port: port}
+	req := proto.OpenRequest{Network: network, Host: host, Port: port}
 	err := t.sendEncryptedLocked(sess, proto.TOpen, id, proto.Marshal(req))
 	t.writeMu.Unlock()
 	if err != nil {
@@ -477,7 +510,6 @@ func (t *tunnel) open(local net.Conn, host string, port int) (*channel, error) {
 			return nil, err
 		}
 		c.opened.Store(true)
-		go t.writeLocalLoop(c)
 		return c, nil
 	case <-timer.C:
 		t.sendClose(c)
@@ -626,16 +658,18 @@ func (t *tunnel) failAll(err error) {
 	}
 }
 
-// channel is one proxied TCP stream. Its mutex guards half-close flags; the
-// socket is used outside the mutex so close can always interrupt I/O.
+// channel is one proxied TCP stream or UDP target. Its mutex guards half-close
+// flags; the socket is used outside the mutex so close can always interrupt I/O.
 type channel struct {
 	id      uint32
 	t       *tunnel
 	session *secure.Session
 	conn    net.Conn
+	udp     bool
 
-	out  chan writeReq
-	done chan struct{}
+	out    chan writeReq
+	udpOut chan []byte
+	done   chan struct{}
 
 	result     chan error
 	resultOnce sync.Once
@@ -663,6 +697,25 @@ func (c *channel) enqueue(req writeReq) bool {
 	}
 	select {
 	case c.out <- req:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
+}
+
+func (c *channel) enqueueUDP(b []byte) bool {
+	if c.udpOut == nil || c.done == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	select {
+	case c.udpOut <- b:
 		return true
 	case <-c.done:
 		return false
@@ -727,7 +780,9 @@ func (c *channel) close() {
 	if c.done != nil {
 		close(c.done)
 	}
-	_ = c.conn.Close()
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
 	c.t.removeChannel(c)
 }
 

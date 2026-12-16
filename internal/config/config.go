@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hassan200503/viaduct/internal/auth"
 	"github.com/hassan200503/viaduct/internal/secure"
@@ -111,7 +113,12 @@ type AgentConfig struct {
 	// to prove this node still has internet. Defaults to public DNS
 	// endpoints when empty.
 	EgressProbe []string `json:"egress_probe,omitempty"`
-	LogLevel    string   `json:"log_level"`
+	// EgressInterface pins outbound target connections to a named adapter.
+	// Set it when the agent shares a machine with the TUN front end: without
+	// it those connections follow the TUN routes and UDP loops through the
+	// tunnel. Empty keeps the default route.
+	EgressInterface string `json:"egress_interface,omitempty"`
+	LogLevel        string `json:"log_level"`
 }
 
 // ClientConfig configures the client role.
@@ -139,6 +146,173 @@ type ClientConfig struct {
 	// Defaults to tunnel_fallback.
 	ConnectPolicy string `json:"connect_policy,omitempty"`
 	LogLevel      string `json:"log_level"`
+}
+
+// Defaults for the TUN front end.
+const (
+	DefaultTunProxy      = "socks5://127.0.0.1:1080"
+	DefaultTunName       = "Viaduct"
+	DefaultTunAddress    = "198.18.0.1/15"
+	DefaultTunMTU        = 1400
+	DefaultTunUDPTimeout = 2 * time.Minute
+)
+
+// DefaultTunDNS is the resolver list installed on the TUN adapter. Public
+// resolvers are reachable from the active node; the hotspot's private
+// resolver is not when the node is remote.
+var DefaultTunDNS = []string{"1.1.1.1", "8.8.8.8"}
+
+// TunConfig configures the optional Windows TUN front end ("viaduct tun").
+// It captures the IPv4 default routes, sends UDP through the paired SOCKS5
+// client, and (by default) dials TCP directly on the physical adapter.
+type TunConfig struct {
+	Role string `json:"role"`
+	// Proxy is the client SOCKS5 URL, e.g. socks5://127.0.0.1:11090.
+	Proxy string `json:"proxy,omitempty"`
+	// Name is the Wintun adapter name.
+	Name string `json:"name,omitempty"`
+	// Address is the IPv4 address and prefix assigned to the adapter.
+	Address string `json:"address,omitempty"`
+	MTU     int    `json:"mtu,omitempty"`
+	// PhysicalInterface is the adapter used for direct TCP and to avoid
+	// routing the machine's own traffic back into the TUN. Empty asks
+	// Windows for the best interface before the routes are installed.
+	PhysicalInterface string `json:"physical_interface,omitempty"`
+	// DNS is installed on the TUN adapter. Defaults to public resolvers.
+	DNS []string `json:"dns,omitempty"`
+	// SplitTCP sends TCP straight out of the physical adapter instead of
+	// through the tunnel. This keeps the relay and its zrok path off the
+	// tunnel and avoids a recursive loop. Defaults to true.
+	SplitTCP *bool `json:"split_tcp,omitempty"`
+	// UDPTimeoutSeconds is how long an idle UDP flow is kept. Defaults to
+	// 120.
+	UDPTimeoutSeconds int    `json:"udp_timeout_seconds,omitempty"`
+	LogLevel          string `json:"log_level"`
+}
+
+// SplitTCPEnabled reports whether TCP bypasses the tunnel (the default).
+func (c *TunConfig) SplitTCPEnabled() bool {
+	return c.SplitTCP == nil || *c.SplitTCP
+}
+
+// UDPTimeout returns the configured idle UDP flow timeout.
+func (c *TunConfig) UDPTimeout() time.Duration {
+	return time.Duration(c.UDPTimeoutSeconds) * time.Second
+}
+
+// LoadTun reads, validates and fills defaults for a TUN configuration.
+func LoadTun(path string) (*TunConfig, error) {
+	var c TunConfig
+	if err := loadStrict(path, &c); err != nil {
+		return nil, err
+	}
+	if err := requireRole(c.Role, "tun"); err != nil {
+		return nil, err
+	}
+	if c.Proxy == "" {
+		c.Proxy = DefaultTunProxy
+	}
+	if err := validateSocksProxy(c.Proxy); err != nil {
+		return nil, err
+	}
+	if c.Name == "" {
+		c.Name = DefaultTunName
+	}
+	c.Name = strings.TrimSpace(c.Name)
+	if err := validateTunName(c.Name); err != nil {
+		return nil, err
+	}
+	if c.Address == "" {
+		c.Address = DefaultTunAddress
+	}
+	if err := validateTunAddress(c.Address); err != nil {
+		return nil, err
+	}
+	if c.MTU == 0 {
+		c.MTU = DefaultTunMTU
+	}
+	if c.MTU < 576 || c.MTU > 9000 {
+		return nil, fmt.Errorf("config: mtu %d: must be between 576 and 9000", c.MTU)
+	}
+	c.PhysicalInterface = strings.TrimSpace(c.PhysicalInterface)
+	if len(c.DNS) == 0 {
+		c.DNS = append([]string(nil), DefaultTunDNS...)
+	}
+	for _, d := range c.DNS {
+		if ip := net.ParseIP(d); ip == nil || ip.To4() == nil {
+			return nil, fmt.Errorf("config: dns %q: must be an IPv4 address", d)
+		}
+	}
+	if c.UDPTimeoutSeconds == 0 {
+		c.UDPTimeoutSeconds = int(DefaultTunUDPTimeout / time.Second)
+	}
+	if c.UDPTimeoutSeconds < 1 || c.UDPTimeoutSeconds > 3600 {
+		return nil, fmt.Errorf("config: udp_timeout_seconds %d: must be between 1 and 3600", c.UDPTimeoutSeconds)
+	}
+	c.LogLevel = normalizeLogLevel(c.LogLevel)
+	return &c, nil
+}
+
+func validateSocksProxy(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("config: proxy: %w", err)
+	}
+	if u.Scheme != "socks5" && u.Scheme != "socks5h" {
+		return fmt.Errorf("config: proxy %q: scheme must be socks5", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("config: proxy %q: address is required", raw)
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err != nil {
+		return fmt.Errorf("config: proxy %q: must be host:port", raw)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("config: proxy %q: must not have a path", raw)
+	}
+	return nil
+}
+
+func validateTunName(name string) error {
+	if name == "" {
+		return errors.New("config: name is required")
+	}
+	if len(name) > 128 {
+		return errors.New("config: name: must be at most 128 characters")
+	}
+	if allDigits(name) {
+		return fmt.Errorf("config: name %q: must not be numeric", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("config: name %q: contains control characters", name)
+		}
+	}
+	return nil
+}
+
+func validateTunAddress(addr string) error {
+	ip, ipnet, err := net.ParseCIDR(addr)
+	if err != nil {
+		return fmt.Errorf("config: address %q: %w", addr, err)
+	}
+	if ip.To4() == nil || ipnet.IP.To4() == nil {
+		return fmt.Errorf("config: address %q: must be IPv4", addr)
+	}
+	ones, bits := ipnet.Mask.Size()
+	if bits != 32 || ones < 8 || ones > 30 {
+		return fmt.Errorf("config: address %q: prefix must be between /8 and /30", addr)
+	}
+	return nil
+}
+
+func allDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // LoadRelay reads, validates and resolves a relay configuration.
@@ -354,6 +528,7 @@ func LoadAgent(path string) (*AgentConfig, error) {
 	if len(c.EgressProbe) == 0 {
 		c.EgressProbe = append([]string(nil), DefaultEgressProbe...)
 	}
+	c.EgressInterface = strings.TrimSpace(c.EgressInterface)
 	c.LogLevel = normalizeLogLevel(c.LogLevel)
 	return &c, nil
 }

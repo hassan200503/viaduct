@@ -24,6 +24,7 @@ import (
 	"github.com/hassan200503/viaduct/internal/certgen"
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/link"
+	"github.com/hassan200503/viaduct/internal/netif"
 	"github.com/hassan200503/viaduct/internal/status"
 	"github.com/hassan200503/viaduct/internal/version"
 )
@@ -63,6 +64,10 @@ type Agent struct {
 	// reconnect tries it before the rest of the candidate list.
 	lastGood atomic.Pointer[string]
 
+	// egress pins target and probe dials to a physical adapter when the
+	// agent shares a machine with the TUN front end.
+	egress *netif.Binder
+
 	mu     sync.Mutex
 	tunnel *tunnel
 }
@@ -86,6 +91,14 @@ func New(cfg *config.AgentConfig, logger *slog.Logger) (*Agent, error) {
 	}
 	a := &Agent{cfg: cfg, log: logger, tlsCfg: tlsCfg, token: token, e2eKey: e2eKey, start: time.Now()}
 	a.egressState.Store(-1)
+	if cfg.EgressInterface != "" {
+		binder, err := netif.New(cfg.EgressInterface)
+		if err != nil {
+			return nil, fmt.Errorf("agent: egress_interface: %w", err)
+		}
+		a.egress = binder
+		logger.Info("agent egress pinned to interface", "interface", binder.Name())
+	}
 	return a, nil
 }
 
@@ -276,6 +289,7 @@ func (a *Agent) probeEgress(ctx context.Context) {
 	for _, target := range targets {
 		go func(addr string) {
 			d := &net.Dialer{Timeout: egressDialTimeout}
+			a.egress.Apply(d)
 			conn, err := d.DialContext(ctx, "tcp", addr)
 			if err == nil {
 				_ = conn.Close()
