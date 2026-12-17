@@ -374,6 +374,11 @@ $hasRelay  = $vprocs | Where-Object { $_.CommandLine -like '*relay -config*' -an
 $hasClient = $vprocs | Where-Object { $_.CommandLine -like '*client -config*' -and $_.CommandLine -like '*run\production*' }
 $hasNode1  = $vprocs | Where-Object { $_.CommandLine -like '*agent -config*' -and $_.CommandLine -like '*node-sim*' }
 
+# Full TUN mode: the phone node reaches the relay over the LAN, so zrok
+# shares and local standby nodes are not needed. Starting them would add
+# tunnel traffic and could fail over to this PC's own connection.
+$tunActive = [bool](Get-NetAdapter -Name 'Viaduct' -ErrorAction SilentlyContinue)
+
 # Self-repair: a bring-up that died mid-flight can leave enroll.base_url as
 # PENDING (the relay refuses to start on it). Heal from the last confirmed
 # wizard URL so the relay comes back on this pass instead of crash-looping.
@@ -390,7 +395,7 @@ try {
     }
 } catch { }
 
-if (-not $hasPriv) {
+if (-not $hasPriv -and -not $tunActive) {
     Start-Process -FilePath $zrok `
         -ArgumentList 'share private -s viaduct-relay --headless 127.0.0.1:7443' `
         -WindowStyle Hidden `
@@ -399,7 +404,7 @@ if (-not $hasPriv) {
     Write-Output ("{0}: restarted private share (viaduct-relay)" -f (Get-Date -Format o))
 }
 
-if (-not $hasPub) {
+if (-not $hasPub -and -not $tunActive) {
     # Release the wizard name from its backendless share, re-reserve it, and
     # republish a fresh share bound to the same name (same public URL).
     & $zrok delete share public:do591xskc0aa 2>&1 | Out-Null
@@ -430,7 +435,7 @@ if (-not $hasClient) {
     Write-Output ("{0}: restarted client" -f (Get-Date -Format o))
 }
 
-if (-not $hasNode1) {
+if (-not $hasNode1 -and -not $tunActive) {
     Start-Process -FilePath $exe `
         -ArgumentList ('agent -config "{0}\node-sim\agent.json"' -f $prod) `
         -WindowStyle Hidden `
@@ -445,7 +450,7 @@ if (-not $hasNode1) {
 # deliberately not started here.
 $nodeLoop = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
     Where-Object { $_.CommandLine -like '*ViaductNode*run-viaduct.bat*' }
-if (-not $nodeLoop) {
+if (-not $nodeLoop -and -not $tunActive) {
     $nodeBat = "$env:LOCALAPPDATA\ViaductNode\run-viaduct.bat"
     if (Test-Path $nodeBat) {
         Start-Process cmd -ArgumentList "/c", $nodeBat -WindowStyle Hidden

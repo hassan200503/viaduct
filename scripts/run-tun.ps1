@@ -1,8 +1,9 @@
 # Run the optional Windows TUN front end, requesting elevation if needed.
 #
-# UDP (WebRTC media) goes through the Viaduct tunnel while TCP bypasses it on
-# the physical adapter. Start the client first. Stop with Ctrl+C so routes and
-# adapter settings are removed.
+# UDP (WebRTC media) always goes through the Viaduct tunnel. TCP goes through
+# the tunnel too when the config sets "split_tcp": false (full tunnel); with
+# the default it bypasses the tunnel on the physical adapter. Start the client
+# first. Stop with Ctrl+C so routes and adapter settings are removed.
 #
 # Usage:
 #   .\scripts\run-tun.ps1                         (uses run\production\tun.json if
@@ -53,5 +54,11 @@ $logDir = Join-Path $root "run"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $log = Join-Path $logDir "tun.log"
 
-& $exe tun -config $Config 2>&1 | Tee-Object -FilePath $log -Append
-exit $LASTEXITCODE
+# Wintun writes progress lines (for example "Using existing driver") to
+# stderr. With ErrorActionPreference=Stop, PowerShell would treat those as a
+# terminating error and kill the TUN. Keep them as plain log text instead.
+$ErrorActionPreference = "Continue"
+& $exe tun -config $Config 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+$code = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+exit $code
