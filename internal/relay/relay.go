@@ -1097,7 +1097,7 @@ func (s *Server) handle(p *peer, f proto.Frame) error {
 		return errors.New("authentication frame after authentication")
 	case proto.TStatus:
 		return errors.New("STATUS is relay-to-client only")
-	case proto.TSessionInit, proto.TSessionAck, proto.TOpen, proto.TOpenOK, proto.TOpenErr, proto.TData, proto.TClose:
+	case proto.TSessionInit, proto.TSessionAck, proto.TOpen, proto.TOpenOK, proto.TOpenErr, proto.TData, proto.TClose, proto.TWindowUpdate:
 		return s.forward(p, f)
 	default:
 		return fmt.Errorf("unknown frame type %d", f.Type)
@@ -1108,13 +1108,13 @@ func (s *Server) forward(p *peer, f proto.Frame) error {
 	switch p.role {
 	case "client":
 		switch f.Type {
-		case proto.TSessionInit, proto.TOpen, proto.TData, proto.TClose:
+		case proto.TSessionInit, proto.TOpen, proto.TData, proto.TClose, proto.TWindowUpdate:
 		default:
 			return fmt.Errorf("frame %s not allowed from client", f.Type)
 		}
 	case "agent":
 		switch f.Type {
-		case proto.TSessionAck, proto.TOpenOK, proto.TOpenErr, proto.TData, proto.TClose:
+		case proto.TSessionAck, proto.TOpenOK, proto.TOpenErr, proto.TData, proto.TClose, proto.TWindowUpdate:
 		default:
 			return fmt.Errorf("frame %s not allowed from agent", f.Type)
 		}

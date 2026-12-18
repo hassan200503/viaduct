@@ -43,6 +43,7 @@ type tunnel struct {
 	hb     time.Duration
 
 	writeMu sync.Mutex
+	flow    atomic.Bool
 	session atomic.Pointer[secure.Session]
 
 	chMu     sync.Mutex
@@ -156,7 +157,7 @@ func (t *tunnel) handle(f proto.Frame) error {
 	}
 
 	switch f.Type {
-	case proto.TOpen, proto.TData, proto.TClose:
+	case proto.TOpen, proto.TData, proto.TClose, proto.TWindowUpdate:
 	case proto.TOpenOK, proto.TOpenErr:
 		return fmt.Errorf("agent: %s is agent-to-client only", f.Type)
 	default:
@@ -180,6 +181,8 @@ func (t *tunnel) handle(f proto.Frame) error {
 		return t.onOpen(f.Channel, pt)
 	case proto.TData:
 		return t.onData(f.Channel, pt)
+	case proto.TWindowUpdate:
+		return t.onWindowUpdate(f.Channel, pt)
 	default:
 		return t.onClose(f.Channel, pt)
 	}
@@ -226,9 +229,11 @@ func (t *tunnel) onSessionInit(f proto.Frame) error {
 		return err
 	}
 	t.failAll("new session")
+	flowOn := init.FlowControl
+	t.flow.Store(flowOn)
 	t.writeMu.Lock()
 	t.session.Store(sess)
-	ack := proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID}
+	ack := proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID, FlowControl: flowOn}
 	err = t.writeJSONLocked(proto.TSessionAck, ack)
 	t.writeMu.Unlock()
 	if err != nil {
@@ -342,6 +347,9 @@ func (t *tunnel) writeTarget(c *channel) {
 				c.close()
 				return
 			}
+			if c.flow {
+				_ = t.sendEncrypted(proto.TWindowUpdate, c.id, proto.Marshal(proto.WindowUpdate{Frames: 1}), c.session)
+			}
 			t.a.bytesOut.Add(uint64(len(req.data)))
 		}
 	}
@@ -352,6 +360,9 @@ func (t *tunnel) readTarget(c *channel) {
 	for {
 		n, err := c.read(buf)
 		if n > 0 {
+			if !c.waitCredit() {
+				return
+			}
 			if sendErr := t.sendEncrypted(proto.TData, c.id, buf[:n], c.session); sendErr != nil {
 				c.close()
 				return
@@ -374,6 +385,25 @@ func (t *tunnel) readTarget(c *channel) {
 			return
 		}
 	}
+}
+
+func (t *tunnel) onWindowUpdate(ch uint32, pt []byte) error {
+	if ch == proto.ChannelControl || len(pt) > proto.MaxControlLen {
+		return errors.New("agent: invalid WINDOW_UPDATE")
+	}
+	var up proto.WindowUpdate
+	if err := proto.Unmarshal(pt, &up); err != nil {
+		return err
+	}
+	if up.Frames < 1 || up.Frames > chanQueueDepth {
+		return errors.New("agent: invalid window update")
+	}
+	c := t.channel(ch)
+	if c == nil || !c.flow {
+		return nil
+	}
+	c.grant(up.Frames)
+	return nil
 }
 
 func (t *tunnel) onData(ch uint32, pt []byte) error {
@@ -502,6 +532,8 @@ type channel struct {
 	t       *tunnel
 	session *secure.Session
 	udp     bool
+	flow    bool
+	credit  chan struct{}
 
 	out  chan writeReq
 	done chan struct{}
@@ -519,13 +551,46 @@ type writeReq struct {
 }
 
 func newChannel(id uint32, t *tunnel, sess *secure.Session, udp bool) *channel {
-	return &channel{
+	c := &channel{
 		id:      id,
 		t:       t,
 		session: sess,
 		udp:     udp,
-		out:     make(chan writeReq, chanQueueDepth),
+		out:     make(chan writeReq, chanQueueDepth+1),
 		done:    make(chan struct{}),
+	}
+	if !udp && t.flow.Load() {
+		c.flow = true
+		c.credit = make(chan struct{}, chanQueueDepth)
+		for i := 0; i < chanQueueDepth; i++ {
+			c.credit <- struct{}{}
+		}
+	}
+	return c
+}
+
+// waitCredit takes one data-frame send credit when flow control is active.
+// It returns false if the channel closes while waiting.
+func (c *channel) waitCredit() bool {
+	if !c.flow {
+		return true
+	}
+	select {
+	case <-c.credit:
+		return true
+	case <-c.done:
+		return false
+	}
+}
+
+// grant returns credits received from the peer, bounded by the window size.
+func (c *channel) grant(frames int) {
+	for i := 0; i < frames; i++ {
+		select {
+		case c.credit <- struct{}{}:
+		default:
+			return
+		}
 	}
 }
 

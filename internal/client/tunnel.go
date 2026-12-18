@@ -59,6 +59,7 @@ type tunnel struct {
 	hb     time.Duration
 
 	writeMu     sync.Mutex
+	flow        atomic.Bool
 	session     atomic.Pointer[secure.Session]
 	pending     *secure.Session
 	pendingID   string
@@ -174,7 +175,7 @@ func (t *tunnel) handle(f proto.Frame) error {
 	}
 
 	switch f.Type {
-	case proto.TOpenOK, proto.TOpenErr, proto.TData, proto.TClose:
+	case proto.TOpenOK, proto.TOpenErr, proto.TData, proto.TClose, proto.TWindowUpdate:
 	case proto.TOpen:
 		return errors.New("client: OPEN is client-to-agent only")
 	default:
@@ -200,6 +201,8 @@ func (t *tunnel) handle(f proto.Frame) error {
 		return t.onOpenErr(f.Channel, pt)
 	case proto.TData:
 		return t.onData(f.Channel, pt)
+	case proto.TWindowUpdate:
+		return t.onWindowUpdate(f.Channel, pt)
 	default:
 		return t.onClose(f.Channel, pt)
 	}
@@ -276,6 +279,7 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 		return errors.New("client: invalid PEER_READY")
 	}
 	t.c.sessionActive.Store(false)
+	t.flow.Store(false)
 	t.c.notifyDash()
 	t.writeMu.Lock()
 	t.negotiating = true
@@ -296,7 +300,7 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 	t.pendingID = sid
 	t.ackGen++
 	gen := t.ackGen
-	init := proto.SessionInit{Version: int(proto.Version), SessionID: sid}
+	init := proto.SessionInit{Version: int(proto.Version), SessionID: sid, FlowControl: true}
 	err = t.conn.Send(proto.Frame{
 		Version: proto.Version, Type: proto.TSessionInit, Payload: proto.Marshal(init),
 	})
@@ -338,7 +342,9 @@ func (t *tunnel) onSessionAck(f proto.Frame) error {
 	t.pending = nil
 	t.pendingID = ""
 	t.negotiating = false
+	flowOn := ack.FlowControl
 	t.writeMu.Unlock()
+	t.flow.Store(flowOn)
 	t.c.sessionActive.Store(true)
 	t.c.notifyDash()
 	t.c.events.Add("info", "End-to-end session established")
@@ -418,6 +424,25 @@ func (t *tunnel) onData(ch uint32, pt []byte) error {
 	return nil
 }
 
+func (t *tunnel) onWindowUpdate(ch uint32, pt []byte) error {
+	if ch == proto.ChannelControl || len(pt) > proto.MaxControlLen {
+		return errors.New("client: invalid WINDOW_UPDATE")
+	}
+	var up proto.WindowUpdate
+	if err := proto.Unmarshal(pt, &up); err != nil {
+		return err
+	}
+	if up.Frames < 1 || up.Frames > chanQueueDepth {
+		return errors.New("client: invalid window update")
+	}
+	c := t.channel(ch)
+	if c == nil || !c.flow {
+		return nil
+	}
+	c.grant(up.Frames)
+	return nil
+}
+
 func (t *tunnel) onClose(ch uint32, pt []byte) error {
 	if ch == proto.ChannelControl || len(pt) != 0 {
 		return errors.New("client: invalid CLOSE")
@@ -482,13 +507,19 @@ func (t *tunnel) openChannel(network, host string, port int, local net.Conn) (*c
 	}
 	c := &channel{
 		id: id, t: t, session: sess, conn: local, result: make(chan error, 1),
-		out:  make(chan writeReq, chanQueueDepth),
+		out:  make(chan writeReq, chanQueueDepth+1),
 		done: make(chan struct{}),
 	}
 	if network == "udp" {
 		c.udp = true
 		c.out = nil
 		c.udpOut = make(chan []byte, chanQueueDepth)
+	} else if t.flow.Load() {
+		c.flow = true
+		c.credit = make(chan struct{}, chanQueueDepth)
+		for i := 0; i < chanQueueDepth; i++ {
+			c.credit <- struct{}{}
+		}
 	}
 	t.channels[id] = c
 	t.c.activeChans.Add(1)
@@ -538,6 +569,9 @@ func (t *tunnel) writeLocalLoop(c *channel) {
 				c.close()
 				return
 			}
+			if c.flow {
+				t.sendWindowUpdate(c, 1)
+			}
 			t.c.bytesDown.Add(uint64(len(req.data)))
 		}
 	}
@@ -553,6 +587,9 @@ func (t *tunnel) pumpLocalFrom(c *channel, r io.Reader, prefix []byte) {
 		if n > proto.MaxDataLen {
 			n = proto.MaxDataLen
 		}
+		if !c.waitCredit() {
+			return
+		}
 		if sendErr := t.sendChannelData(c, prefix[:n]); sendErr != nil {
 			c.close()
 			return
@@ -564,6 +601,9 @@ func (t *tunnel) pumpLocalFrom(c *channel, r io.Reader, prefix []byte) {
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
+			if !c.waitCredit() {
+				return
+			}
 			if sendErr := t.sendChannelData(c, buf[:n]); sendErr != nil {
 				c.close()
 				return
@@ -593,6 +633,19 @@ func (t *tunnel) sendChannelData(c *channel, b []byte) error {
 		return errChannelGone
 	}
 	return t.sendEncryptedLocked(sess, proto.TData, c.id, b)
+}
+
+func (t *tunnel) sendWindowUpdate(c *channel, frames int) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	if c.closed.Load() {
+		return
+	}
+	sess := t.session.Load()
+	if sess == nil || sess != c.session {
+		return
+	}
+	_ = t.sendEncryptedLocked(sess, proto.TWindowUpdate, c.id, proto.Marshal(proto.WindowUpdate{Frames: frames}))
 }
 
 func (t *tunnel) sendClose(c *channel) {
@@ -666,6 +719,8 @@ type channel struct {
 	session *secure.Session
 	conn    net.Conn
 	udp     bool
+	flow    bool
+	credit  chan struct{}
 
 	out    chan writeReq
 	udpOut chan []byte
@@ -726,6 +781,32 @@ func (c *channel) enqueueUDP(b []byte) bool {
 
 func (c *channel) signal(err error) {
 	c.resultOnce.Do(func() { c.result <- err })
+}
+
+// waitCredit takes one data-frame send credit when flow control is active.
+// It returns false if the channel closes while waiting.
+func (c *channel) waitCredit() bool {
+	if !c.flow {
+		return true
+	}
+	select {
+	case <-c.credit:
+		return true
+	case <-c.done:
+		return false
+	}
+}
+
+// grant returns credits received from the peer. The channel capacity bounds
+// outstanding credits so a duplicate or oversized update cannot grow it.
+func (c *channel) grant(frames int) {
+	for i := 0; i < frames; i++ {
+		select {
+		case c.credit <- struct{}{}:
+		default:
+			return
+		}
+	}
 }
 
 func (c *channel) writeLocal(b []byte) error {

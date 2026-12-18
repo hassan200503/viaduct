@@ -77,6 +77,9 @@ type PeerLost struct {
 type SessionInit struct {
 	Version   int    `json:"version"`
 	SessionID string `json:"session_id"`
+	// FlowControl advertises per-channel credit flow control for this
+	// session. Older peers ignore the field and never acknowledge it.
+	FlowControl bool `json:"flow_control,omitempty"`
 }
 
 // SessionAck is sent by the agent once a SESSION_INIT has installed the new
@@ -85,6 +88,16 @@ type SessionInit struct {
 type SessionAck struct {
 	Version   int    `json:"version"`
 	SessionID string `json:"session_id"`
+	// FlowControl is true only when the agent also supports credit flow
+	// control and the client offered it in SessionInit.
+	FlowControl bool `json:"flow_control,omitempty"`
+}
+
+// WindowUpdate returns per-channel send credit (in DATA frames) to the peer.
+// It is carried encrypted inside the end-to-end session on the channel it
+// credits.
+type WindowUpdate struct {
+	Frames int `json:"frames"`
 }
 
 // OpenRequest asks the agent to dial a TCP or UDP target.

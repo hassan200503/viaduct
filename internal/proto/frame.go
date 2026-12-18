@@ -47,6 +47,7 @@ const (
 	TShutdown      Type = 18
 	TSessionAck    Type = 19
 	TControl       Type = 20
+	TWindowUpdate  Type = 21
 )
 
 func (t Type) String() string {
@@ -91,6 +92,8 @@ func (t Type) String() string {
 		return "SESSION_ACK"
 	case TControl:
 		return "CONTROL"
+	case TWindowUpdate:
+		return "WINDOW_UPDATE"
 	default:
 		return fmt.Sprintf("TYPE(%d)", uint8(t))
 	}
