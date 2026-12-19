@@ -1,6 +1,7 @@
 # Always-on relay hosting (no card, instant setup)
 
-Status: **planned — no relay host exists yet** (2026-12-19).
+Status: **deployed on shellter.me** (2026-12-19). See "Live deployment"
+below.
 
 The production relay used to run on the owner's Windows PC through a zrok
 overlay. That PC deployment has been removed completely, and all further work
@@ -94,28 +95,84 @@ Observed pages on 2026-12-19:
   nodes dial `<gateway IPv4>:<public port>`.
 - Check available nodes first (some are "Full", e.g. US-OpenVZ-2/3, EU-1).
 
-## Deployment checklist (remaining work)
+## Live deployment (2026-12-19)
 
-1. Owner creates the Telegram ID and Woiden account, creates the VPS, requests
-   the public IPv4 port, and sends: public IPv4, SSH port, exposed port
-   range, IPv6 address and root password.
-2. From the PC, SSH in over the public IPv4. Confirm OS, architecture and
-   init system. Add the deploy public key to root's `authorized_keys`, verify
-   key login, then disable password SSH.
-3. Build the relay for Linux:
-   `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o viaduct-linux-amd64 ./cmd/viaduct`.
-4. Generate fresh PKI on the PC:
-   `viaduct init --relay-host <public IPv4> --relay-ip <public IPv4> --relay-addr <public IPv4>:<relayPort> --out <dir>`.
-   Keep `ca-key.pem` offline on the PC. Never copy it to the host.
-5. Install on the host: binary, `relay.json`, `ca.pem`, `relay.pem`,
-   `relay-key.pem`. Start the relay under systemd (or tmux + restart loop).
-6. Verify from the PC: TCP/TLS to the public IPv4 port answers, relay
-   `/status` is healthy, and the agent and client pair through the relay.
-7. Configure the PC client and the campus agent to dial the remote relay.
-   Do not enable the Windows system proxy, TUN or autostart on the PC.
-8. Delete the Temp SSH keys, the FreeBSD binary and any build leftovers.
-9. Record the live host details and results here (no private keys, no
-   passwords in the repo).
+- Host: shellter.me FreeBSD 15.1 shared shell, user `hassan03`
+  (`ssh hassan03@s.shellter.me -p 2222`), relay directory
+  `/home/hassan03/viaduct`.
+- Public endpoint: `193.200.238.186:48450` (TCP, from the account's IPv4 port
+  slot `193.200.238.186` ports 48450–48499). IPv6 addresses
+  `2a03:94e0:257e:172::1`–`::3` are available but the PC has no IPv6.
+- Binary: `dist/viaduct-freebsd-amd64` (FreeBSD x86-64, static), built from
+  commit `4141fae`.
+- Files on host: `viaduct-freebsd-amd64`, `relay.json`, `ca.pem`,
+  `relay.pem`, `relay-key.pem`, `start.sh`, `relay.log`. `ca-key.pem` stays
+  only on the PC (`secrets/relay-pki`).
+- Process control: no systemd and no root. The relay runs in a detached `tmux`
+  session `viaduct` inside a restart loop; `start.sh` recreates the session
+  if it is absent. Crontab runs `start.sh` at `@reboot` and every 5 minutes.
+- PKI was generated fresh on the PC with
+  `viaduct init --relay-host 193.200.238.186 --relay-ip 193.200.238.186 --relay-addr 193.200.238.186:48450 --relay-listen 0.0.0.0:48450`.
+- Verified from the PC: `openssl s_client` to `193.200.238.186:48450` with
+  the client cert returned `CONNECTION ESTABLISHED`, TLSv1.3, peer
+  `O=Viaduct, CN=193.200.238.186`, `Verification: OK`.
+- Verified end to end through the remote relay: a temporary agent and client
+  on the PC paired via the relay
+  (`agent_connected: true, client_connected: true, paired: true,
+  session_active: true`) and a SOCKS5 fetch of `http://example.com/` returned
+  HTTP 200. Both were stopped after the test; the PC stays clean.
+- Verified recovery: `~/viaduct/start.sh` brought the tmux session back after
+  a stop and the relay logged `relay listening` again.
+- Limits: the relay is a single point of failure; shellter.me has no SLA, no
+  root, and a shared host. The site banner states "no tunnels / proxies / exit
+  nodes" — the relay is a traffic forwarder, so an admin could suspend the
+  account. The account is archived after 90 days without a login. The relay
+  dies with the host until cron/`start.sh` restarts it.
+
+## Deployment checklist (state)
+
+Done on 2026-12-19 (shellter.me path; the Woiden/Hax steps below were not
+used):
+
+- [x] Account created, SSH key added, key login works
+  (`ssh hassan03@s.shellter.me -p 2222`). No root; FreeBSD 15.1 shared host.
+- [x] Port slot read from the login banner: `193.200.238.186` TCP
+  48450–48499; relay uses 48450.
+- [x] FreeBSD relay built: `dist/viaduct-freebsd-amd64`.
+- [x] Fresh PKI generated on the PC in `secrets/relay-pki`; `ca-key.pem`
+  kept on the PC only.
+- [x] Files copied to `~/viaduct`; relay started in tmux with a restart loop,
+  `start.sh` and crontab (`@reboot`, `*/5`).
+- [x] Verified: TLS 1.3 with client cert from the PC, and a temporary
+  agent+client pair through the relay with a SOCKS5 HTTP 200 fetch.
+- [x] Live details recorded in this file and `STATUS.md` (no keys or
+  passwords in the repo).
+
+Still to do:
+
+- [ ] Put a real campus agent on the new relay (use `agent.json` or enroll a
+  node). Until then, egress is unproven beyond the PC test.
+- [ ] Run the PC client with `client.json` only when needed. Do not enable
+  the Windows system proxy, TUN or autostart on the PC.
+- [ ] Delete the old temp files outside the repo: `%TEMP%\viaduct-oracle-key`
+  (`.pub`) and the old FreeBSD build in `/tmp`.
+- [ ] Confirm the host policy with `#shellter @ IRCnet`; if the relay is not
+  allowed, move to Woiden.id / Hax.co.id / a small paid VPS using the same
+  config shape (a `linux/amd64` build is enough there).
+- [ ] Keep the shellter.me account active (login at least once every 90 days).
+
+Original reference steps (generic VPS, kept for a future move):
+
+1. Create the VPS and open the relay TCP port (7443 or the host's port slot).
+2. SSH in. Confirm OS, architecture and init system. Use key login and turn
+   off password SSH where root is available.
+3. Build the relay: `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o viaduct-linux-amd64 ./cmd/viaduct`.
+4. Generate fresh PKI on the PC with `viaduct init` (`--relay-host`,
+   `--relay-ip`, `--relay-addr`). Keep `ca-key.pem` off the host.
+5. Install binary, `relay.json`, `ca.pem`, `relay.pem`, `relay-key.pem`.
+   Start under systemd, or tmux + restart loop when there is no root.
+6. Verify TCP/TLS from the PC, relay `/status`, and an agent–client pair.
+7. Enable `/status` checks and record the result here.
 
 ## Fallbacks
 

@@ -2,7 +2,52 @@
 
 Updated: 2026-12-19
 
-## State as of 2026-12-19: PC cleaned; relay moving to an always-on host
+## State as of 2026-12-19: relay live on shellter.me
+
+Remote relay deployed and verified (see `docs/relay-hosting.md` → "Live
+deployment"):
+
+- Host: shellter.me FreeBSD 15.1 shell, user `hassan03`, relay dir
+  `/home/hassan03/viaduct`.
+- Public endpoint: `193.200.238.186:48450` (TCP, from the account's IPv4 port
+  slot). Health port `127.0.0.1:8081` is host-local only.
+- Binary `dist/viaduct-freebsd-amd64` built from `4141fae`; fresh PKI in
+  `secrets/relay-pki` on the PC (`ca-key.pem` stays on the PC only).
+- Runs in a detached tmux session with a restart loop; `start.sh` + crontab
+  (`@reboot`, every 5 min) recreate it. No systemd, no root on the host.
+- Verified from the PC: TLS 1.3 handshake with client cert to the public
+  port, and a temporary agent + client paired through the relay with a SOCKS5
+  fetch returning HTTP 200 (both stopped afterwards; PC stays clean).
+- Host choice: shellter.me (FreeBSD shared shell) was picked instead of
+  Woiden.id. The site banner states "no tunnels / proxies / exit nodes"; an
+  admin can suspend the account. There is no SLA, no root, no systemd, and
+  the account is archived after 90 days without a login.
+
+### What remains
+
+Deployment:
+
+- Run a real agent on the campus network with the new relay details (enroll
+  it or use `agent.json`), then run the PC client with `client.json` only when
+  needed. Do not enable the Windows system proxy, TUN or autostart on the PC.
+- Prove traffic through a real campus agent (the only e2e test so far used a
+  temporary PC agent as egress).
+- Delete old temp files outside the repo: `%TEMP%\viaduct-oracle-key(.pub)`
+  and the old FreeBSD build in `/tmp`.
+- Ask in `#shellter @ IRCnet` if the relay is allowed, or plan a move to a
+  host that permits a TCP relay (Woiden.id / Hax.co.id / small paid VPS).
+- Log in to shellter.me at least once every 90 days so the account is not
+  archived, and keep a copy of `secrets/relay-pki` (only on the PC, never in
+  git).
+
+Application work (unchanged): privileged TUN run and WebRTC validation,
+remote 2–5 km node / WAN-loss drill, real phone Termux install, uninterrupted
+24-hour soak on the real path, and real Pi / campus Wi-Fi validation.
+
+## Earlier state as of 2026-12-19: PC cleaned; relay moving to an always-on host
+
+Note: this section is history. The relay is now live on shellter.me (see the
+top of this file); the Woiden/Hax plan below was not used.
 
 All local viaduct configuration and network changes were removed from the
 owner's Windows PC so it is back to its pre-viaduct state. Future work is
@@ -45,15 +90,8 @@ New direction:
   `/tmp/viaduct-relay-freebsd-amd64`. A `linux/amd64` build is needed for
   Woiden/Hax.
 
-Remaining work: owner creates the Telegram ID, Woiden account and VPS, then
-requests the public port and sends the connection details. After that: build
-`linux/amd64`, install the deploy key, disable password SSH, deploy the relay
-with fresh PKI (keep `ca-key.pem` off the host), start it persistently, verify
-from the PC, point the PC client and campus agent at the remote relay, and
-clean the Temp files. Existing application work is unchanged: privileged TUN
-run and WebRTC validation, remote 2–5 km node / WAN-loss drill, real phone
-Termux install, uninterrupted 24-hour soak on the real path, and real Pi /
-campus Wi-Fi validation.
+The old Woiden/Hax plan (owner creates Telegram ID, account and VPS) is no
+longer active. See "What remains" at the top for the current list.
 
 ## Current state
 
@@ -72,6 +110,7 @@ campus Wi-Fi validation.
 | Real hardware validation | **partial (2026-12-16)** — a same-LAN phone node carried client traffic; a remote-node WAN-loss drill still needs independent egress | `RUNBOOK.md`; LAN drill below; no-link case is physically impossible |
 | Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
 | Production deployment on zrok (no VPS) | **was deployed & verified live; removed from the PC 2026-12-19** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log; cleanup notes above |
+| Remote relay on shellter.me | **deployed & verified 2026-12-19** | `docs/relay-hosting.md` → "Live deployment"; endpoint `193.200.238.186:48450`; real campus agent still to do |
 | Android/Termux installs | **fixed & deployed** | `internal/androiddns` (Tailscale dnsproxyd, BSD-3-Clause); `viaduct dns`; installer DNS preflight; 14/14 WSL tests; served manifest hashes updated |
 | Node wizard + dashboard node switching | complete | RUNBOOK §0c; `internal/nodewizard`; switch UI in `internal/client/dashboard` |
 | 24 h virtual soak | **interrupted — no continuous-24 h claim** | 648 samples, 647 ok over ~21 h wall-clock; host sleep (2 large gaps) + app restart killed it at 17:24:52Z; details below |
