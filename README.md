@@ -55,9 +55,11 @@ contribute an egress node by tapping a single link.
 
 The system is validated to an unusually high standard for a personal project:
 byte-exact protocol checks, seeded fault schedules, fuzzed parsers, a
-hardware-free full-deployment proof, and a 24-hour endurance soak — all
-reproducible from this repository. What has and has not been proven is stated
-explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
+hardware-free full-deployment proof, and an endurance soak — all reproducible
+from this repository. What has and has not been proven is stated explicitly
+in [`STATUS.md`](STATUS.md); the 24-hour soak was interrupted by host sleep
+and an app restart, so no continuous-24 h claim is made. Nothing in this
+README overclaims.
 
 ---
 
@@ -104,7 +106,7 @@ explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
   has internet.
 - Enrolled nodes receive the relay's private LAN addresses as
   `relay_candidates`, so a node on the same network can reconnect over the
-  LAN when the public zrok path is down.
+  LAN when the primary relay path is down.
 - One-click node switching from the dashboard (promote any online node).
 - Per-node revocation; revoking a shared wizard link revokes every node it
   enrolled.
@@ -118,8 +120,9 @@ explicitly in [`STATUS.md`](STATUS.md). Nothing in this README overclaims.
 - The wizard page detects the visitor's platform and shows exactly one
   primary action: Windows opens with an automatic installer download,
   Android shows one copy-paste Termux command, Linux/Mac one shell line.
-- Enrolled nodes connect out to the relay through a free zrok private share,
-  so contributors need no accounts, no port forwarding and no configuration.
+- Enrolled nodes dial a relay address they can reach. In the no-VPS topology
+  that is a free zrok private share; with a VPS relay it is the relay's public
+  port. Contributors need no accounts, no port forwarding and no configuration.
 - The public queue view (`/q`) exposes node ids and states only — never
   tokens.
 
@@ -171,6 +174,12 @@ client with SOCKS5 + HTTP proxy + dashboard, and your first minted wizard
 links. On Windows the HTTP proxy is also installed as the per-user system
 proxy automatically. It is idempotent and safe to re-run.
 
+This topology keeps the relay on your Windows PC. For a relay that stays up
+when your PC is off, run the same relay binary on a small public VPS that
+accepts inbound TCP on the relay port ([`docs/relay-hosting.md`](docs/relay-hosting.md),
+[`RUNBOOK.md`](RUNBOOK.md) section 5). Your PC then runs only the client when
+you need the tunnel, with no system proxy, TUN or autostart.
+
 ```powershell
 git clone https://github.com/hassan200503/viaduct.git
 cd viaduct
@@ -215,7 +224,7 @@ optional Windows TUN front end closes that gap:
 - IPv4 UDP (STUN/RTP/RTCP, QUIC) is captured and sent through the Viaduct
   tunnel to the active node.
 - TCP stays on the physical adapter by default (`split_tcp: true`) so the
-  relay, zrok and ordinary browsing do not hairpin through the tunnel.
+  relay and ordinary browsing do not hairpin through the tunnel.
 - DNS is installed on the TUN adapter (public resolvers by default) so
   name resolution does not depend on a node-local resolver.
 
@@ -393,6 +402,7 @@ cmd/viaduct/           one binary: relay, agent, client, init, node-init, enroll
 cmd/viaduct-origin/    deterministic HTTP origin for verification
 cmd/viaduct-wan/       userspace WAN impairment proxy (test-only)
 cmd/viaduct-shelf/     utility commands
+viaduct-squeeze/       optional HTML weight reduction (Cloudflare Worker + Rust)
 internal/agent/        egress node: dials relay, opens target connections
 internal/client/       SOCKS5/HTTP proxy listeners, dashboard, system proxy
 internal/relay/        pairing, node queue, promotion, enrollment server
@@ -410,7 +420,8 @@ internal/status/       JSON status structures
 integration/           in-process end-to-end harness, seeded fault schedules
 deploy/                systemd units, Termux support, Docker test topologies
 scripts/               build, production-up, virtual-hardware, soak
-docs/                  architecture, research decisions, virtual-hardware design
+docs/                  architecture, research decisions, virtual-hardware design,
+                       relay-hosting options and plan-b notes
 ```
 
 ---
@@ -444,18 +455,25 @@ docs/                  architecture, research decisions, virtual-hardware design
   availability, not for bandwidth aggregation.
 - **Streams are not resumed** across a relay/agent restart: the tunnel
   reconnects and new streams work; in-flight streams fail cleanly.
-- **Head-of-line backpressure.** Channels share one TCP connection; a slow
-  target can delay other channels.
+- **Per-channel flow control.** Each channel has a bounded write queue and an
+  end-to-end credit window, so a slow target blocks only its own channel and
+  does not stall control frames or other channels. Throughput is still bounded
+  by the shared TLS connection.
 - **The relay sees metadata** (timing, sizes, channel counts) and can deny
   service. It cannot decrypt payloads. There is no traffic obfuscation or DPI
   evasion — this is a personal tunnel, not a censorship-resistance tool.
 - **Dashboard, SOCKS5 and the HTTP proxy are loopback-only** by design. Do
   not expose them.
+- **The relay needs an always-on host and is a single point of failure.** A
+  free no-card host can work ([`docs/relay-hosting.md`](docs/relay-hosting.md))
+  but gives no uptime guarantee and needs manual renewal. If the relay host
+  is down, the tunnel is down.
 - **Physical claims are bounded.** Real campus Wi-Fi behaviour, a physical
-  Raspberry Pi, real VPS throughput and (until the current run completes) the
-  24-hour soak on the production path are validated by emulation or pending,
-  and [`STATUS.md`](STATUS.md) says exactly which is which. Emulation proves
-  the software path, not radio physics or thermal survival.
+  Raspberry Pi and real VPS throughput are validated by emulation or still
+  pending; the 24-hour soak on the production path is incomplete; and the
+  Windows TUN/UDP path is not yet validated end to end. [`STATUS.md`](STATUS.md)
+  says exactly which is which. Emulation proves the software path, not radio
+  physics or thermal survival.
 
 ---
 

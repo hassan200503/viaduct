@@ -1,6 +1,59 @@
 # Status
 
-Updated: 2026-12-16
+Updated: 2026-12-19
+
+## State as of 2026-12-19: PC cleaned; relay moving to an always-on host
+
+All local viaduct configuration and network changes were removed from the
+owner's Windows PC so it is back to its pre-viaduct state. Future work is
+kept in this repository only.
+
+Removed and verified gone: scheduled task `ViaductWatchdog`, Startup entry
+`viaduct-production.cmd`, `%LOCALAPPDATA%\ViaductNode`, `%USERPROFILE%\.zrok2`,
+9 firewall rules, `HKCU\Software\Viaduct`, proxy environment variables,
+WinHTTP proxy, temp artifacts, worktrees and Recycle Bin entries. No
+`viaduct`/`zrok` processes, tasks, firewall rules, Startup entries or
+listening ports remain. `wintun.sys` / `oem73.inf` were left alone.
+
+New direction:
+
+- The relay moves off the PC to an always-on public host. The PC runs the
+  client only when needed, with no Windows system proxy, no TUN and no
+  autostart.
+- A device on the campus network still supplies the egress. If none is
+  available, the agent can run on the relay host, but the egress is then the
+  relay host's network, not the campus.
+- No account or host exists yet. No repo code changed for this move.
+- Findings, host options, setup steps and the remaining checklist are in
+  [`docs/relay-hosting.md`](docs/relay-hosting.md). Short form:
+  - Oracle Cloud Always Free was abandoned (card verification failed);
+    Google Cloud, Fly.io, Northflank/Koyeb need a card; Render/Back4App are
+    HTTP-only or sleep; Serv00 bans proxy/VPN; GratisVPS has scam reports;
+    Cloudflare/Neon cannot run a raw TCP relay; shellter.me and EFN shells
+    need manual approval.
+  - **Woiden.id** is the primary pick: free NAT VPS, automatic provisioning
+    after Telegram registration, shared public IPv4 + dedicated IPv6, full
+    root SSH, purpose "VPN Server" allowed, public IPv4 port requests on
+    `/vps-nat`. No SLA; renewal until 3 days before expiry, then manual.
+  - **Hax.co.id** is the backup (same team, IPv6-only outbound, slots
+    limited, IPv4 ingress through the `/ipv6-to-ipv4` gateway on
+    `94.23.116.181`–`94.23.116.185`).
+  - The PC has a public IPv4 (`154.159.254.105`) but no working IPv6, so an
+    IPv6-only host needs the Hax gateway or Woiden's shared IPv4.
+- Temp files still to delete after deployment: the SSH key pair
+  `%TEMP%\viaduct-oracle-key(.pub)` and the FreeBSD relay build
+  `/tmp/viaduct-relay-freebsd-amd64`. A `linux/amd64` build is needed for
+  Woiden/Hax.
+
+Remaining work: owner creates the Telegram ID, Woiden account and VPS, then
+requests the public port and sends the connection details. After that: build
+`linux/amd64`, install the deploy key, disable password SSH, deploy the relay
+with fresh PKI (keep `ca-key.pem` off the host), start it persistently, verify
+from the PC, point the PC client and campus agent at the remote relay, and
+clean the Temp files. Existing application work is unchanged: privileged TUN
+run and WebRTC validation, remote 2–5 km node / WAN-loss drill, real phone
+Termux install, uninterrupted 24-hour soak on the real path, and real Pi /
+campus Wi-Fi validation.
 
 ## Current state
 
@@ -18,7 +71,7 @@ Updated: 2026-12-16
 | CI on default branch | configured | `.github/workflows/ci.yml` (test, cross-compile, docker e2e) |
 | Real hardware validation | **partial (2026-12-16)** — a same-LAN phone node carried client traffic; a remote-node WAN-loss drill still needs independent egress | `RUNBOOK.md`; LAN drill below; no-link case is physically impossible |
 | Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
-| Production deployment on zrok (no VPS) | **deployed & verified live** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log |
+| Production deployment on zrok (no VPS) | **was deployed & verified live; removed from the PC 2026-12-19** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log; cleanup notes above |
 | Android/Termux installs | **fixed & deployed** | `internal/androiddns` (Tailscale dnsproxyd, BSD-3-Clause); `viaduct dns`; installer DNS preflight; 14/14 WSL tests; served manifest hashes updated |
 | Node wizard + dashboard node switching | complete | RUNBOOK §0c; `internal/nodewizard`; switch UI in `internal/client/dashboard` |
 | 24 h virtual soak | **interrupted — no continuous-24 h claim** | 648 samples, 647 ok over ~21 h wall-clock; host sleep (2 large gaps) + app restart killed it at 17:24:52Z; details below |

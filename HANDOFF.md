@@ -10,6 +10,26 @@
 > fault schedules PASS; **24 h soak INCOMPLETE** (648/1440 samples, host-sleep
 > gaps - no continuous-24h claim; see section 13).
 
+## 0. State as of 2026-12-19 (latest — read first)
+
+- The owner's Windows PC was cleaned: all viaduct tasks, Startup entry,
+  directories, firewall rules, registry keys, proxy environment variables,
+  WinHTTP proxy, temp artifacts, worktrees and Recycle Bin entries were
+  removed and verified gone. `wintun.sys` / `oem73.inf` were left alone.
+- The owner wants all viaduct work in this repository and the relay on an
+  always-on public host. New direction: relay on a public host, agent on a
+  campus device (or on the relay host if none), PC runs the client only when
+  needed with no system proxy, TUN or autostart.
+- No relay host exists yet and no code changed for this move. Hosting
+  findings (Woiden.id primary, Hax.co.id backup, rejected options), setup
+  steps and the remaining checklist are in
+  [`docs/relay-hosting.md`](docs/relay-hosting.md); the summary is at the top
+  of `STATUS.md`.
+- Temp cleanup still owed after deployment: `%TEMP%\viaduct-oracle-key(.pub)`
+  and `/tmp/viaduct-relay-freebsd-amd64` (FreeBSD build; a `linux/amd64`
+  build is needed for Woiden/Hax).
+- Repository state documented here is as of head `45b621a` on `main`.
+
 ## 0a. State as of 2026-12-15 (read alongside section 4)
 
 - **Continuous-availability work is implemented, redeployed and drilled
