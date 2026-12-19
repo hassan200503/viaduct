@@ -34,16 +34,46 @@ import (
 const readyTimeout = 20 * time.Second
 
 // freePort returns a loopback port that was free a moment ago. The caller
-// binds it immediately afterwards; tests retry on the rare collision.
+// binds it immediately afterwards. Ports come from a rotating range outside
+// the usual OS ephemeral range (32768-60999 on Linux, 49152-65535 on Windows)
+// so an outgoing dial cannot grab the port between the probe and the bind,
+// and each call gets a different port so two listeners never collide.
+var (
+	portMu   sync.Mutex
+	portNext int
+)
+
+const (
+	portRangeStart = 20000
+	portRangeSize  = 10000
+)
+
 func freePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
+	portMu.Lock()
+	defer portMu.Unlock()
+	if portNext == 0 {
+		var b [2]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			t.Fatalf("free port: %v", err)
+		}
+		portNext = portRangeStart + (int(b[0])<<8|int(b[1]))%portRangeSize
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	for i := 0; i < portRangeSize; i++ {
+		port := portNext
+		portNext++
+		if portNext >= portRangeStart+portRangeSize {
+			portNext = portRangeStart
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		return port
+	}
+	t.Fatal("free port: no port available in test range")
+	return 0
 }
 
 // logf returns a test-scoped logger. Set VIADUCT_TEST_LOG=debug for detail.
