@@ -1,9 +1,14 @@
 # Viaduct
 
 **A private, end-to-end encrypted tunnel that carries your home computer's
-internet traffic through a device sitting on a campus network — deployed with
-one command, joined by friends with one click, and validated without owning a
-single piece of hardware.**
+internet traffic through a device sitting on a campus network — joined by
+friends with one click, and validated without owning a single piece of
+hardware.**
+
+Current deployment (2026-12-19): the relay runs on a free shellter.me
+FreeBSD account at `193.200.238.186:48450`; the PC runs only the client when
+the tunnel is needed. Details: [`docs/relay-hosting.md`](docs/relay-hosting.md)
+and [`STATUS.md`](STATUS.md).
 
 Viaduct is a single-binary, zero-dependency tunneling system written in Go.
 It pairs one *client* (your laptop) with one *active egress node* (any device
@@ -120,9 +125,10 @@ README overclaims.
 - The wizard page detects the visitor's platform and shows exactly one
   primary action: Windows opens with an automatic installer download,
   Android shows one copy-paste Termux command, Linux/Mac one shell line.
-- Enrolled nodes dial a relay address they can reach. In the no-VPS topology
-  that is a free zrok private share; with a VPS relay it is the relay's public
-  port. Contributors need no accounts, no port forwarding and no configuration.
+- Enrolled nodes dial a relay address they can reach: the relay's public
+  port (currently `193.200.238.186:48450`), a private zrok share in the
+  no-VPS topology, or a LAN candidate when both sides share a network.
+  Contributors need no accounts, no port forwarding and no configuration.
 - The public queue view (`/q`) exposes node ids and states only — never
   tokens.
 
@@ -165,20 +171,50 @@ Full protocol, threat discussion and failure-mode table:
 
 ---
 
-## Quick start (production topology, no VPS)
+## Quick start
 
-One command brings up the complete system on a Windows laptop with zero paid
-infrastructure: the relay, a zrok public share serving the wizard over the
-internet, the reserved zrok private share that nodes dial account-free, your
-client with SOCKS5 + HTTP proxy + dashboard, and your first minted wizard
-links. On Windows the HTTP proxy is also installed as the per-user system
-proxy automatically. It is idempotent and safe to re-run.
+### Current deployment: remote relay (shellter.me)
 
-This topology keeps the relay on your Windows PC. For a relay that stays up
-when your PC is off, run the same relay binary on a small public VPS that
-accepts inbound TCP on the relay port ([`docs/relay-hosting.md`](docs/relay-hosting.md),
-[`RUNBOOK.md`](RUNBOOK.md) section 5). Your PC then runs only the client when
-you need the tunnel, with no system proxy, TUN or autostart.
+The relay now runs on an always-on public host, not on the PC. As of
+2026-12-19 it is a shellter.me FreeBSD shared shell account (`hassan03`):
+
+- Public endpoint: `193.200.238.186:48450` (TCP, from the account's IPv4 port
+  slot). Health/status stays on `127.0.0.1:8081` on the host.
+- Files on the host in `~/viaduct`: `viaduct-freebsd-amd64`, `relay.json`,
+  `ca.pem`, `relay.pem`, `relay-key.pem`, `start.sh`, `relay.log`.
+- No root and no systemd on that host: the relay runs in a detached `tmux`
+  session inside a restart loop. `start.sh` recreates the session; crontab
+  runs it at `@reboot` and every 5 minutes.
+- PKI was generated on the PC in `secrets/relay-pki` with
+  `viaduct init --relay-host 193.200.238.186 --relay-ip 193.200.238.186 \
+  --relay-addr 193.200.238.186:48450 --relay-listen 0.0.0.0:48450`.
+  `secrets/` holds private keys and is git-ignored. Keep `ca-key.pem` on the
+  PC only; never copy it to the host.
+- The PC runs only the client, when needed:
+  `dist\viaduct.exe client -config secrets\relay-pki\client.json` (SOCKS5
+  `127.0.0.1:1080`, dashboard `http://127.0.0.1:8787`). Do not enable the
+  Windows system proxy, TUN or autostart on the PC.
+- A device on the campus network must run the agent
+  (`secrets/relay-pki/agent.json` or an enrolled node) to supply the egress.
+  See [`docs/relay-hosting.md`](docs/relay-hosting.md) → "Live deployment"
+  and [`STATUS.md`](STATUS.md) → "What remains".
+
+Host risks to know: shellter.me gives no SLA, no root and 150 MB of disk; the
+account is archived after 90 days without a login; and its banner states "no
+tunnels / proxies / exit nodes", so an admin can suspend the relay account.
+Build a `freebsd/amd64` binary with
+`GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o dist/viaduct-freebsd-amd64 ./cmd/viaduct`
+(or a `linux/amd64` binary for a normal VPS).
+
+### Local PC-only topology (zrok overlay, optional)
+
+Previously the whole stack ran on the Windows PC through zrok; that setup was
+removed from the PC on 2026-12-19. The script still exists for a no-VPS local
+topology. One command brings up the relay, a zrok public share serving the
+wizard over the internet, the reserved zrok private share that nodes dial
+account-free, your client with SOCKS5 + HTTP proxy + dashboard, and your first
+minted wizard links. On Windows the HTTP proxy is also installed as the
+per-user system proxy automatically. It is idempotent and safe to re-run.
 
 ```powershell
 git clone https://github.com/hassan200503/viaduct.git
@@ -210,8 +246,8 @@ to anyone whose network you want to borrow. On Windows, browsers and other
 system-proxy-aware apps use `127.0.0.1:11091` automatically; apps that ignore
 the system proxy are not redirected.
 
-Deploying the relay on a real VPS instead of zrok is the same binary with a
-`relay.json`; see [`RUNBOOK.md`](RUNBOOK.md) for both paths.
+Running the relay on a normal VPS is the same binary with a `relay.json`; see
+[`RUNBOOK.md`](RUNBOOK.md) section 5 and [`docs/relay-hosting.md`](docs/relay-hosting.md).
 
 ---
 
@@ -417,11 +453,19 @@ internal/config/       strict per-role JSON configuration
 internal/wan/          latency/jitter/loss/bandwidth impairment
 internal/backoff/      bounded retry policy
 internal/status/       JSON status structures
+internal/androiddns/   Android/Termux DNS resolver setup (Tailscale, BSD-3)
+internal/netif/        network interface helpers
+internal/tunmode/      Windows TUN front end (Wintun + tun2socks)
+internal/wizard/       complete setup generator (`viaduct init`)
+internal/logging/      structured logging
+internal/logbuf/       in-memory ring buffers for logs
+internal/version/      build version metadata
 integration/           in-process end-to-end harness, seeded fault schedules
 deploy/                systemd units, Termux support, Docker test topologies
-scripts/               build, production-up, virtual-hardware, soak
+scripts/               build, production-up/autostart, virtual-hardware, soak,
+                       run-tun, fetch-wintun, node/zrok builds, drill helpers
 docs/                  architecture, research decisions, virtual-hardware design,
-                       relay-hosting options and plan-b notes
+                       relay-hosting (live deployment) and plan-b notes
 ```
 
 ---
@@ -449,8 +493,10 @@ docs/                  architecture, research decisions, virtual-hardware design
   the same-LAN case work (relay bound to the LAN, firewall port 7443 open).
 - **Throughput follows the path.** The zrok overlay adds a round trip between
   relay and node and measured far below direct in production (1 MB: ~0.25 Mbps
-  tunnel vs ~5 Mbps direct). Direct fallback and LAN candidates avoid it when
-  available, but Viaduct is not a bandwidth accelerator.
+  tunnel vs ~5 Mbps direct). The current shellter.me relay path has not been
+  throughput-tested with a real campus agent yet. Direct fallback and LAN
+  candidates avoid extra hops when available, but Viaduct is not a bandwidth
+  accelerator.
 - **Single user, single relay, one active node.** The standby pool exists for
   availability, not for bandwidth aggregation.
 - **Streams are not resumed** across a relay/agent restart: the tunnel
@@ -464,16 +510,22 @@ docs/                  architecture, research decisions, virtual-hardware design
   evasion — this is a personal tunnel, not a censorship-resistance tool.
 - **Dashboard, SOCKS5 and the HTTP proxy are loopback-only** by design. Do
   not expose them.
-- **The relay needs an always-on host and is a single point of failure.** A
-  free no-card host can work ([`docs/relay-hosting.md`](docs/relay-hosting.md))
-  but gives no uptime guarantee and needs manual renewal. If the relay host
-  is down, the tunnel is down.
+- **The relay needs an always-on host and is a single point of failure.** The
+  current relay runs on a free shared FreeBSD shell account (shellter.me,
+  `193.200.238.186:48450`): no root, no systemd (tmux restart loop plus a
+  crontab keeper), 150 MB of disk, no SLA, and the account is archived after
+  90 days without a login. The site banner says "no tunnels / proxies / exit
+  nodes", so an admin can suspend the account. If the relay host is down, the
+  tunnel is down ([`docs/relay-hosting.md`](docs/relay-hosting.md)).
 - **Physical claims are bounded.** Real campus Wi-Fi behaviour, a physical
   Raspberry Pi and real VPS throughput are validated by emulation or still
   pending; the 24-hour soak on the production path is incomplete; and the
-  Windows TUN/UDP path is not yet validated end to end. [`STATUS.md`](STATUS.md)
-  says exactly which is which. Emulation proves the software path, not radio
-  physics or thermal survival.
+  Windows TUN/UDP path is not yet validated end to end. The remote relay is
+  verified from the PC (TLS handshake and a temporary PC agent–client pair
+  with a SOCKS5 HTTP 200 fetch), but traffic through a real campus agent on
+  that relay is still to be proven. [`STATUS.md`](STATUS.md) says exactly
+  which is which. Emulation proves the software path, not radio physics or
+  thermal survival.
 
 ---
 
