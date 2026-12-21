@@ -434,12 +434,23 @@ are offline and retired. The live setup now uses no third-party host.
 - Phone: copy `run/viaduct-phone.zip` contents to
   `/sdcard/Download/viaduct-phone/`, then in Termux run
   `bash /sdcard/Download/viaduct-phone/install-phone.sh` once. The installer
-  starts the supervisor, takes a wake lock, installs `viaduct-phone`, and
-  writes the Termux:Boot hook. Later use `viaduct-phone` or
-  `bash ~/.viaduct/phone-up.sh` (`--status`, `--restart`, `--stop`).
+  starts one detached supervisor for relay + agent, installs `viaduct-phone`,
+  writes the Termux:Boot hook and creates Termux:Widget shortcuts. No
+  periodic Android job is scheduled; the installer cancels old job id 4845.
+- Phone daily control: `viaduct-phone` starts (even after a stop);
+  `bash ~/.viaduct/phone-up.sh --status` shows supervisor, heartbeat and
+  child PIDs; `--restart` replaces both; `--stop` stops both and leaves
+  `~/.viaduct/stopped.flag`, so the boot hook does not auto-start until the
+  user runs `viaduct-phone` or `--start` again. The supervisor restarts
+  either child within about 2 seconds, renews the wake lock every 60 seconds,
+  and rotates logs over 1 MB.
 - Phone settings: portable hotspot name `Viaduct`, WPA2-Personal, strong
-  password, timeout never/off; keep mobile data or shared Wi-Fi on; install
-  Termux:Boot and disable battery optimization for Termux and Termux:Boot.
+  password, timeout never/off; keep mobile data or shared Wi-Fi on; run
+  `pkg install termux-api`. On the F-Droid build also install Termux:Boot,
+  Termux:API and Termux:Widget and open Termux:Boot once. Set battery usage
+  for Termux (and add-on apps on F-Droid) to Unrestricted. No app can survive
+  an Android force-stop or a
+  dead battery; keep the phone charged and do not force-stop Termux.
 - PC Wi-Fi profile: run `scripts/install-viaduct-wifi.ps1` once (asks for the
   hotspot password without echo, no admin needed); check with `-Status`.
 - PC client: `run/phone-test` holds the new binary, certs, template and

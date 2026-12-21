@@ -71,25 +71,45 @@ depends on the phone, Android, the battery and the hotspot.
    bash /sdcard/Download/viaduct-phone/install-phone.sh
    ```
 
-   The installer copies files to `~/.viaduct`, starts the relay + agent
-   supervisor, takes a wake lock, installs `viaduct-phone`, and writes
-   `~/.termux/boot/viaduct.sh`.
-5. Install Termux:Boot and open it once; disable battery optimization for
-   Termux and Termux:Boot. Keep mobile data (or shared Wi-Fi) on.
+   The installer copies files to `~/.viaduct`, starts one detached relay +
+   agent supervisor, installs `viaduct-phone`, writes
+   `~/.termux/boot/viaduct.sh`, creates `~/.shortcuts/Viaduct Start|Status|Stop.sh`
+   for Termux:Widget, and writes `phone-auto.sh`. It does not schedule a
+   periodic Android job; it cancels old job id 4845 because that job can
+   flash the terminal UI on some Google Play Termux builds.
+5. On Google Play Termux, boot and widget support are built in; run
+   `pkg install termux-api` for the wake lock command wrapper. On F-Droid,
+   also install Termux:Boot, Termux:API and Termux:Widget and open
+   Termux:Boot once. Set battery usage for Termux (and add-on apps on F-Droid)
+   to Unrestricted. Keep mobile data (or shared Wi-Fi) on, keep the phone charged,
+   and leave the Viaduct notification visible.
 
 Daily control:
 
 ```sh
-viaduct-phone                  # start or report already running
-bash ~/.viaduct/phone-up.sh --status
-bash ~/.viaduct/phone-up.sh --restart
-bash ~/.viaduct/phone-up.sh --stop
+viaduct-phone                          # start; works after any stop
+bash ~/.viaduct/phone-up.sh --status   # supervisor, heartbeat, child PIDs
+bash ~/.viaduct/phone-up.sh --restart  # stop and start fresh
+bash ~/.viaduct/phone-up.sh --stop     # stop and stay stopped
 ```
 
-The supervisor runs relay and agent in separate restart loops; if one exits,
-it restarts after 3 seconds. The wake lock and boot hook keep the phone side
-running while the phone is on. Logs are `~/.viaduct/relay.log` and
-`~/.viaduct/agent.log`.
+Supervision behaviour:
+
+- One supervisor PID (`~/.viaduct/supervisor.pid`) owns both relay and agent.
+  It checks them every 2 seconds, reaps dead children, and restarts either
+  within about 2 seconds. Closing the terminal does not stop it (detached with
+  `nohup` and `setsid` when available).
+- `~/.viaduct/heartbeat` is rewritten every 2 seconds with the supervisor
+  timestamp and child PIDs. `--status` shows it, the supervisor PID, child
+  PIDs, local health/stats and hotspot addresses.
+- The wake lock is renewed every 60 seconds. Logs `relay.log`, `agent.log`
+  and `supervisor.log` rotate to `.1` when over 1 MB.
+- `--stop` sets `~/.viaduct/stopped.flag`. The boot hook calls
+  `phone-auto.sh`, which calls `phone-up.sh --auto` and does nothing while
+  that flag exists. `viaduct-phone` or `--start` removes the flag and starts
+  again; `--restart` also removes it.
+- A stopped state therefore survives reboot until the user starts Viaduct
+  again by hand or by home-screen shortcut.
 
 ## PC setup
 
@@ -171,8 +191,13 @@ Anyone on the hotspot who has the token can read it.
 | Event | What happens |
 | --- | --- |
 | Phone online, hotspot on, relay + agent running | PC joins `Viaduct`; client config uses hotspot gateway; proxy apps go through tunnel; all apps have internet. |
-| Phone hotspot on, relay process dies | Hotspot still gives the PC direct internet; `connect-pc.ps1` fallback uses direct; `phone-up.sh` supervisor restarts relay after 3 seconds; new streams return to tunnel. |
-| Phone agent crashes or has no data | Relay stays up; client sees node unavailable and uses direct fallback through local proxy; phone supervisor restarts agent. |
+| Phone hotspot on, relay process dies | Hotspot still gives the PC direct internet; `connect-pc.ps1` fallback uses direct; the supervisor restarts relay within about 2 seconds; new streams return to tunnel. |
+| Phone agent crashes or has no data | Relay stays up; client sees node unavailable and uses direct fallback through local proxy; the supervisor restarts agent within about 2 seconds. |
+| Termux terminal is closed or swiped from recents | Detached supervisor keeps running; `--status` still shows the heartbeat and child PIDs. |
+| Supervisor itself dies or is killed | The next boot hook calls `phone-auto.sh` and starts it again unless the user stop flag is set. Android should not kill it while the wake lock, battery exemption and charging are active; for recovery without a reboot, open Termux and run `viaduct-phone`. |
+| Phone reboots | Termux:Boot runs `~/.termux/boot/viaduct.sh` -> `phone-auto.sh`; it starts the supervisor unless the user stopped Viaduct. Android hotspot must still be turned on in settings. |
+| User runs `phone-up.sh --stop` | Supervisor and children stop; `stopped.flag` stays set; the boot hook skips; only `viaduct-phone` / `--start` clears it. |
+| Android force-stops Termux or battery dies | No app can restart itself until Android lets Termux run again; wake lock, disabled battery optimization and charging improve recovery. |
 | Phone hotspot turns off or phone sleeps | PC Wi-Fi disconnects; Windows can join another known network; network task starts client with direct fallback. When `Viaduct` returns, auto task joins it and restarts the client with the new gateway. |
 | PC starts or logs in away from the phone | Auto task starts client with existing config; proxy is set; direct fallback keeps internet working. |
 | Client crashes while proxy still points at Viaduct | `ViaductProxyWatchdog` restarts it within a minute; proxy drift repair covers changes while it runs. |
@@ -187,9 +212,12 @@ Anyone on the hotspot who has the token can read it.
   hotspot `Viaduct`. A remote relay cannot show up in a Wi-Fi list.
 - **Hotspot control is manual.** Termux cannot turn on Android hotspot without
   root or Shizuku; the user turns it on in phone settings.
-- **Uptime is not enterprise-grade.** Android may stop Termux, battery/heat
-  can end it, and one phone is a single point of failure. Disable battery
-  optimization, keep the phone charged, and use Termux:Boot.
+- **Android still has the final say.** Process crashes, terminal close and
+  reboot are handled by the supervisor and hooks, and a wake lock plus
+  battery-optimization exemption make background survival likely. Android can
+  still force-stop Termux or kill it under extreme battery/heat policy, and
+  the hotspot itself can sleep or be turned off. No app can guarantee 100%
+  uptime on a phone; keep it charging and leave the Viaduct notification on.
 - **Speed is bounded by the phone link.** Viaduct encrypts and multiplexes; it
   does not bond links or create capacity. The phone-hosted path adds local
   Wi-Fi and phone CPU overhead. Earlier real mobile-data tests through a

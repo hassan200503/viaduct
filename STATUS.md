@@ -11,8 +11,17 @@ Updated: 2026-12-21
 - New design: the phone is the relay host behind a real Android hotspot named
   `Viaduct`. One Termux installer starts the relay (`0.0.0.0:48450`, dashboard
   `0.0.0.0:48451`, health `127.0.0.1:8081`) and the agent (`stats
-  127.0.0.1:8082`) in restart loops, takes a wake lock, and installs a
-  Termux:Boot hook. No third-party host or account is needed.
+  127.0.0.1:8082`) under one detached supervisor. No third-party host or
+  account is needed.
+- Termux supervision (2026-12-21): the supervisor restarts either process
+  within about 2 seconds after it exits, writes `heartbeat` every 2 seconds,
+  renews `termux-wake-lock` every 60 seconds, rotates logs over 1 MB, reaps
+  children cleanly, and exits on `--stop`. `--stop` sets a persistent
+  `stopped.flag`: the boot hook calls `phone-auto.sh`, which does nothing
+  while that flag exists. `viaduct-phone` or `--start` clears the flag and
+  starts again. Installer also writes Termux:Widget shortcuts (`Viaduct
+  Start`, `Status`, `Stop`). No periodic Android job is scheduled; the
+  installer cancels old job id 4845 because it can flash the terminal UI.
 - New PKI/configs in gitignored `secrets/hotspot-pki`: TLS name
   `viaduct.hotspot`, SANs `viaduct.hotspot`, `127.0.0.1`, `192.168.43.1`,
   `192.168.49.1`, `192.168.87.1`. `client-hotspot.template.json` holds
@@ -40,15 +49,36 @@ Updated: 2026-12-21
   KB), `/api/status` 401 without token and 200 with token. The production
   client started by the scheduled task, set the Windows proxy, and returned
   HTTPS 200 through direct fallback while the phone relay is absent.
-- Not verified: real phone Termux install, Android hotspot join, Windows
-  Wi-Fi auto-join to `Viaduct`, new gateway rewrite on a real hotspot, and
-  Android reboot/background survival. These need the phone and the user.
+- Supervisor self-test with a fake `viaduct` binary in `run/termux-selftest`:
+  start wrote supervisor/heartbeat and both children; killing the agent with
+  `kill -9` respawned it (PID 2051 -> 2179) within one heartbeat cycle;
+  `--auto` said already running; `--stop` stopped both children and set
+  `stopped.flag`; `--auto` then refused to start; `--start` and `--restart`
+  both started fresh; `--stop` left no fake processes.
+- Real phone setup completed 2026-12-21 on Samsung Galaxy A05 (Android 15,
+  Google Play Termux `googleplay.2026.10.09`): installer exited 0; relay and
+  agent run under the supervisor with agent `egress_ok=true`; `pkg install
+  termux-api` succeeded; wake lock, boot hook and widget shortcuts installed;
+  old 15-minute job removed after it flashed the terminal UI on the phone;
+  `com.termux` in
+  Android Doze whitelist. Hotspot `Viaduct` (WPA2-Personal, timeout `Never
+  timeout`) is on and shares mobile data (interface `swlan0`, upstream
+  `rmnet0`, gateway `10.13.190.60`).
+  PC joined `Viaduct`; gateway rewrite wrote `10.13.190.60:48450`;
+  `ViaductAutoConnect` started the client; status showed `connected=True`,
+  `session_active=True`, `traffic_path=tunnel`, relay `agent_connected=True`,
+  `client_connected=True`, `paired=True`, node `egress_ok=True`; HTTPS through
+  `127.0.0.1:11091` returned 200.
+- Not verified yet: Android reboot running the boot hook, widget shortcut
+  tap, long-duration soak, and survival against Android force-stop or a dead
+  battery (not guaranteed).
 - Hard limits: there is no free, no-card external host carrying traffic; the
-  phone is the host. This is not enterprise-grade uptime (Android may stop
-  Termux, battery/heat, hotspot sleep). Android hotspot cannot be enabled from
-  Termux without root. Speed stays bounded by the phone's link; the phone-hosted
-  path adds local Wi-Fi and CPU overhead and is not a speed boost. Port 48451
-  is plain HTTP on the local hotspot, read-only and token-protected.
+  phone is the host. Process crash, terminal close and reboot are handled by
+  the supervisor and hooks, but no app can survive an Android force-stop or a
+  dead battery. Android hotspot cannot be enabled from Termux without root.
+  Speed stays bounded by the phone's link; the phone-hosted path adds local
+  Wi-Fi and CPU overhead and is not a speed boost. Port 48451 is plain HTTP on
+  the local hotspot, read-only and token-protected.
 - Evidence: `run/evidence/phase8-phone-hotspot.md` (local, gitignored).
 
 ## History: 2026-12-20 upgraded relay dashboard, PC auto-connect, hard limits

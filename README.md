@@ -218,9 +218,13 @@ Viaduct client on PC ══ Wi-Fi "Viaduct" (phone hotspot) ══▶ Phone rela
   security to `WPA2-Personal`, a password of 8-63 characters, and hotspot
   timeout to never/off. Turn the hotspot on. A Termux script cannot turn on
   Android hotspot without root; this is a phone setting.
-- **Phone relay and agent:** one Termux command installs both and starts a
-  supervisor. It restarts the relay or agent if either exits, takes a wake
-  lock, and adds a Termux:Boot hook so both start after a phone reboot.
+- **Phone relay and agent:** one Termux command installs both under one
+  supervisor. It restarts the relay or agent within about 2 seconds if either
+  exits, writes a heartbeat every 2 seconds, renews the Termux wake lock,
+  rotates large logs, and runs detached from the terminal so closing the
+  terminal does not stop it. The built-in Termux boot hook (Google Play
+  build) starts it after a reboot. A `--stop` leaves a user stop flag, so
+  auto-start stays paused until you run `viaduct-phone` again.
 - **Listeners on the phone:** mTLS relay `0.0.0.0:48450`, token-protected
   relay dashboard `0.0.0.0:48451`, health `127.0.0.1:8081`, agent stats
   `127.0.0.1:8082` (local only).
@@ -243,10 +247,12 @@ Hard limits of this zero-cost design:
 - There is no free, no-card external host carrying traffic here. Free VPS
   hosts either need a Telegram/account sign-up or give no SLA and can ban
   tunnels. The phone is the host.
-- This is not enterprise-grade uptime: Android can stop background apps, the
-  battery drains, the hotspot can sleep, and the phone is a single point of
-  failure. Disable battery optimization for Termux and Termux:Boot, keep the
-  phone charging, and use a strong hotspot password.
+- No app can survive an Android force-stop or a dead battery. Process
+  crashes, terminal close, and reboot are handled automatically. Keep the
+  phone charging, set battery usage for Termux (and add-on apps on F-Droid)
+  to Unrestricted, do not force-stop Termux, and leave the Viaduct notification
+  visible. Android hotspot must be on; the phone is still a single point of
+  failure.
 - The hotspot link uses the phone's internet (mobile data or shared Wi-Fi).
   Viaduct cannot make that radio link faster than it is. Traffic is encrypted
   and routed, but throughput stays bounded by the phone's connection.
@@ -266,13 +272,32 @@ the phone (for example over USB), then in Termux run:
 bash /sdcard/Download/viaduct-phone/install-phone.sh
 ```
 
-The installer copies the phone payload to `~/.viaduct`, starts the relay and
-agent supervisor, takes a wake lock, installs `viaduct-phone`, and writes the
-Termux:Boot hook. Reconnect later with `viaduct-phone` or
-`bash ~/.viaduct/phone-up.sh`; add `--restart` to replace a stuck process or
-`--status` to inspect. Keep mobile data (or shared Wi-Fi) and the hotspot on.
-Install Termux:Boot and open it once; disable battery optimization for Termux
-and Termux:Boot so Android does not stop them.
+The installer copies the phone payload to `~/.viaduct`, starts the supervised
+relay and agent, installs `viaduct-phone`, writes the Termux:Boot hook
+(`~/.termux/boot/viaduct.sh`), and creates Termux:Widget shortcuts under
+`~/.shortcuts/`. It does not schedule a periodic Android job: on some Google
+Play Termux builds that job briefly opens and closes the terminal UI, and the
+supervisor, wake lock, battery exemption and boot hook already keep Viaduct
+running. The installer cancels any old job id 4845. On the Google Play build,
+boot and widget support are built into Termux; run `pkg install termux-api`
+for the `termux-wake-lock` command wrapper. On the F-Droid build, also install
+Termux:Boot, Termux:API and Termux:Widget and open Termux:Boot once. Set
+battery usage for Termux (and add-on apps on F-Droid) to Unrestricted.
+
+Daily control:
+
+```sh
+viaduct-phone                          # start; one command after any stop
+bash ~/.viaduct/phone-up.sh --status   # supervisor, heartbeat, child PIDs
+bash ~/.viaduct/phone-up.sh --restart  # stop and start fresh
+bash ~/.viaduct/phone-up.sh --stop     # stop and stay stopped
+```
+
+`--stop` pauses auto-start (the boot hook skips while the stop flag exists).
+`viaduct-phone` or `--start` clears the flag and starts again.
+Home-screen shortcuts `Viaduct Start`, `Viaduct Status`, and `Viaduct Stop`
+use the built-in Termux widget on Google Play (Termux:Widget app on F-Droid).
+Keep mobile data (or shared Wi-Fi) and the hotspot on.
 
 #### PC setup (Windows)
 
@@ -317,12 +342,25 @@ refuse to start unless policy is `tunnel_fallback`.
 
 ### Relay dashboard (phone-hosted)
 
-The upgraded dashboard is served by the relay on the phone. On the PC joined
-to the phone hotspot open `http://<hotspot-gateway>:48451/` (for example
-`http://192.168.43.1:48451/`; `phone-up.sh --status` prints the phone's
-addresses). It needs the token in `secrets/hotspot-dashboard-token.txt`.
-`GET /api/status` returns HTTP 401 without it; `/healthz` is open. The page is
-read-only and exposes no credentials or control actions.
+The relay serves a read-only operations dashboard from the phone at
+`http://<hotspot-gateway>:48451/`. On the current hotspot the PC gateway is
+`10.13.190.60`, so open **http://10.13.190.60:48451/** while the PC is joined
+to `Viaduct`. Run `bash ~/.viaduct/phone-up.sh --status` to print the phone
+hotspot addresses; Android can choose a different subnet after a hotspot
+restart.
+
+The dashboard asks for the token stored in
+`secrets/hotspot-dashboard-token.txt` (gitignored; never commit or paste it).
+The API expects `Authorization: Bearer <token>`; `GET /api/status` returns
+HTTP 401 without it, and `/healthz` stays open. The browser keeps the token
+only in its own `localStorage`, and Sign out clears it. The page is read-only
+and exposes no credentials, keys or control actions.
+
+![Viaduct relay dashboard running on the phone: relay, phone egress node and PC client online, live traffic chart, link quality, node inventory and agent health](docs/screenshots/dashboard.png)
+
+*The phone-hosted dashboard in use during a transfer: relay, phone egress node
+and PC client online; live and 90-second traffic chart; observed link quality;
+node inventory; phone agent health; relay transport details.*
 
 What it shows:
 
@@ -341,7 +379,8 @@ What it shows:
   phone layout, and a strict Content-Security-Policy with no external assets.
 
 The listener is plain HTTP on the local hotspot, so the token and status are
-not encrypted in transit. The PC's own client dashboard stays at
+not encrypted in transit. Keep port 48451 on the local hotspot and do not
+forward it to the internet. The PC's own client dashboard stays at
 `http://127.0.0.1:8787` with no token.
 
 ### Wi-Fi, speed and failure behavior: plain facts

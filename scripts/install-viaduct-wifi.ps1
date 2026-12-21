@@ -94,8 +94,8 @@ $profileXml = @"
   <name>$xmlSsid</name>
   <SSIDConfig>
     <SSID>
-      <name>$xmlSsid</name>
       <hex>$hex</hex>
+      <name>$xmlSsid</name>
     </SSID>
     <nonBroadcast>false</nonBroadcast>
   </SSIDConfig>
