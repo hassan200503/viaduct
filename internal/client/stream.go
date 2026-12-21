@@ -26,6 +26,23 @@ var (
 	// silently bypass the nodes.
 	tunnelWait = 4 * time.Second
 	retryDelay = 200 * time.Millisecond
+	// tunnelFailureCooldown keeps new connections on the direct path for a
+	// short time after a tunnel open stalls, so one bad node cannot make
+	// every browser request wait for the tunnel timeout. Normal health
+	// checks re-enable the tunnel automatically once it works again.
+	tunnelFailureCooldown = 8 * time.Second
+	// relayStatusFreshWindow is how long a relay STATUS snapshot remains
+	// usable for path decisions. The relay pushes one every 2 seconds.
+	relayStatusFreshWindow = 10 * time.Second
+	// nodeEgressFreshWindow is how old an agent's egress verdict may be and
+	// still prove the node has no internet.
+	nodeEgressFreshWindow = 15 * time.Second
+)
+
+var (
+	errNodeUnavailable = errors.New("phone node is not connected")
+	errNodeNoInternet  = errors.New("phone node has no internet")
+	errTunnelCooldown  = errors.New("tunnel failed recently")
 )
 
 // proxyStream is one established connection to a target, through the tunnel
@@ -45,16 +62,35 @@ type proxyStream struct {
 // own internet still works.
 func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream, error) {
 	var lastErr error = errNotReady
-	if c.cfg.TunnelEnabled() {
+	if c.cfg.TunnelEnabled() && c.shouldTryTunnel() {
 		deadline := time.Now().Add(tunnelWait)
 		for {
+			if c.cfg.DirectEnabled() {
+				if c.tunnelCooldownActive() {
+					lastErr = errTunnelCooldown
+					break
+				}
+				if c.connected.Load() && !c.sessionActive.Load() && c.relaySaysNoTunnel() {
+					lastErr = errNodeUnavailable
+					break
+				}
+				if c.activeNodeEgressDown() {
+					lastErr = errNodeNoInternet
+					break
+				}
+			}
 			t := c.currentTunnel()
 			if t != nil {
 				ch, err := t.open(local, host, port)
 				if err == nil {
+					c.tunnelDownUntil.Store(0)
+					c.setTrafficPath("tunnel", "")
 					return &proxyStream{t: t, ch: ch, c: c}, nil
 				}
 				lastErr = err
+				if c.cfg.DirectEnabled() && tripTunnelBreaker(err) {
+					c.tunnelDownUntil.Store(time.Now().Add(tunnelFailureCooldown).UnixNano())
+				}
 				if !retryableTunnelError(err) {
 					break
 				}
@@ -78,9 +114,122 @@ func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream
 	}
 	c.fallbackConns.Add(1)
 	c.fallbackActive.Add(1)
-	c.events.Add("info", "Direct fallback for %s:%d (node path unavailable)", host, port)
-	c.log.Info("direct fallback", "host", host, "port", port)
+	reason := fallbackReason(lastErr)
+	c.setTrafficPath("pc_direct", reason)
+	c.log.Debug("direct fallback", "host", host, "port", port, "reason", reason)
 	return &proxyStream{direct: remote, c: c}, nil
+}
+
+// shouldTryTunnel applies the fast-path rules that keep the PC online when
+// the phone node is gone or has no internet. Strict mode (direct disabled)
+// never skips the tunnel.
+func (c *Client) shouldTryTunnel() bool {
+	if c.cfg.DirectEnabled() {
+		if c.tunnelCooldownActive() {
+			return false
+		}
+		if !c.connected.Load() && !c.sessionActive.Load() {
+			return false
+		}
+		if c.activeNodeEgressDown() {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) tunnelCooldownActive() bool {
+	until := c.tunnelDownUntil.Load()
+	return until > 0 && time.Now().UnixNano() < until
+}
+
+// relaySaysNoTunnel uses the relay's fresh status to skip the reconnect wait
+// when the active phone node is disconnected or not paired.
+func (c *Client) relaySaysNoTunnel() bool {
+	st, at := c.relaySnapshotAt()
+	if st == nil || at.IsZero() || time.Since(at) > relayStatusFreshWindow {
+		return false
+	}
+	return !st.AgentConnected || !st.Paired
+}
+
+// activeNodeEgressDown reports a fresh relay status where the active phone
+// node says its own internet probes fail. The phone can still hold the relay
+// TCP connection while mobile data is depleted; without this check every new
+// connection would wait for a dial timeout before falling back.
+func (c *Client) activeNodeEgressDown() bool {
+	st, at := c.relaySnapshotAt()
+	if st == nil || at.IsZero() || time.Since(at) > relayStatusFreshWindow {
+		return false
+	}
+	if st.Agent == nil || st.Agent.EgressOK == nil || *st.Agent.EgressOK {
+		return false
+	}
+	if st.Agent.EgressCheckedAt != nil && !st.Agent.EgressCheckedAt.IsZero() && !st.GeneratedAt.IsZero() {
+		if st.GeneratedAt.Sub(*st.Agent.EgressCheckedAt) > nodeEgressFreshWindow {
+			return false
+		}
+	}
+	return true
+}
+
+func tripTunnelBreaker(err error) bool {
+	return errors.Is(err, errOpenTimeout) || errors.Is(err, errTunnelClosed) || errors.Is(err, errNotReady)
+}
+
+func fallbackReason(err error) string {
+	switch {
+	case errors.Is(err, errNodeNoInternet):
+		return "phone node has no internet"
+	case errors.Is(err, errNodeUnavailable):
+		return "phone node is not connected"
+	case errors.Is(err, errTunnelCooldown):
+		return "tunnel failed recently"
+	case errors.Is(err, errNotReady):
+		return "tunnel is not ready"
+	case errors.Is(err, errOpenTimeout):
+		return "tunnel open timed out"
+	case errors.Is(err, errTunnelClosed):
+		return "tunnel closed"
+	case err != nil:
+		return shortErr(err)
+	default:
+		return "node path unavailable"
+	}
+}
+
+// setTrafficPath records and announces user-visible path transitions so a
+// silent privacy change (phone tunnel to PC direct) is always visible in the
+// dashboard and event log.
+func (c *Client) setTrafficPath(path, reason string) {
+	c.pathMu.Lock()
+	old := c.activePath
+	changed := old != path || (path == "pc_direct" && c.pathReason != reason)
+	if changed {
+		c.activePath = path
+		c.pathReason = reason
+	}
+	c.pathMu.Unlock()
+	if !changed {
+		return
+	}
+	if path == "tunnel" {
+		c.events.Add("info", "Traffic path: phone node tunnel")
+		c.log.Info("traffic path", "path", path, "from", old)
+		return
+	}
+	c.events.Add("warn", "Phone node unavailable (%s); using PC direct internet", reason)
+	c.log.Warn("traffic path", "path", path, "reason", reason, "from", old)
+}
+
+func (c *Client) trafficPath() (string, string) {
+	c.pathMu.Lock()
+	defer c.pathMu.Unlock()
+	path := c.activePath
+	if path == "" {
+		path = "idle"
+	}
+	return path, c.pathReason
 }
 
 func retryableTunnelError(err error) bool {

@@ -64,6 +64,39 @@ func TestLoadRelay(t *testing.T) {
 	}
 }
 
+func TestLoadRelayDashboardValidation(t *testing.T) {
+	dir := t.TempDir()
+	base := func(extra string) string {
+		return `{"role":"relay","listen":"0.0.0.0:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"agent_token":"` + testToken(1) + `","client_token":"` + testToken(2) + `"` + extra + `}`
+	}
+	path := writeConfig(t, dir, "dash.json", base(`,"dashboard_listen":"0.0.0.0:48451","dashboard_token":"abcdefghijklmnopqrstuvwxyz123456"`))
+	c, err := LoadRelay(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DashboardListen != "0.0.0.0:48451" || c.DashboardToken == "" {
+		t.Fatalf("dashboard settings = %q / present=%v", c.DashboardListen, c.DashboardToken != "")
+	}
+	cases := []struct {
+		name, extra, wantErr string
+	}{
+		{"missing token", `,"dashboard_listen":"0.0.0.0:48451"`, "dashboard_token"},
+		{"short token", `,"dashboard_listen":"0.0.0.0:48451","dashboard_token":"short"`, "dashboard_token"},
+		{"token without listen", `,"dashboard_token":"abcdefghijklmnopqrstuvwxyz123456"`, "requires dashboard_listen"},
+		{"bad listen", `,"dashboard_listen":"bad","dashboard_token":"abcdefghijklmnopqrstuvwxyz123456"`, "dashboard_listen"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeConfig(t, dir, strings.ReplaceAll(tc.name, " ", "_")+".json", base(tc.extra))
+			if _, err := LoadRelay(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoadAgentDerivesServerName(t *testing.T) {
 	dir := t.TempDir()
 	path := writeConfig(t, dir, "agent.json", `{

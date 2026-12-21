@@ -1,0 +1,1539 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Viaduct Relay — Live Network Operations</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070b10'/%3E%3Cpath d='M6 22V11M26 22V11M6 16c4-6 16-6 20 0' stroke='%235eead4' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #05090f;
+    --bg2: #07101a;
+    --panel: rgba(12, 21, 31, 0.82);
+    --panel-solid: #0b141e;
+    --line: rgba(132, 220, 235, 0.12);
+    --line-strong: rgba(132, 220, 235, 0.25);
+    --text: #e9f3f6;
+    --muted: #8aa1af;
+    --faint: #5a6f7e;
+    --accent: #5eead4;
+    --accent2: #22d3ee;
+    --ok: #34d399;
+    --amber: #fbbf24;
+    --red: #fb7185;
+    --radius: 18px;
+    --mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    --sans: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Inter", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    background:
+      radial-gradient(1100px 620px at 82% -12%, rgba(34, 211, 238, 0.13), transparent 60%),
+      radial-gradient(900px 560px at -8% 110%, rgba(94, 234, 212, 0.08), transparent 55%),
+      linear-gradient(180deg, var(--bg), var(--bg2) 55%, #04080d);
+    background-attachment: fixed;
+  }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    background-image:
+      linear-gradient(rgba(148, 226, 240, 0.028) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 226, 240, 0.028) 1px, transparent 1px);
+    background-size: 64px 64px;
+    -webkit-mask-image: radial-gradient(circle at 50% 22%, black, transparent 78%);
+    mask-image: radial-gradient(circle at 50% 22%, black, transparent 78%);
+  }
+  main { position: relative; z-index: 1; width: min(1240px, calc(100% - 40px)); margin: 0 auto; padding: 30px 0 54px; }
+  .hidden { display: none !important; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); }
+
+  /* ---------- Login ---------- */
+  .login-shell { min-height: calc(100vh - 84px); display: grid; place-items: center; }
+  .login-card {
+    width: min(460px, 100%);
+    background: linear-gradient(160deg, rgba(16, 28, 40, 0.92), rgba(8, 14, 21, 0.9));
+    border: 1px solid var(--line-strong);
+    border-radius: 24px;
+    padding: 34px 32px 28px;
+    box-shadow: 0 34px 90px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    position: relative;
+    overflow: hidden;
+  }
+  .login-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(94, 234, 212, 0.5), transparent);
+  }
+  .login-mark {
+    width: 52px; height: 52px;
+    border-radius: 15px;
+    border: 1px solid var(--line-strong);
+    background: linear-gradient(145deg, rgba(94, 234, 212, 0.14), rgba(34, 211, 238, 0.03));
+    display: grid; place-items: center;
+    margin-bottom: 20px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 14px 34px rgba(0, 0, 0, 0.45);
+  }
+  .login-mark svg { width: 30px; height: 30px; }
+  .eyebrow { font-family: var(--mono); font-size: 10px; letter-spacing: 0.2em; text-transform: uppercase; color: var(--accent); margin-bottom: 8px; }
+  .login-card h1 { margin: 0; font-size: 25px; letter-spacing: 0.26em; font-weight: 600; }
+  .login-card h1 span { color: var(--accent); }
+  .login-card p { color: var(--muted); font-size: 13px; margin: 12px 0 22px; max-width: 39ch; }
+  .field-label { display: block; font-family: var(--mono); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--faint); margin-bottom: 7px; }
+  .field-wrap { position: relative; margin-bottom: 12px; }
+  .field-wrap svg { position: absolute; left: 13px; top: 50%; transform: translateY(-50%); width: 15px; height: 15px; color: var(--faint); pointer-events: none; }
+  input[type=password] {
+    width: 100%;
+    padding: 12px 13px 12px 37px;
+    border-radius: 11px;
+    border: 1px solid var(--line-strong);
+    background: rgba(4, 9, 14, 0.74);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.2s, box-shadow 0.2s;
+  }
+  input[type=password]:focus { border-color: rgba(94, 234, 212, 0.65); box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.12); }
+  .primary-btn {
+    width: 100%;
+    appearance: none; cursor: pointer;
+    border: 1px solid rgba(94, 234, 212, 0.5);
+    background: linear-gradient(180deg, rgba(94, 234, 212, 0.2), rgba(94, 234, 212, 0.09));
+    color: #d9fff9;
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    padding: 12px 16px;
+    border-radius: 11px;
+    transition: background 0.2s, border-color 0.2s, transform 0.1s;
+  }
+  .primary-btn:hover { background: linear-gradient(180deg, rgba(94, 234, 212, 0.28), rgba(94, 234, 212, 0.13)); border-color: rgba(94, 234, 212, 0.7); }
+  .primary-btn:active { transform: translateY(1px); }
+  .primary-btn:disabled { opacity: 0.6; cursor: wait; }
+  .form-err { color: #fda4af; font-size: 12.5px; min-height: 19px; margin: 10px 0 0; }
+  .login-foot { display: flex; align-items: center; gap: 8px; color: var(--faint); font-size: 11.5px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .login-foot svg { width: 13px; height: 13px; color: var(--accent); flex: none; }
+
+  /* ---------- Header ---------- */
+  header.topbar { display: flex; align-items: center; justify-content: space-between; gap: 22px; margin-bottom: 22px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 15px; min-width: 0; }
+  .brand-mark {
+    width: 48px; height: 48px; flex: none;
+    border-radius: 14px;
+    border: 1px solid var(--line-strong);
+    background: linear-gradient(145deg, rgba(94, 234, 212, 0.13), rgba(34, 211, 238, 0.03));
+    display: grid; place-items: center;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 32px rgba(0, 0, 0, 0.45);
+  }
+  .brand-mark svg { width: 28px; height: 28px; }
+  .brand h1 { margin: 0; font-size: clamp(21px, 2.4vw, 27px); letter-spacing: 0.32em; font-weight: 600; line-height: 1; }
+  .brand h1 span { color: var(--accent); }
+  .brand p { margin: 7px 0 0; color: var(--muted); font-size: 12px; letter-spacing: 0.04em; }
+  .top-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 8px 13px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: rgba(11, 20, 30, 0.66);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.13em;
+    text-transform: uppercase;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .freshness { color: var(--faint); font-size: 11px; white-space: nowrap; font-family: var(--mono); }
+  .freshness .sep { margin: 0 5px; color: var(--faint); }
+  .freshness #clock { color: var(--muted); }
+  .ghost-btn {
+    appearance: none; cursor: pointer;
+    border: 1px solid var(--line-strong);
+    background: rgba(13, 22, 31, 0.56);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    padding: 8px 12px;
+    border-radius: 9px;
+    transition: color 0.2s, border-color 0.2s, background 0.2s;
+  }
+  .ghost-btn:hover { color: var(--text); border-color: rgba(148, 226, 240, 0.4); background: rgba(20, 34, 48, 0.7); }
+  .ghost-btn:focus-visible, .primary-btn:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------- Shared surfaces ---------- */
+  .grid { display: grid; gap: 16px; }
+  .status-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 16px; }
+  .main-grid { grid-template-columns: minmax(0, 1.72fr) minmax(300px, 0.82fr); margin-bottom: 16px; }
+  .metric-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 16px; }
+  .bottom-grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr); }
+  .card {
+    position: relative;
+    background: linear-gradient(160deg, rgba(15, 26, 37, 0.86), rgba(8, 14, 21, 0.78));
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+    -webkit-backdrop-filter: blur(16px);
+    backdrop-filter: blur(16px);
+    overflow: hidden;
+  }
+  .card::after {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(94, 234, 212, 0.24), transparent);
+    opacity: 0.7;
+    pointer-events: none;
+  }
+  .label {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--faint);
+    margin-bottom: 12px;
+  }
+  .tag {
+    display: inline-flex; align-items: center;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px 8px;
+    white-space: nowrap;
+  }
+  .chip {
+    display: inline-flex; align-items: center;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 10px;
+    white-space: nowrap;
+    background: rgba(4, 9, 14, 0.35);
+  }
+  .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  .card-head .label { margin-bottom: 0; display: block; }
+  .card-title { font-size: 15.5px; font-weight: 600; letter-spacing: -0.005em; margin-top: 5px; }
+  .card-title span { color: var(--faint); font-weight: 400; font-size: 12px; margin-left: 7px; letter-spacing: 0; }
+  .dot {
+    display: inline-block;
+    width: 8px; height: 8px; flex: none;
+    border-radius: 50%;
+    background: var(--faint);
+    box-shadow: 0 0 0 4px rgba(128, 150, 164, 0.08);
+    transition: background 0.25s, box-shadow 0.25s;
+  }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.14), 0 0 14px rgba(52, 211, 153, 0.65); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.13), 0 0 13px rgba(251, 191, 36, 0.5); }
+  .dot.bad { background: var(--red); box-shadow: 0 0 0 4px rgba(251, 113, 133, 0.13), 0 0 13px rgba(251, 113, 133, 0.5); }
+  .dot.live { animation: pulse 2.4s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+  .error-banner {
+    display: none;
+    margin-bottom: 16px;
+    border: 1px solid rgba(251, 113, 133, 0.32);
+    background: rgba(251, 113, 133, 0.075);
+    color: #fecdd3;
+    border-radius: 14px;
+    padding: 12px 15px;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .error-banner.show { display: block; }
+
+  /* ---------- Status cards ---------- */
+  .status-card .state-row { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+  .status-card .state-row .dot { margin-right: 1px; }
+  .status-card .meta { color: var(--muted); font-size: 12.5px; min-height: 38px; margin-top: 7px; }
+  .card-foot {
+    margin-top: 14px; padding-top: 12px;
+    border-top: 1px solid var(--line);
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    font-family: var(--mono); font-size: 10.5px; color: var(--faint);
+  }
+  .status-card.ok { border-color: rgba(52, 211, 153, 0.2); }
+  .status-card.warn { border-color: rgba(251, 191, 36, 0.25); }
+  .status-card.bad { border-color: rgba(251, 113, 133, 0.3); }
+  .mini-wrap { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+
+  /* ---------- Signal bars ---------- */
+  .bars { display: inline-flex; align-items: flex-end; gap: 3px; height: 22px; flex: none; }
+  .bars i { display: block; width: 5px; border-radius: 2px; background: rgba(128, 150, 164, 0.2); transition: background 0.25s, box-shadow 0.25s; }
+  .bars i:nth-child(1) { height: 22%; }
+  .bars i:nth-child(2) { height: 40%; }
+  .bars i:nth-child(3) { height: 60%; }
+  .bars i:nth-child(4) { height: 80%; }
+  .bars i:nth-child(5) { height: 100%; }
+  .bars.mini { height: 14px; gap: 2px; }
+  .bars.mini i { width: 3px; border-radius: 1.5px; }
+  .bars.ok[data-on="1"] i:nth-child(1),
+  .bars.ok[data-on="2"] i:nth-child(-n+2),
+  .bars.ok[data-on="3"] i:nth-child(-n+3),
+  .bars.ok[data-on="4"] i:nth-child(-n+4),
+  .bars.ok[data-on="5"] i:nth-child(-n+5) { background: var(--ok); box-shadow: 0 0 10px rgba(52, 211, 153, 0.35); }
+  .bars.warn[data-on="1"] i:nth-child(1),
+  .bars.warn[data-on="2"] i:nth-child(-n+2),
+  .bars.warn[data-on="3"] i:nth-child(-n+3),
+  .bars.warn[data-on="4"] i:nth-child(-n+4),
+  .bars.warn[data-on="5"] i:nth-child(-n+5) { background: var(--amber); box-shadow: 0 0 10px rgba(251, 191, 36, 0.3); }
+  .bars.bad[data-on="1"] i:nth-child(1),
+  .bars.bad[data-on="2"] i:nth-child(-n+2),
+  .bars.bad[data-on="3"] i:nth-child(-n+3),
+  .bars.bad[data-on="4"] i:nth-child(-n+4),
+  .bars.bad[data-on="5"] i:nth-child(-n+5) { background: var(--red); box-shadow: 0 0 10px rgba(251, 113, 133, 0.3); }
+
+  /* ---------- Traffic chart ---------- */
+  .chart-card { padding: 22px; }
+  .chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .legend b { color: var(--text); font-weight: 500; }
+  .swatch { display: inline-block; width: 18px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .swatch.down { background: var(--accent2); }
+  .swatch.up { background: var(--amber); }
+  .rate-readout { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; margin-top: 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: rgba(4, 9, 14, 0.36); }
+  .rate-item { display: flex; flex-direction: column; gap: 2px; min-width: 140px; }
+  .rate-k { font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--faint); display: inline-flex; align-items: center; gap: 7px; }
+  .rate-k::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .rate-item.down .rate-k { color: var(--accent2); }
+  .rate-item.up .rate-k { color: var(--amber); }
+  .rate-v { font-family: var(--mono); font-size: clamp(21px, 2.5vw, 27px); letter-spacing: -0.03em; font-weight: 500; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .rate-item.down .rate-v { color: #a9f7ef; }
+  .rate-item.up .rate-v { color: #f7d58e; }
+  .rate-divider { width: 1px; align-self: stretch; background: var(--line); }
+  .chart-meta { margin-left: auto; display: flex; flex-direction: column; gap: 4px; font-family: var(--mono); font-size: 10.5px; color: var(--faint); text-align: right; }
+  .chart-meta b { color: var(--muted); font-weight: 500; }
+  .chart-wrap { margin-top: 14px; position: relative; }
+  .chart-wrap svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; user-select: none; }
+  .chart-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--faint); font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase; text-align: center; padding: 0 12px; pointer-events: none; }
+  .chart-tip { position: absolute; top: 8px; left: 8px; min-width: 175px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 11px; background: rgba(5, 11, 17, 0.97); box-shadow: 0 16px 44px rgba(0, 0, 0, 0.5); font-size: 11.5px; opacity: 0; pointer-events: none; transition: opacity 0.12s; z-index: 4; }
+  .chart-tip.show { opacity: 1; }
+  .tip-time { font-family: var(--mono); font-size: 10px; letter-spacing: 0.08em; color: var(--faint); margin-bottom: 7px; }
+  .tip-row { display: flex; justify-content: space-between; gap: 16px; align-items: center; margin-top: 4px; color: var(--muted); }
+  .tip-row span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .tip-row b { font-family: var(--mono); font-weight: 500; color: var(--text); white-space: nowrap; }
+  .tip-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .tip-dot.down { background: var(--accent2); }
+  .tip-dot.up { background: var(--amber); }
+  .hover-line { opacity: 0; transition: opacity 0.1s; pointer-events: none; }
+  .hover-dot { opacity: 0; transition: opacity 0.1s; pointer-events: none; }
+  .hover-line.show, .hover-dot.show { opacity: 1; }
+  .chart-foot { display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; font-family: var(--mono); font-size: 10px; color: var(--faint); letter-spacing: 0.05em; flex-wrap: wrap; }
+
+  /* ---------- Signal panel ---------- */
+  .signal-card { display: flex; flex-direction: column; padding: 22px 20px 18px; }
+  .signal-list { margin-top: 6px; }
+  .signal-row { padding: 13px 0; border-top: 1px solid var(--line); }
+  .signal-row:first-child { border-top: 0; padding-top: 7px; }
+  .signal-row:last-child { padding-bottom: 4px; }
+  .signal-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .sig-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .sig-value { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .signal-row.warn .sig-value { color: var(--amber); }
+  .signal-row.bad .sig-value { color: var(--red); }
+  .signal-mid { display: flex; align-items: center; gap: 10px; margin: 7px 0 5px; flex-wrap: wrap; }
+  .sig-grade { font-family: var(--mono); font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+  .signal-row.ok .sig-grade { color: var(--ok); }
+  .signal-row.warn .sig-grade { color: var(--amber); }
+  .signal-row.bad .sig-grade { color: var(--red); }
+  .sig-detail { color: var(--muted); font-size: 11.5px; line-height: 1.48; overflow-wrap: anywhere; }
+  .signal-note { margin-top: auto; padding-top: 13px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11px; line-height: 1.5; }
+
+  /* ---------- Metrics ---------- */
+  .metric-card .label { margin-bottom: 7px; }
+  .metric-value { font-family: var(--mono); font-size: clamp(21px, 2.3vw, 26px); letter-spacing: -0.03em; font-weight: 500; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .metric-foot { margin-top: 7px; color: var(--faint); font-size: 11.5px; }
+  .metric-card.accent-down .metric-value { color: #a9f7ef; }
+  .metric-card.accent-up .metric-value { color: #f7d58e; }
+
+  /* ---------- Nodes table ---------- */
+  .nodes-card { padding: 22px; }
+  .table-wrap { margin-top: 14px; overflow-x: auto; scrollbar-width: thin; }
+  .nodes-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 800px; }
+  .nodes-table th { text-align: left; font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--faint); font-weight: 500; padding: 7px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .nodes-table td { padding: 11px 10px; border-bottom: 1px solid rgba(148, 226, 240, 0.065); vertical-align: middle; }
+  .nodes-table tr:last-child td { border-bottom: 0; }
+  .nodes-table tbody tr { transition: background 0.15s; }
+  .nodes-table tbody tr:hover { background: rgba(94, 234, 212, 0.025); }
+  .node-id { font-family: var(--mono); font-size: 12px; color: var(--text); white-space: nowrap; }
+  .node-sub { color: var(--faint); font-size: 10.5px; margin-top: 3px; }
+  .state-badge { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+  .state-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .state-badge.active { color: var(--ok); border-color: rgba(52, 211, 153, 0.38); background: rgba(52, 211, 153, 0.07); }
+  .state-badge.standby { color: var(--accent); border-color: rgba(94, 234, 212, 0.3); background: rgba(94, 234, 212, 0.05); }
+  .state-badge.offline { color: var(--faint); border-color: rgba(148, 163, 184, 0.24); background: rgba(148, 163, 184, 0.05); }
+  .signal-cell { display: inline-flex; align-items: center; gap: 9px; white-space: nowrap; }
+  .signal-word { font-family: var(--mono); font-size: 10px; letter-spacing: 0.06em; color: var(--muted); }
+  .host-name { color: var(--text); font-size: 12.5px; }
+  .host-sub { color: var(--faint); font-family: var(--mono); font-size: 10px; margin-top: 3px; }
+  .addr { font-family: var(--mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .sub-chip { display: inline-block; font-family: var(--mono); font-size: 9.5px; color: var(--faint); border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; margin-left: 5px; white-space: nowrap; }
+  .egress { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+  .egress i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; background: var(--faint); }
+  .egress.up { color: var(--ok); }
+  .egress.up i { background: var(--ok); box-shadow: 0 0 8px rgba(52, 211, 153, 0.55); }
+  .egress.down { color: var(--red); }
+  .egress.down i { background: var(--red); box-shadow: 0 0 8px rgba(251, 113, 133, 0.5); }
+  .egress.unknown { color: var(--faint); }
+  .seen { color: var(--muted); font-family: var(--mono); font-size: 10.5px; white-space: nowrap; }
+  .empty-state { margin-top: 14px; border: 1px dashed var(--line-strong); border-radius: 14px; padding: 26px 18px; text-align: center; color: var(--muted); }
+  .empty-state h3 { margin: 0 0 5px; font-size: 14px; font-weight: 600; color: var(--text); }
+  .empty-state p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+  /* ---------- Telemetry / details ---------- */
+  .telemetry-card, .detail-card { padding: 21px 22px; }
+  .kv { display: grid; gap: 0; margin-top: 5px; }
+  .kv-row { display: flex; justify-content: space-between; gap: 16px; font-size: 12px; padding: 7px 0; border-bottom: 1px solid rgba(148, 226, 240, 0.06); }
+  .kv-row:last-child { border-bottom: 0; }
+  .kv-row span:first-child { color: var(--faint); flex: none; }
+  .kv-row span:last-child { font-family: var(--mono); color: var(--text); text-align: right; overflow-wrap: anywhere; }
+  .kv-row span:last-child.ok { color: var(--ok); }
+  .kv-row span:last-child.warn { color: var(--amber); }
+  .kv-row span:last-child.bad { color: var(--red); }
+  .runtime-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+  .runtime-box { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: rgba(4, 9, 14, 0.36); min-width: 0; }
+  .runtime-box span { display: block; font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--faint); }
+  .runtime-box b { display: block; margin-top: 4px; font-family: var(--mono); font-size: 13.5px; font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+  .telemetry-foot { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; gap: 14px; font-family: var(--mono); font-size: 10.5px; color: var(--faint); flex-wrap: wrap; }
+  .probe-error { margin-top: 10px; padding: 9px 11px; border: 1px solid rgba(251, 113, 133, 0.25); border-radius: 10px; background: rgba(251, 113, 133, 0.055); color: #fecdd3; font-size: 11.5px; overflow-wrap: anywhere; }
+  .probe-error span { display: block; font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; color: #fda4af; margin-bottom: 3px; }
+  .detail-note { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line); color: var(--faint); font-size: 11.5px; line-height: 1.55; }
+  footer { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; color: var(--faint); font-size: 11.5px; }
+  footer .foot-left { display: flex; gap: 14px; flex-wrap: wrap; }
+  footer .sep { color: rgba(90, 111, 126, 0.6); }
+  footer .build { font-family: var(--mono); font-size: 10.5px; white-space: nowrap; }
+
+  @media (max-width: 1060px) {
+    .main-grid { grid-template-columns: 1fr; }
+    .bottom-grid { grid-template-columns: 1fr; }
+    .signal-note { margin-top: 4px; }
+  }
+  @media (max-width: 900px) {
+    .status-grid { grid-template-columns: 1fr; }
+    .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .status-card .meta { min-height: 0; }
+  }
+  @media (max-width: 660px) {
+    main { width: min(100% - 24px, 1240px); padding-top: 20px; }
+    header.topbar { align-items: flex-start; flex-direction: column; gap: 14px; }
+    .top-right { justify-content: flex-start; gap: 9px; }
+    .brand h1 { font-size: 21px; }
+    .brand p { font-size: 11.5px; }
+    .card { padding: 17px; }
+    .chart-card, .nodes-card, .telemetry-card, .detail-card { padding: 17px; }
+    .rate-readout { gap: 14px; padding: 12px; }
+    .rate-divider { display: none; }
+    .rate-item { min-width: 120px; }
+    .chart-meta { margin-left: 0; text-align: left; flex-direction: row; gap: 14px; width: 100%; }
+    .freshness { font-size: 10.5px; }
+  }
+  @media (max-width: 430px) {
+    .login-card { padding: 26px 22px 22px; }
+    .card-foot { flex-wrap: wrap; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <!-- Login view -->
+  <section id="loginView" class="login-shell" aria-labelledby="loginTitle">
+    <div class="login-card">
+      <div class="login-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none">
+          <defs>
+            <linearGradient id="loginGrad" x1="4" y1="8" x2="28" y2="26" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#5eead4"/><stop offset="1" stop-color="#22d3ee"/>
+            </linearGradient>
+          </defs>
+          <path d="M6 24V12M26 24V12" stroke="url(#loginGrad)" stroke-width="2" stroke-linecap="round"/>
+          <path d="M6 17c4.4-7.2 15.6-7.2 20 0" stroke="url(#loginGrad)" stroke-width="2" stroke-linecap="round"/>
+          <path d="M12 17v7M20 17v7" stroke="url(#loginGrad)" stroke-width="1.3" stroke-linecap="round" opacity=".55"/>
+        </svg>
+      </div>
+      <div class="eyebrow">Private span observability</div>
+      <h1 id="loginTitle">VIADUCT <span>RELAY</span></h1>
+      <p>Always-on telemetry for the relay, the phone egress node and the PC client. This page works even when the PC client is stopped.</p>
+      <form id="loginForm" novalidate>
+        <label class="field-label" for="tokenInput">Dashboard password</label>
+        <div class="field-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="10" width="16" height="10" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>
+          </svg>
+          <input id="tokenInput" type="password" autocomplete="current-password" placeholder="Enter the dashboard password" aria-describedby="loginErr" autofocus>
+        </div>
+        <button id="loginBtn" class="primary-btn" type="submit">Unlock dashboard</button>
+      </form>
+      <div class="form-err" id="loginErr" role="alert"></div>
+      <div class="login-foot">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v6c0 4.2-2.8 7.6-7 9-4.2-1.4-7-4.8-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+        <span>Read-only access. The password is stored only by this browser.</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Dashboard view -->
+  <section id="dashView" class="hidden" aria-label="Viaduct relay dashboard">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <defs>
+              <linearGradient id="brandGrad" x1="4" y1="8" x2="28" y2="26" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#5eead4"/><stop offset="1" stop-color="#22d3ee"/>
+              </linearGradient>
+            </defs>
+            <path d="M6 24V12M26 24V12" stroke="url(#brandGrad)" stroke-width="2" stroke-linecap="round"/>
+            <path d="M6 17c4.4-7.2 15.6-7.2 20 0" stroke="url(#brandGrad)" stroke-width="2" stroke-linecap="round"/>
+            <path d="M12 17v7M20 17v7" stroke="url(#brandGrad)" stroke-width="1.3" stroke-linecap="round" opacity=".55"/>
+          </svg>
+        </div>
+        <div>
+          <h1>VIADUCT <span>RELAY</span></h1>
+          <p>Live network operations · always-on relay telemetry</p>
+        </div>
+      </div>
+      <div class="top-right">
+        <div class="live-pill" aria-live="polite"><span class="dot live" id="liveDot"></span><span id="liveText">connecting</span></div>
+        <div class="freshness"><span id="updatedAt">waiting for first status</span><span class="sep">·</span><span id="clock">--:--:--</span></div>
+        <button id="signOutBtn" class="ghost-btn" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="error-banner" id="errorBanner" role="status">
+      <span id="errorText"></span>
+    </div>
+
+    <!-- Relay, phone and client status -->
+    <section class="grid status-grid" aria-label="Link status">
+      <article class="card status-card" id="relayCard">
+        <div class="label"><span>Relay</span><span class="tag" id="relayTag">mTLS</span></div>
+        <div class="state-row"><span class="dot" id="relayDot"></span><span id="relayState">waiting</span></div>
+        <div class="meta" id="relayMeta">Waiting for the first status sample.</div>
+        <div class="card-foot"><span>Relay uptime</span><span class="mono" id="relayUptime">—</span></div>
+      </article>
+      <article class="card status-card" id="agentCard">
+        <div class="label"><span>Phone egress node</span><span class="tag" id="agentTag">NODE</span></div>
+        <div class="state-row">
+          <span class="dot" id="agentDot"></span><span id="agentState">waiting</span>
+          <span class="mini-wrap"><span class="bars mini" id="agentMiniBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
+        </div>
+        <div class="meta" id="agentMeta">No phone telemetry yet.</div>
+        <div class="card-foot"><span id="agentChannels">0 channels</span><span class="mono" id="agentSeen">—</span></div>
+      </article>
+      <article class="card status-card" id="clientCard">
+        <div class="label"><span>PC client</span><span class="tag" id="clientTag">HOME</span></div>
+        <div class="state-row">
+          <span class="dot" id="clientDot"></span><span id="clientState">waiting</span>
+          <span class="mini-wrap"><span class="bars mini" id="clientMiniBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
+        </div>
+        <div class="meta" id="clientMeta">Not checked yet.</div>
+        <div class="card-foot"><span id="clientPaired">—</span><span class="mono" id="clientSeen">—</span></div>
+      </article>
+    </section>
+
+    <!-- Live traffic and signal strength -->
+    <section class="grid main-grid" aria-label="Live traffic and signal strength">
+      <article class="card chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="label">Traffic through the relay</div>
+            <div class="card-title">Live throughput <span>last 90 seconds</span></div>
+          </div>
+          <div class="legend" aria-label="Chart legend">
+            <span><i class="swatch down"></i>Phone &rarr; PC <b id="downRate">0 B/s</b></span>
+            <span><i class="swatch up"></i>PC &rarr; phone <b id="upRate">0 B/s</b></span>
+          </div>
+        </div>
+        <div class="rate-readout">
+          <div class="rate-item down">
+            <span class="rate-k">Phone to PC now</span>
+            <span class="rate-v" id="rateDown">0 B/s</span>
+          </div>
+          <div class="rate-divider" aria-hidden="true"></div>
+          <div class="rate-item up">
+            <span class="rate-k">PC to phone now</span>
+            <span class="rate-v" id="rateUp">0 B/s</span>
+          </div>
+          <div class="chart-meta">
+            <span>Peak down <b id="peakDown">0 B/s</b></span>
+            <span>Peak up <b id="peakUp">0 B/s</b></span>
+          </div>
+        </div>
+        <div class="chart-wrap" id="chartWrap">
+          <svg id="trafficChart" viewBox="0 0 760 250" role="img" aria-label="Live traffic through the relay over the last 90 seconds">
+            <defs>
+              <linearGradient id="areaDown" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#22d3ee" stop-opacity=".28"/>
+                <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+              </linearGradient>
+              <linearGradient id="areaUp" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#fbbf24" stop-opacity=".16"/>
+                <stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/>
+              </linearGradient>
+              <linearGradient id="lineDown" x1="58" y1="0" x2="748" y2="0" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#5eead4"/><stop offset="1" stop-color="#22d3ee"/>
+              </linearGradient>
+            </defs>
+            <g class="chart-grid" stroke="rgba(148,226,240,.085)" stroke-width="1">
+              <line x1="58" y1="18" x2="748" y2="18"/>
+              <line x1="58" y1="65" x2="748" y2="65"/>
+              <line x1="58" y1="112" x2="748" y2="112"/>
+              <line x1="58" y1="159" x2="748" y2="159"/>
+              <line x1="58" y1="206" x2="748" y2="206"/>
+            </g>
+            <g fill="#5a6f7e" font-family="ui-monospace, Consolas, monospace" font-size="10">
+              <text id="yMax" x="48" y="22" text-anchor="end">0 B/s</text>
+              <text id="yMid" x="48" y="116" text-anchor="end">0 B/s</text>
+              <text id="yZero" x="48" y="210" text-anchor="end">0 B/s</text>
+              <text id="xLabel0" x="58" y="235" text-anchor="start">-90s</text>
+              <text id="xLabel1" x="288" y="235" text-anchor="middle">-60s</text>
+              <text id="xLabel2" x="518" y="235" text-anchor="middle">-30s</text>
+              <text id="xLabel3" x="748" y="235" text-anchor="end">now</text>
+            </g>
+            <path id="downArea" fill="url(#areaDown)" d=""></path>
+            <path id="upArea" fill="url(#areaUp)" d=""></path>
+            <path id="upPath" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" opacity=".94" d=""></path>
+            <path id="downPath" fill="none" stroke="url(#lineDown)" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" d=""></path>
+            <line id="hoverLine" class="hover-line" x1="0" y1="18" x2="0" y2="206" stroke="rgba(233,243,246,.28)" stroke-width="1" stroke-dasharray="3 4"></line>
+            <circle id="hoverDown" class="hover-dot" cx="0" cy="0" r="4.2" fill="#22d3ee" stroke="#061018" stroke-width="2"></circle>
+            <circle id="hoverUp" class="hover-dot" cx="0" cy="0" r="4" fill="#fbbf24" stroke="#061018" stroke-width="2"></circle>
+          </svg>
+          <div class="chart-empty" id="chartEmpty">waiting for traffic samples</div>
+          <div class="chart-tip" id="chartTip" aria-hidden="true"></div>
+        </div>
+        <div class="chart-foot"><span id="chartState">live · server-measured forwarded bytes</span><span>1-second samples · hover for details</span></div>
+      </article>
+
+      <aside class="card signal-card" aria-label="Signal strength">
+        <div class="card-head">
+          <div>
+            <div class="label">Signal strength</div>
+            <div class="card-title">Observed link quality</div>
+          </div>
+          <span class="chip">Live</span>
+        </div>
+        <div class="signal-list">
+          <div class="signal-row" id="sigPhoneRow">
+            <div class="signal-top"><span class="sig-name">Phone link</span><span class="sig-value" id="sigPhoneValue">—</span></div>
+            <div class="signal-mid"><span class="bars" id="sigPhoneBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="sig-grade" id="sigPhoneGrade">waiting</span></div>
+            <div class="sig-detail" id="sigPhoneDetail">Waiting for phone telemetry.</div>
+          </div>
+          <div class="signal-row" id="sigClientRow">
+            <div class="signal-top"><span class="sig-name">PC link</span><span class="sig-value" id="sigClientValue">—</span></div>
+            <div class="signal-mid"><span class="bars" id="sigClientBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="sig-grade" id="sigClientGrade">waiting</span></div>
+            <div class="sig-detail" id="sigClientDetail">Waiting for the PC client state.</div>
+          </div>
+          <div class="signal-row" id="sigRelayRow">
+            <div class="signal-top"><span class="sig-name">This browser to relay</span><span class="sig-value" id="sigRelayValue">—</span></div>
+            <div class="signal-mid"><span class="bars" id="sigRelayBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="sig-grade" id="sigRelayGrade">measuring</span></div>
+            <div class="sig-detail" id="sigRelayDetail">Measuring round-trip time from this browser to the relay.</div>
+          </div>
+        </div>
+        <div class="signal-note">Signal bars combine real relay evidence: connection state, telemetry freshness, internet probe and browser round-trip. They are not cellular radio bars.</div>
+      </aside>
+    </section>
+
+    <!-- Totals -->
+    <section class="grid metric-grid" aria-label="Relay totals">
+      <article class="card metric-card accent-down">
+        <div class="label">Phone to PC total</div>
+        <div class="metric-value" id="totalDown">0 B</div>
+        <div class="metric-foot">Forwarded frame bytes since relay start</div>
+      </article>
+      <article class="card metric-card accent-up">
+        <div class="label">PC to phone total</div>
+        <div class="metric-value" id="totalUp">0 B</div>
+        <div class="metric-foot">Forwarded frame bytes since relay start</div>
+      </article>
+      <article class="card metric-card">
+        <div class="label">Active channels</div>
+        <div class="metric-value" id="activeChannels">0</div>
+        <div class="metric-foot" id="channelsFoot">No open streams</div>
+      </article>
+      <article class="card metric-card">
+        <div class="label">Phone agent uptime</div>
+        <div class="metric-value" id="agentUptime">—</div>
+        <div class="metric-foot" id="agentUptimeFoot">Phone node is offline</div>
+      </article>
+    </section>
+
+    <!-- Nodes -->
+    <section class="grid" style="margin-bottom:16px" aria-label="Egress nodes">
+      <article class="card nodes-card">
+        <div class="card-head">
+          <div>
+            <div class="label">Egress nodes</div>
+            <div class="card-title">Node inventory <span>enrolled devices and the active phone agent</span></div>
+          </div>
+          <span class="chip" id="nodeSummary">checking</span>
+        </div>
+        <div id="nodesWrap">
+          <div class="empty-state"><h3>Loading nodes</h3><p>Waiting for the first status sample.</p></div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Telemetry and relay details -->
+    <section class="grid bottom-grid" aria-label="Telemetry and relay details">
+      <article class="card telemetry-card">
+        <div class="card-head">
+          <div>
+            <div class="label">Phone telemetry</div>
+            <div class="card-title">Agent health and counters</div>
+          </div>
+          <span class="chip" id="telStateChip">OFFLINE</span>
+        </div>
+        <div class="kv">
+          <div class="kv-row"><span>Agent version</span><span id="telAgentVersion">—</span></div>
+          <div class="kv-row"><span>Session</span><span id="telSession">—</span></div>
+          <div class="kv-row"><span>Internet probe</span><span id="telEgress">—</span></div>
+          <div class="kv-row"><span>Egress checked</span><span id="telEgressAt">—</span></div>
+          <div class="kv-row"><span>Active channels</span><span id="telChannels">—</span></div>
+          <div class="kv-row"><span>Agent uptime</span><span id="telUptime">—</span></div>
+          <div class="kv-row"><span>Bytes in</span><span id="telBytesIn">—</span></div>
+          <div class="kv-row"><span>Bytes out</span><span id="telBytesOut">—</span></div>
+        </div>
+        <div class="runtime-grid">
+          <div class="runtime-box"><span>Goroutines</span><b id="telGo">—</b></div>
+          <div class="runtime-box"><span>Heap</span><b id="telHeap">—</b></div>
+          <div class="runtime-box"><span>System memory</span><b id="telSys">—</b></div>
+        </div>
+        <div class="telemetry-foot"><span>Last telemetry</span><span id="telAt">—</span></div>
+        <div class="probe-error hidden" id="telErrorWrap"><span>Probe error</span><span id="telError"></span></div>
+      </article>
+
+      <article class="card detail-card">
+        <div class="card-head">
+          <div>
+            <div class="label">Relay details</div>
+            <div class="card-title">Transport and sampling</div>
+          </div>
+          <span class="chip">Read only</span>
+        </div>
+        <div class="kv">
+          <div class="kv-row"><span>Relay version</span><span id="rdVersion">—</span></div>
+          <div class="kv-row"><span>Relay uptime</span><span id="rdUptime">—</span></div>
+          <div class="kv-row"><span>Status generated</span><span id="rdGenerated">—</span></div>
+          <div class="kv-row"><span>Data plane</span><span>Mutual TLS</span></div>
+          <div class="kv-row"><span>Forwarded payload</span><span>End-to-end encrypted</span></div>
+          <div class="kv-row"><span>Byte counters</span><span>Frame bytes since relay start</span></div>
+          <div class="kv-row"><span>Sampling</span><span id="rdSampling">1 s · 90 s window</span></div>
+          <div class="kv-row"><span>Access</span><span>Read-only · bearer token</span></div>
+        </div>
+        <div class="detail-note">The relay forwards encrypted frames and never sees the inner payload. Throughput is measured from the frames it forwards. Counters reset when the relay restarts. The PC client does not need to run for this page to stay online.</div>
+      </article>
+    </section>
+
+    <footer>
+      <div class="foot-left">
+        <span>Read-only view</span><span class="sep">·</span>
+        <span>Status refreshes every 2 seconds</span><span class="sep">·</span>
+        <span>Phone, relay and PC link health in one place</span>
+      </div>
+      <div class="build">VIADUCT <span id="version">—</span></div>
+    </footer>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var KEY = "viaduct-relay-dashboard-token";
+  var POLL_MS = 2000;
+  var REQUEST_TIMEOUT_MS = 8000;
+  var chartW = 760, chartL = 58, chartR = 748, chartT = 18, chartB = 206;
+  var $ = function (id) { return document.getElementById(id); };
+
+  var token = "";
+  var dashVisible = false;
+  var inFlight = false;
+  var pollTimer = null;
+  var clockTimer = null;
+  var lastData = null;
+  var lastOkAt = 0;
+  var rttMs = null;
+  var chart = { points: [], xs: [], downYs: [], upYs: [], hoverIndex: null, lastTraffic: null, wrapWidth: 0 };
+
+  /* ---------- storage (safe when storage is blocked) ---------- */
+  function storageGet() { try { return localStorage.getItem(KEY) || ""; } catch (e) { return ""; } }
+  function storageSet(v) { try { localStorage.setItem(KEY, v); } catch (e) {} }
+  function storageClear() { try { localStorage.removeItem(KEY); } catch (e) {} }
+
+  /* ---------- text and formatting helpers ---------- */
+  function setText(id, text) { var el = $(id); if (el) el.textContent = text == null ? "—" : String(text); }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+  function num(v) { var n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; }
+  function formatBytes(n) {
+    n = num(n);
+    var units = ["B", "KB", "MB", "GB", "TB"], i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    var text;
+    if (i === 0) text = String(Math.round(n));
+    else if (n >= 100) text = n.toFixed(0);
+    else if (n >= 10) text = n.toFixed(1);
+    else text = n.toFixed(2);
+    return text + " " + units[i];
+  }
+  function formatRate(n) { return formatBytes(n) + "/s"; }
+  function formatMs(ms) {
+    if (ms == null || !Number.isFinite(ms)) return "—";
+    if (ms < 10) return ms.toFixed(1) + " ms";
+    return Math.round(ms) + " ms";
+  }
+  function formatDuration(seconds) {
+    var s = Math.max(0, Math.floor(Number(seconds) || 0));
+    var d = Math.floor(s / 86400); s -= d * 86400;
+    var h = Math.floor(s / 3600); s -= h * 3600;
+    var m = Math.floor(s / 60); s -= m * 60;
+    if (d > 0) return d + "d " + h + "h";
+    if (h > 0) return h + "h " + m + "m";
+    if (m > 0) return m + "m " + s + "s";
+    return s + "s";
+  }
+  function parseTime(value) {
+    if (!value) return null;
+    var t = Date.parse(value);
+    return Number.isFinite(t) ? t : null;
+  }
+  function ageSeconds(value) {
+    var t = parseTime(value);
+    return t == null ? null : Math.max(0, (Date.now() - t) / 1000);
+  }
+  function ago(value) {
+    var s = ageSeconds(value);
+    if (s == null) return "—";
+    if (s < 2) return "just now";
+    if (s < 60) return Math.floor(s) + "s ago";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    if (s < 86400) return Math.floor(s / 3600) + "h ago";
+    return Math.floor(s / 86400) + "d ago";
+  }
+  function durationSince(value) {
+    var s = ageSeconds(value);
+    return s == null ? "—" : formatDuration(s);
+  }
+  function formatTime(value) {
+    var t = typeof value === "number" ? value : parseTime(value);
+    if (t == null) return "—";
+    try { return new Date(t).toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+    catch (e) { return "—"; }
+  }
+  function localClock() {
+    try { return new Date().toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+    catch (e) { return "--:--:--"; }
+  }
+  function dotState(el, state) { if (el) el.className = "dot" + (state ? " " + state : ""); }
+  function cardState(id, state) { var el = $(id); if (el) el.className = "card status-card" + (state ? " " + state : ""); }
+  function setBars(id, score, state) {
+    var el = $(id);
+    if (!el) return;
+    var on = score <= 0 ? 0 : score < 25 ? 1 : score < 45 ? 2 : score < 65 ? 3 : score < 85 ? 4 : 5;
+    el.setAttribute("data-on", String(on));
+    el.classList.remove("ok", "warn", "bad");
+    if (state) el.classList.add(state);
+  }
+  function barsHTML(score, state) {
+    var on = score <= 0 ? 0 : score < 25 ? 1 : score < 45 ? 2 : score < 65 ? 3 : score < 85 ? 4 : 5;
+    return '<span class="bars ' + esc(state || "bad") + '" data-on="' + on + '" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>';
+  }
+
+  /* ---------- link quality, derived only from observed relay data ---------- */
+  function phoneSignal(relay) {
+    if (!relay.agent_connected) {
+      return { score: 0, grade: "Offline", state: "bad", detail: "Phone agent is not connected to the relay." };
+    }
+    var a = relay.agent || {};
+    var stamp = a.at || relay.agent_since;
+    var age = stamp ? ageSeconds(stamp) : null;
+    var egress = typeof a.egress_ok === "boolean" ? a.egress_ok : null;
+    var score = 30;
+    if (age != null && age <= 8) score += 20;
+    else if (age != null && age <= 20) score += 12;
+    else if (age != null && age <= 45) score += 4;
+    if (egress === true) score += 30;
+    else if (egress === null) score += 8;
+    if (relay.paired) score += 10;
+    if (a.session_active) score += 8;
+    if (num(a.active_channels) > 0) score += 2;
+    if (egress === false) score = Math.min(score, 22);
+    score = Math.round(clamp(score, 0, 100));
+    var state = egress === false ? "bad" : (score >= 65 ? "ok" : (score >= 40 ? "warn" : "bad"));
+    var grade = egress === false ? "No internet" : (score >= 85 ? "Excellent" : score >= 65 ? "Strong" : score >= 40 ? "Fair" : "Weak");
+    var probe = egress === true ? "Internet probe passing" : (egress === false ? "Internet probe failing" : "No internet probe");
+    var session = relay.paired ? (a.session_active ? "session active" : "paired, negotiating") : "not paired";
+    var fresh = age == null ? "no telemetry yet" : "telemetry " + ago(stamp);
+    var detail = probe + " · " + session + " · " + fresh;
+    if (egress === false && a.egress_error) detail += " · " + a.egress_error;
+    return { score: score, grade: grade, state: state, detail: detail };
+  }
+
+  function clientSignal(relay) {
+    if (!relay.client_connected) {
+      return { score: 0, grade: "Not running", state: "bad", detail: "PC client is not connected. This page stays online on the relay." };
+    }
+    var a = relay.agent || {};
+    var score = 50, grade = "Waiting", state = "warn";
+    var detail = "Relay link open · waiting for the phone node.";
+    if (relay.paired) {
+      score = 78; grade = "Paired"; state = "ok";
+      detail = "Paired with the phone node · session negotiating.";
+      if (a.session_active) { score = 100; grade = "Session active"; detail = "Paired with the phone node · end-to-end session active."; }
+      if (a.egress_ok === false) { score = Math.min(score, 45); grade = "Degraded"; state = "warn"; detail = "Paired, but the phone internet probe is failing."; }
+    }
+    return { score: score, grade: grade, state: state, detail: detail };
+  }
+
+  function relaySignal(ms) {
+    if (ms == null || !Number.isFinite(ms)) {
+      return { score: 0, grade: "Measuring", state: "warn", detail: "Measuring round-trip time from this browser to the relay." };
+    }
+    var score, grade;
+    if (ms <= 80) { score = 100; grade = "Excellent"; }
+    else if (ms <= 150) { score = 86; grade = "Strong"; }
+    else if (ms <= 300) { score = 72; grade = "Good"; }
+    else if (ms <= 600) { score = 56; grade = "Fair"; }
+    else if (ms <= 1200) { score = 36; grade = "Weak"; }
+    else { score = 20; grade = "Poor"; }
+    var state = score >= 65 ? "ok" : (score >= 40 ? "warn" : "bad");
+    return { score: score, grade: grade, state: state, detail: "Round-trip " + formatMs(ms) + " from this browser to the relay." };
+  }
+
+  function nodeSignal(n) {
+    if (n.state === "offline") {
+      return { score: 0, grade: "Offline", state: "bad" };
+    }
+    var egress = typeof n.egress_ok === "boolean" ? n.egress_ok : null;
+    var fresh = false;
+    var stamp = n.last_stats || n.since;
+    if (stamp) { var age = ageSeconds(stamp); fresh = age != null && age <= 10; }
+    var score = n.state === "active" ? 55 : 45;
+    if (egress === true) score += 30;
+    else if (egress === false) score = Math.min(score, 15);
+    else score += 12;
+    if (fresh) score += 15;
+    if (n.last_error) score -= 10;
+    score = Math.round(clamp(score, 0, 100));
+    var state = egress === false ? "bad" : (score >= 65 ? "ok" : (score >= 40 ? "warn" : "bad"));
+    var grade = egress === false ? "No internet" : (score >= 85 ? "Excellent" : score >= 65 ? "Strong" : score >= 40 ? "Fair" : "Weak");
+    return { score: score, grade: grade, state: state };
+  }
+
+  /* ---------- chart ---------- */
+  function niceMax(v) {
+    if (!(v > 0)) return 32768;
+    if (v < 32768) v = 32768;
+    var exp = Math.floor(Math.log10(v));
+    var base = Math.pow(10, exp);
+    var f = v / base;
+    var nice = f <= 1 ? 1 : (f <= 2 ? 2 : (f <= 2.5 ? 2.5 : (f <= 5 ? 5 : 10)));
+    return nice * base;
+  }
+  function fmtCoord(n) { return n.toFixed(1); }
+  // configureChart picks a narrow viewBox on phones so the axis labels and
+  // chart line stay readable instead of shrinking a wide desktop drawing.
+  function configureChart() {
+    var wrap = $("chartWrap");
+    var width = wrap && wrap.clientWidth ? wrap.clientWidth : 760;
+    chart.wrapWidth = width;
+    var narrow = width > 0 && width < 560;
+    chartW = narrow ? 360 : 760;
+    chartL = narrow ? 46 : 58;
+    chartR = chartW - (narrow ? 10 : 12);
+    var svg = $("trafficChart");
+    if (svg) svg.setAttribute("viewBox", "0 0 " + chartW + " 250");
+    var lines = document.querySelectorAll(".chart-grid line");
+    for (var i = 0; i < lines.length; i++) {
+      lines[i].setAttribute("x1", String(chartL));
+      lines[i].setAttribute("x2", String(chartR));
+    }
+    var yLabels = ["yMax", "yMid", "yZero"];
+    for (i = 0; i < yLabels.length; i++) {
+      var yl = $(yLabels[i]);
+      if (yl) yl.setAttribute("x", String(chartL - 10));
+    }
+    var xLabels = ["xLabel0", "xLabel1", "xLabel2", "xLabel3"];
+    var frac = [0, 1 / 3, 2 / 3, 1];
+    for (i = 0; i < xLabels.length; i++) {
+      var xl = $(xLabels[i]);
+      if (!xl) continue;
+      xl.setAttribute("x", fmtCoord(chartL + (chartR - chartL) * frac[i]));
+      xl.setAttribute("text-anchor", i === 0 ? "start" : (i === xLabels.length - 1 ? "end" : "middle"));
+    }
+  }
+  function smoothPath(xs, ys) {
+    var n = xs.length;
+    if (!n) return "";
+    if (n === 1) return "M " + fmtCoord(xs[0]) + " " + fmtCoord(ys[0]);
+    var d = "M " + fmtCoord(xs[0]) + " " + fmtCoord(ys[0]);
+    for (var i = 0; i < n - 1; i++) {
+      var x0 = i > 0 ? xs[i - 1] : xs[i];
+      var y0 = i > 0 ? ys[i - 1] : ys[i];
+      var x1 = xs[i], y1 = ys[i], x2 = xs[i + 1], y2 = ys[i + 1];
+      var x3 = i + 2 < n ? xs[i + 2] : xs[i + 1];
+      var y3 = i + 2 < n ? ys[i + 2] : ys[i + 1];
+      var c1x = x1 + (x2 - x0) / 6;
+      var c1y = clamp(y1 + (y2 - y0) / 6, chartT, chartB);
+      var c2x = x2 - (x3 - x1) / 6;
+      var c2y = clamp(y2 - (y3 - y1) / 6, chartT, chartB);
+      d += " C " + fmtCoord(c1x) + " " + fmtCoord(c1y) + ", " + fmtCoord(c2x) + " " + fmtCoord(c2y) + ", " + fmtCoord(x2) + " " + fmtCoord(y2);
+    }
+    return d;
+  }
+  function areaPath(xs, ys, line) {
+    if (xs.length < 2) return "";
+    return line + " L " + fmtCoord(xs[xs.length - 1]) + " " + chartB + " L " + fmtCoord(xs[0]) + " " + chartB + " Z";
+  }
+  function hideHover() {
+    chart.hoverIndex = null;
+    ["hoverLine", "hoverDown", "hoverUp"].forEach(function (id) { var el = $(id); if (el) el.classList.remove("show"); });
+    var tip = $("chartTip"); if (tip) tip.classList.remove("show");
+  }
+  function clearChart(message) {
+    chart.points = []; chart.xs = []; chart.downYs = []; chart.upYs = []; chart.hoverIndex = null;
+    ["downPath", "upPath", "downArea", "upArea"].forEach(function (id) { var el = $(id); if (el) el.setAttribute("d", ""); });
+    setText("yMax", "0 B/s"); setText("yMid", "0 B/s"); setText("yZero", "0 B/s");
+    var empty = $("chartEmpty");
+    if (empty) { empty.textContent = message || "waiting for traffic samples"; empty.style.display = "grid"; }
+    hideHover();
+  }
+  function renderChart(traffic) {
+    chart.lastTraffic = traffic;
+    configureChart();
+    var history = traffic && Array.isArray(traffic.history) ? traffic.history : [];
+    var pts = [];
+    for (var i = 0; i < history.length; i++) {
+      var raw = history[i];
+      if (!raw) continue;
+      pts.push({ at: raw.at, down: num(raw.down_bps), up: num(raw.up_bps) });
+    }
+    chart.points = pts;
+    setText("downRate", formatRate(traffic.down_bps));
+    setText("upRate", formatRate(traffic.up_bps));
+    setText("rateDown", formatRate(traffic.down_bps));
+    setText("rateUp", formatRate(traffic.up_bps));
+    setText("peakDown", formatRate(traffic.peak_down_bps));
+    setText("peakUp", formatRate(traffic.peak_up_bps));
+    setText("totalDown", formatBytes(traffic.down_total));
+    setText("totalUp", formatBytes(traffic.up_total));
+    setText("rdSampling", (traffic.interval_seconds || 1) + " s · " + (traffic.window_seconds || 90) + " s window");
+
+    if (pts.length < 2) {
+      clearChart(pts.length === 1 ? "collecting one-second samples" : "waiting for traffic samples");
+      setText("chartState", "live · sampling every " + (traffic.interval_seconds || 1) + " s");
+      return;
+    }
+    var max = 0;
+    for (i = 0; i < pts.length; i++) {
+      if (pts[i].down > max) max = pts[i].down;
+      if (pts[i].up > max) max = pts[i].up;
+    }
+    var yMax = niceMax(max);
+    setText("yMax", formatRate(yMax));
+    setText("yMid", formatRate(yMax / 2));
+    setText("yZero", "0 B/s");
+
+    var n = pts.length;
+    var xs = [], downYs = [], upYs = [];
+    for (i = 0; i < n; i++) {
+      var x = chartL + (chartR - chartL) * (i / (n - 1));
+      xs.push(x);
+      downYs.push(chartB - (pts[i].down / yMax) * (chartB - chartT));
+      upYs.push(chartB - (pts[i].up / yMax) * (chartB - chartT));
+    }
+    chart.xs = xs; chart.downYs = downYs; chart.upYs = upYs; chart.hoverIndex = null;
+
+    var downLine = smoothPath(xs, downYs);
+    var upLine = smoothPath(xs, upYs);
+    $("downPath").setAttribute("d", downLine);
+    $("upPath").setAttribute("d", upLine);
+    $("downArea").setAttribute("d", areaPath(xs, downYs, downLine));
+    $("upArea").setAttribute("d", areaPath(xs, upYs, upLine));
+
+    var empty = $("chartEmpty");
+    if (max <= 0) {
+      empty.textContent = "idle · no traffic in this window";
+      empty.style.display = "grid";
+    } else {
+      empty.style.display = "none";
+    }
+    setText("chartState", "live · " + n + " samples · " + (traffic.window_seconds || 90) + " s window");
+    var svg = $("trafficChart");
+    if (svg) svg.setAttribute("aria-label", "Live traffic through the relay. Phone to PC " + formatRate(traffic.down_bps) + ", PC to phone " + formatRate(traffic.up_bps) + ".");
+    hideHover();
+  }
+  function updateHover(index) {
+    var p = chart.points[index];
+    if (!p || chart.xs[index] == null) return;
+    chart.hoverIndex = index;
+    var x = chart.xs[index];
+    var line = $("hoverLine"), down = $("hoverDown"), up = $("hoverUp");
+    line.setAttribute("x1", fmtCoord(x)); line.setAttribute("x2", fmtCoord(x));
+    line.setAttribute("y1", chartT); line.setAttribute("y2", chartB); line.classList.add("show");
+    down.setAttribute("cx", fmtCoord(x)); down.setAttribute("cy", fmtCoord(chart.downYs[index])); down.classList.add("show");
+    up.setAttribute("cx", fmtCoord(x)); up.setAttribute("cy", fmtCoord(chart.upYs[index])); up.classList.add("show");
+
+    var wrap = $("chartWrap"), tip = $("chartTip"), rect = wrap.getBoundingClientRect();
+    tip.innerHTML = '<div class="tip-time">' + esc(formatTime(p.at)) + '</div>' +
+      '<div class="tip-row"><span><i class="tip-dot down"></i>Phone to PC</span><b>' + esc(formatRate(p.down)) + '</b></div>' +
+      '<div class="tip-row"><span><i class="tip-dot up"></i>PC to phone</span><b>' + esc(formatRate(p.up)) + '</b></div>';
+    tip.classList.add("show");
+    var px = (x / chartW) * rect.width;
+    var tw = tip.offsetWidth || 180;
+    var left = px + 14;
+    if (left + tw > rect.width - 8) left = px - tw - 14;
+    left = clamp(left, 8, Math.max(8, rect.width - tw - 8));
+    tip.style.left = left + "px";
+    tip.style.top = "8px";
+  }
+  function onChartMove(ev) {
+    if (!chart.points.length || !chart.xs.length) return;
+    var wrap = $("chartWrap"), rect = wrap.getBoundingClientRect();
+    if (!rect.width) return;
+    var sx = ((ev.clientX - rect.left) / rect.width) * chartW;
+    var best = 0, bestD = Infinity;
+    for (var i = 0; i < chart.xs.length; i++) {
+      var d = Math.abs(chart.xs[i] - sx);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    updateHover(best);
+  }
+
+  /* ---------- render sections ---------- */
+  function renderStatus(data) {
+    var relay = data || {};
+    var a = relay.agent || {};
+    var agentOnline = !!relay.agent_connected;
+    var clientOnline = !!relay.client_connected;
+    var ps = phoneSignal(relay), cs = clientSignal(relay);
+
+    cardState("relayCard", "ok");
+    dotState($("relayDot"), "ok");
+    setText("relayState", "online");
+    setText("relayMeta", "Relay process is answering status requests.");
+    setText("relayUptime", formatDuration(relay.uptime_seconds));
+    setText("relayTag", "mTLS");
+
+    var agentState = agentOnline ? (ps.state === "bad" ? "bad" : (ps.state === "warn" ? "warn" : "ok")) : "warn";
+    cardState("agentCard", agentState);
+    dotState($("agentDot"), agentOnline ? (ps.state === "ok" ? "ok" : ps.state) : "warn");
+    setBars("agentMiniBars", ps.score, ps.state);
+    if (agentOnline) {
+      var egress = typeof a.egress_ok === "boolean" ? a.egress_ok : null;
+      setText("agentState", egress === false ? "no internet" : "connected");
+      setText("agentMeta", egress === false ? "Phone agent is connected, but its internet probe fails." : (egress === true ? "Phone agent is connected. Internet probe passes." : "Phone agent is connected. Egress probe not reported."));
+      setText("agentTag", a.version ? "v" + a.version : "NODE");
+      setText("agentChannels", num(a.active_channels) + " channel" + (num(a.active_channels) === 1 ? "" : "s"));
+      setText("agentSeen", a.at ? ago(a.at) : "no telemetry");
+    } else {
+      setText("agentState", "offline");
+      setText("agentMeta", "Phone agent is not connected to the relay.");
+      setText("agentTag", "NODE");
+      setText("agentChannels", "0 channels");
+      setText("agentSeen", "—");
+    }
+
+    var clientState = clientOnline && relay.paired ? "ok" : "warn";
+    cardState("clientCard", clientState);
+    dotState($("clientDot"), clientOnline && relay.paired ? "ok" : "warn");
+    setBars("clientMiniBars", cs.score, cs.state);
+    setText("clientState", clientOnline ? "connected" : "not running");
+    setText("clientMeta", clientOnline ? (relay.paired ? "Paired with the phone node." : "Relay link open. Waiting for a phone node.") : "Dashboard stays online while the PC client is stopped.");
+    setText("clientTag", "HOME");
+    setText("clientPaired", clientOnline ? (relay.paired ? "paired" : "unpaired") : "offline");
+    setText("clientSeen", relay.client_since ? "since " + ago(relay.client_since) : "—");
+  }
+
+  function renderSignals(data) {
+    var relay = data || {};
+    var ps = phoneSignal(relay), cs = clientSignal(relay), rs = relaySignal(rttMs);
+    function apply(prefix, sig, value) {
+      setText(prefix + "Value", value);
+      setText(prefix + "Grade", sig.grade);
+      setText(prefix + "Detail", sig.detail);
+      setBars(prefix + "Bars", sig.score, sig.state);
+      var row = $(prefix + "Row");
+      if (row) row.className = "signal-row" + (sig.state && sig.state !== "ok" ? " " + sig.state : (sig.state === "ok" ? " ok" : ""));
+    }
+    apply("sigPhone", ps, ps.score + " / 100");
+    apply("sigClient", cs, cs.score + " / 100");
+    apply("sigRelay", rs, rttMs == null ? "—" : formatMs(rttMs));
+  }
+
+  function renderNodes(data) {
+    var relay = data || {};
+    var a = relay.agent || {};
+    var nodes = Array.isArray(relay.nodes) ? relay.nodes.slice() : [];
+    if (!nodes.length && relay.agent_connected) {
+      nodes.push({
+        id: "shared-agent",
+        state: "active",
+        synthetic: true,
+        version: a.version,
+        egress_ok: a.egress_ok,
+        last_stats: a.at,
+        since: relay.agent_since
+      });
+    }
+    var online = nodes.filter(function (n) { return n.state === "active" || n.state === "standby"; }).length;
+    setText("nodeSummary", nodes.length ? nodes.length + (nodes.length === 1 ? " node" : " nodes") + " · " + online + " online" : "none online");
+    var wrap = $("nodesWrap");
+    if (!nodes.length) {
+      wrap.innerHTML = '<div class="empty-state"><h3>No egress nodes online</h3><p>The phone agent is not connected to the relay. The relay and this dashboard stay online.</p></div>';
+      return;
+    }
+    var rows = nodes.map(function (n) {
+      var q = nodeSignal(n);
+      var state = String(n.state || "offline");
+      var stateClass = state === "active" ? "active" : (state === "standby" ? "standby" : "offline");
+      var stateLabel = state === "standby" && n.queue_position ? "standby #" + n.queue_position : state;
+      var host = n.synthetic ? "Shared agent identity" : (n.hostname || "Unknown host");
+      var platform = [n.os, n.arch].filter(Boolean).join("/");
+      var hostSubParts = [];
+      if (n.synthetic) hostSubParts.push("not enrolled");
+      else {
+        if (platform) hostSubParts.push(platform);
+        if (n.version) hostSubParts.push("v" + n.version);
+      }
+      var hostSub = hostSubParts.length ? hostSubParts.join(" · ") : "—";
+      var addr = "—";
+      if (n.public_ip) {
+        addr = esc(n.public_ip) + (n.location ? '<span class="sub-chip">' + esc(n.location) + '</span>' : '');
+      } else if (n.ips && n.ips.length) {
+        addr = esc(n.ips.join(", "));
+      }
+      var egress;
+      if (typeof n.egress_ok === "boolean") {
+        egress = n.egress_ok ? '<span class="egress up"><i></i>passing</span>' : '<span class="egress down"><i></i>failing</span>';
+      } else {
+        egress = '<span class="egress unknown"><i></i>unknown</span>';
+      }
+      var seen;
+      if (state === "offline") {
+        seen = n.last_seen ? "last seen " + ago(n.last_seen) : "never seen";
+      } else {
+        seen = n.since ? "up " + durationSince(n.since) : "—";
+      }
+      var note = "";
+      if (state === "offline" && n.last_attempt) {
+        note = "tried " + ago(n.last_attempt) + (n.last_error ? ": " + n.last_error : "");
+      } else if (n.last_error && state !== "offline") {
+        note = n.last_error;
+      }
+      if (note) seen += '<div class="node-sub">' + esc(note) + '</div>';
+      return '<tr>' +
+        '<td><div class="node-id">' + esc(n.id || "node") + '</div><div class="node-sub">' + (n.synthetic ? "shared token" : "enrolled") + '</div></td>' +
+        '<td><span class="state-badge ' + stateClass + '">' + esc(stateLabel) + '</span></td>' +
+        '<td><span class="signal-cell">' + barsHTML(q.score, q.state) + '<span class="signal-word">' + esc(q.grade) + '</span></span></td>' +
+        '<td><div class="host-name">' + esc(host) + '</div><div class="host-sub">' + esc(hostSub) + '</div></td>' +
+        '<td><div class="addr">' + addr + '</div></td>' +
+        '<td>' + egress + '</td>' +
+        '<td><div class="seen">' + seen + '</div></td>' +
+        '</tr>';
+    });
+    wrap.innerHTML = '<div class="table-wrap"><table class="nodes-table"><thead><tr>' +
+      '<th>Node</th><th>State</th><th>Signal</th><th>Host</th><th>Network</th><th>Internet</th><th>Online</th>' +
+      '</tr></thead><tbody>' + rows.join("") + '</tbody></table></div>';
+  }
+
+  function renderTelemetry(data) {
+    var relay = data || {};
+    var a = relay.agent || {};
+    var online = !!relay.agent_connected;
+    setText("telStateChip", online ? "ONLINE" : "OFFLINE");
+    setText("telAgentVersion", a.version ? "v" + a.version : "—");
+
+    var session = "—", sessionClass = "";
+    if (online) {
+      if (a.session_active) { session = "Active"; sessionClass = "ok"; }
+      else if (relay.paired) { session = "Paired, negotiating"; sessionClass = "warn"; }
+      else { session = "Not paired"; sessionClass = ""; }
+    }
+    var sessionEl = $("telSession");
+    sessionEl.textContent = session;
+    sessionEl.className = sessionClass;
+
+    var egress = typeof a.egress_ok === "boolean" ? a.egress_ok : null;
+    var egressEl = $("telEgress");
+    if (egress === true) { egressEl.textContent = "Passing"; egressEl.className = "ok"; }
+    else if (egress === false) { egressEl.textContent = "Failing"; egressEl.className = "bad"; }
+    else { egressEl.textContent = online ? "Unknown" : "—"; egressEl.className = ""; }
+    setText("telEgressAt", a.egress_checked_at ? ago(a.egress_checked_at) : "—");
+    setText("telChannels", online ? String(num(a.active_channels)) : "—");
+    setText("telUptime", online ? formatDuration(a.uptime_seconds) : "—");
+    setText("telBytesIn", online ? formatBytes(a.bytes_in) : "—");
+    setText("telBytesOut", online ? formatBytes(a.bytes_out) : "—");
+    var rt = a.runtime || {};
+    setText("telGo", online ? String(num(rt.goroutines)) : "—");
+    setText("telHeap", online ? formatBytes(rt.heap_bytes) : "—");
+    setText("telSys", online ? formatBytes(rt.sys_bytes) : "—");
+    setText("telAt", a.at ? ago(a.at) : "—");
+
+    var errWrap = $("telErrorWrap");
+    if (a.egress_error) {
+      errWrap.classList.remove("hidden");
+      setText("telError", a.egress_error);
+    } else {
+      errWrap.classList.add("hidden");
+      setText("telError", "");
+    }
+  }
+
+  function renderRelayDetails(data) {
+    var relay = data || {};
+    setText("rdVersion", relay.version || "—");
+    setText("rdUptime", formatDuration(relay.uptime_seconds));
+    setText("rdGenerated", relay.generated_at ? ago(relay.generated_at) + " · " + formatTime(relay.generated_at) : "—");
+    setText("version", relay.version || "—");
+  }
+
+  function renderMetrics(data, traffic) {
+    var relay = data || {};
+    var a = relay.agent || {};
+    var online = !!relay.agent_connected;
+    var channels = online ? num(a.active_channels) : 0;
+    setText("activeChannels", String(channels));
+    setText("channelsFoot", channels > 0 ? "Multiplexed TCP streams" : "No open streams");
+    setText("agentUptime", online ? formatDuration(a.uptime_seconds) : "—");
+    setText("agentUptimeFoot", online ? "Phone agent process" : "Phone node is offline");
+  }
+
+  function render(data) {
+    lastData = data;
+    var traffic = (data && data.traffic) || { window_seconds: 90, interval_seconds: 1, history: [], down_bps: 0, up_bps: 0, peak_down_bps: 0, peak_up_bps: 0, down_total: data && data.bytes_agent_to_client, up_total: data && data.bytes_client_to_agent };
+    renderStatus(data);
+    renderSignals(data);
+    renderChart(traffic);
+    renderMetrics(data, traffic);
+    renderNodes(data);
+    renderTelemetry(data);
+    renderRelayDetails(data);
+  }
+
+  /* ---------- live state, errors, auth ---------- */
+  function setLive(state, text) {
+    var d = $("liveDot");
+    d.className = "dot" + (state ? " " + state : "");
+    setText("liveText", text);
+  }
+  function showError(text) { setText("errorText", text); $("errorBanner").classList.add("show"); }
+  function hideError() { $("errorBanner").classList.remove("show"); setText("errorText", ""); }
+
+  function uiTick() {
+    if (!dashVisible) return;
+    setText("clock", localClock());
+    if (lastOkAt) {
+      var s = Math.max(0, Math.floor((Date.now() - lastOkAt) / 1000));
+      setText("updatedAt", s < 2 ? "updated just now" : "updated " + s + "s ago");
+    }
+  }
+  function startUI() {
+    dashVisible = true;
+    if (!clockTimer) clockTimer = setInterval(uiTick, 1000);
+    uiTick();
+  }
+  function stopUI() {
+    dashVisible = false;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+    hideHover();
+  }
+  function showLogin(message) {
+    stopUI();
+    $("loginView").classList.remove("hidden");
+    $("dashView").classList.add("hidden");
+    setText("loginErr", message || "");
+    var input = $("tokenInput");
+    if (input) { input.value = ""; try { input.focus(); } catch (e) {} }
+  }
+  function showDash() {
+    $("loginView").classList.add("hidden");
+    $("dashView").classList.remove("hidden");
+    startUI();
+  }
+  function authFailed() {
+    token = "";
+    storageClear();
+    lastData = null;
+    rttMs = null;
+    showLogin("Wrong or expired password. Enter it again.");
+  }
+  function schedule(delay) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (!token || !dashVisible || document.hidden) return;
+    pollTimer = setTimeout(refresh, delay == null ? POLL_MS : delay);
+  }
+
+  function statusFetch(useToken, signal) {
+    return fetch("/api/status", {
+      cache: "no-store",
+      headers: { "Authorization": "Bearer " + useToken },
+      signal: signal
+    });
+  }
+
+  async function refresh() {
+    if (inFlight || !token || !dashVisible) return;
+    inFlight = true;
+    var ctrl = null, timeoutId = null;
+    var started = (window.performance && performance.now) ? performance.now() : Date.now();
+    try {
+      if (window.AbortController) {
+        ctrl = new AbortController();
+        timeoutId = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, REQUEST_TIMEOUT_MS);
+      }
+      var res = await statusFetch(token, ctrl ? ctrl.signal : undefined);
+      if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; }
+      if (res.status === 401) { authFailed(); return; }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var data = await res.json();
+      var elapsed = ((window.performance && performance.now) ? performance.now() : Date.now()) - started;
+      if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 60000) {
+        rttMs = rttMs == null ? elapsed : (rttMs * 0.72 + elapsed * 0.28);
+      }
+      lastData = data;
+      lastOkAt = Date.now();
+      hideError();
+      render(data);
+      setLive("ok live", "relay online");
+      uiTick();
+    } catch (err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (!token || !dashVisible) return;
+      setLive("bad", "relay unreachable");
+      var suffix = lastOkAt ? " Showing the last data from " + formatTime(lastOkAt) + "." : "";
+      showError("Can't refresh status from the relay. Retrying automatically." + suffix);
+    } finally {
+      inFlight = false;
+      schedule();
+    }
+  }
+
+  function setLoginBusy(busy) {
+    var btn = $("loginBtn");
+    btn.disabled = busy;
+    btn.textContent = busy ? "Checking password..." : "Unlock dashboard";
+  }
+
+  async function submitLogin(ev) {
+    ev.preventDefault();
+    var candidate = $("tokenInput").value.trim();
+    if (!candidate) {
+      setText("loginErr", "Enter the dashboard password.");
+      $("tokenInput").focus();
+      return;
+    }
+    setText("loginErr", "");
+    setLoginBusy(true);
+    var ctrl = null, timeoutId = null;
+    var started = (window.performance && performance.now) ? performance.now() : Date.now();
+    try {
+      if (window.AbortController) {
+        ctrl = new AbortController();
+        timeoutId = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, REQUEST_TIMEOUT_MS);
+      }
+      var res = await statusFetch(candidate, ctrl ? ctrl.signal : undefined);
+      if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; }
+      if (res.status === 401) { setText("loginErr", "Wrong or expired password."); return; }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var data = await res.json();
+      var elapsed = ((window.performance && performance.now) ? performance.now() : Date.now()) - started;
+      token = candidate;
+      storageSet(token);
+      rttMs = Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 60000 ? elapsed : null;
+      lastOkAt = Date.now();
+      hideError();
+      showDash();
+      render(data);
+      setLive("ok live", "relay online");
+      uiTick();
+      schedule();
+    } catch (err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      setText("loginErr", "Can't reach the relay status endpoint. Try again.");
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  function signOut() {
+    token = "";
+    storageClear();
+    lastData = null;
+    lastOkAt = 0;
+    rttMs = null;
+    chart.points = []; chart.xs = []; chart.downYs = []; chart.upYs = []; chart.hoverIndex = null;
+    clearChart("waiting for traffic samples");
+    showLogin("");
+  }
+
+  /* ---------- wiring ---------- */
+  $("loginForm").addEventListener("submit", submitLogin);
+  $("signOutBtn").addEventListener("click", signOut);
+
+  var wrap = $("chartWrap");
+  if (wrap) {
+    wrap.addEventListener("pointermove", onChartMove);
+    wrap.addEventListener("pointerdown", onChartMove);
+    wrap.addEventListener("pointerleave", hideHover);
+    wrap.addEventListener("pointercancel", hideHover);
+  }
+  var resizeTimer = null;
+  window.addEventListener("resize", function () {
+    if (!dashVisible || !chart.lastTraffic) return;
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      var w = wrap && wrap.clientWidth ? wrap.clientWidth : 0;
+      if (w && w !== chart.wrapWidth) renderChart(chart.lastTraffic);
+    }, 120);
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (!token || !dashVisible) return;
+    if (document.hidden) {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    } else {
+      schedule(0);
+    }
+  });
+
+  token = storageGet();
+  if (token) {
+    showDash();
+    refresh();
+  } else {
+    showLogin("");
+  }
+})();
+</script>
+</body>
+</html>

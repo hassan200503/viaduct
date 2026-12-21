@@ -78,6 +78,36 @@ func TestEnableSystemEnvProxyBacksUpAndRestores(t *testing.T) {
 	}
 }
 
+func TestReconcileSystemEnvProxyRestoresExternalChange(t *testing.T) {
+	fake := newFakeSysProxyStore()
+	notifies := stubEnvNotify(t)
+	fake.writeString(`Environment`, "HTTP_PROXY", "http://old:8080")
+	if err := enableSystemEnvProxyWith(fake, "127.0.0.1:11091"); err != nil {
+		t.Fatal(err)
+	}
+	before := *notifies
+	changed, err := reconcileSystemEnvProxyWith(fake, "127.0.0.1:11091")
+	if err != nil || changed {
+		t.Fatalf("reconcile with correct env = %v %v, want false nil", changed, err)
+	}
+	if *notifies != before {
+		t.Fatal("reconcile notified when environment already matched")
+	}
+
+	// Simulate a tool or the user removing the proxy variable.
+	fake.deleteValue(`Environment`, "HTTP_PROXY")
+	changed, err = reconcileSystemEnvProxyWith(fake, "127.0.0.1:11091")
+	if err != nil || !changed {
+		t.Fatalf("reconcile after external change = %v %v, want true nil", changed, err)
+	}
+	requireEnvValue(t, fake, "HTTP_PROXY", "http://127.0.0.1:11091")
+	requireStringValue(t, fake, envProxyBackupKey, "HTTP_PROXY", "http://old:8080")
+	if restored, _, err := restoreSystemEnvProxyWith(fake); err != nil || !restored {
+		t.Fatalf("restore = %v %v, want true nil", restored, err)
+	}
+	requireEnvValue(t, fake, "HTTP_PROXY", "http://old:8080")
+}
+
 func TestEnableSystemEnvProxyRejectsEmptyAddress(t *testing.T) {
 	fake := newFakeSysProxyStore()
 	stubEnvNotify(t)

@@ -1,6 +1,214 @@
 # Status
 
-Updated: 2026-12-19
+Updated: 2026-12-21
+
+## State as of 2026-12-21: phone-hosted relay + Viaduct hotspot
+
+- The shellter.me account was suspended on 2026-12-20. Its relay
+  (`193.200.238.186:48450`) and dashboard (`:48451`) are offline. That
+  deployment is retired and its scripts in `deploy/shellter/` are kept only as
+  history.
+- New design: the phone is the relay host behind a real Android hotspot named
+  `Viaduct`. One Termux installer starts the relay (`0.0.0.0:48450`, dashboard
+  `0.0.0.0:48451`, health `127.0.0.1:8081`) and the agent (`stats
+  127.0.0.1:8082`) in restart loops, takes a wake lock, and installs a
+  Termux:Boot hook. No third-party host or account is needed.
+- New PKI/configs in gitignored `secrets/hotspot-pki`: TLS name
+  `viaduct.hotspot`, SANs `viaduct.hotspot`, `127.0.0.1`, `192.168.43.1`,
+  `192.168.49.1`, `192.168.87.1`. `client-hotspot.template.json` holds
+  `__RELAY_HOST__:48450`; `connect-pc.ps1` fills it with the current hotspot
+  gateway when the PC is joined to `Viaduct`. Relay dashboard token is in
+  `secrets/hotspot-dashboard-token.txt` (gitignored; never printed).
+- Phone payload: `run/viaduct-phone/` and `run/viaduct-phone.zip` contain the
+  Android binary, relay/agent configs and certs, `install-phone.sh`, and
+  `phone-up.sh` (start/restart/status/stop, supervisor, boot hook). The
+  Android binary was cross-compiled for `android/arm64` from this tree.
+- PC side: `scripts/install-viaduct-wifi.ps1` adds a current-user WLAN
+  profile for `Viaduct` (WPA2-Personal/AES, auto-connect) and asks for the
+  password without echo. `connect-pc.ps1 -Auto` now requests Windows to join
+  `Viaduct` when it is in range, resolves the hotspot gateway, rewrites
+  `client-tunnel.json`, and restarts the client if the gateway changed. The
+  production `run/phone-test` folder was switched to the new binary, certs,
+  template and config; old shellter files are in
+  `run/phone-test-shellter-backup` (local, gitignored).
+- Verified here: focused Go tests (`internal/client`, `internal/relay`,
+  `internal/config`) pass; Termux scripts pass `bash -n`; PowerShell scripts
+  parse; WLAN profile XML validates; SSID regex and gateway lookup worked
+  against the PC Wi-Fi adapter; local relay + agent + client test with the new
+  PKI (`127.0.0.1:48450`, TLS name `viaduct.hotspot`) reached
+  `active_path=tunnel` and HTTPS 200; relay dashboard returned `/` 200 (~78
+  KB), `/api/status` 401 without token and 200 with token. The production
+  client started by the scheduled task, set the Windows proxy, and returned
+  HTTPS 200 through direct fallback while the phone relay is absent.
+- Not verified: real phone Termux install, Android hotspot join, Windows
+  Wi-Fi auto-join to `Viaduct`, new gateway rewrite on a real hotspot, and
+  Android reboot/background survival. These need the phone and the user.
+- Hard limits: there is no free, no-card external host carrying traffic; the
+  phone is the host. This is not enterprise-grade uptime (Android may stop
+  Termux, battery/heat, hotspot sleep). Android hotspot cannot be enabled from
+  Termux without root. Speed stays bounded by the phone's link; the phone-hosted
+  path adds local Wi-Fi and CPU overhead and is not a speed boost. Port 48451
+  is plain HTTP on the local hotspot, read-only and token-protected.
+- Evidence: `run/evidence/phase8-phone-hotspot.md` (local, gitignored).
+
+## History: 2026-12-20 upgraded relay dashboard, PC auto-connect, hard limits
+
+These changes shipped before the shellter.me account was suspended; the
+public URLs listed in this section are no longer live.
+
+- Relay dashboard upgraded and deployed on shellter.me
+  (`http://193.200.238.186:48451/`). It now shows server-measured byte flow
+  (1-second samples, 90-second history, current/peak rates and totals),
+  observed five-bar link quality for phone, PC and browser-to-relay RTT,
+  status cards, enrolled node inventory, and phone agent telemetry. The bars
+  use real connection, telemetry freshness, egress probe, pairing and RTT
+  evidence; they are explicitly not cellular radio bars.
+- Backend: relay samples its forwarded-byte counters every second; the
+  authenticated `/api/status` adds a `traffic` object (`down_bps`, `up_bps`,
+  `peak_down_bps`, `peak_up_bps`, `down_total`, `up_total`, `samples`,
+  `window_seconds`, `interval_seconds`, `history`). `/api/status` still returns
+  401 without the token; `/healthz` stays open. Page has a strict CSP, no
+  external assets, `no-store`, clickjacking/sniffing headers, Cross-Origin-
+  Opener-Policy and Permissions-Policy. Public listener remains plain HTTP and
+  read-only; treat the token as low-value and rotate it if it leaks.
+- Verified: focused Go tests (`internal/relay`, `internal/config`,
+  `internal/client`) pass; gofmt clean; page JS passes `node --check`.
+  Deployed FreeBSD relay restarted; `/healthz` 200, `/` 200 (~78 KB),
+  `/api/status` 401 without token and 200 with token; `traffic.history` filled
+  at one-second intervals. Headless Chrome checks passed login, wrong-password
+  rejection, sign-out/token clear, 390 px mobile layout with no horizontal
+  overflow, and chart hover tooltip. Live browser check against the public
+  relay passed login and responsive layout; the phone agent was offline at
+  check time, so live rates were zero and the page showed the offline/idle
+  state. Populated charts and three-node states were visually verified with a
+  local mock of the API response.
+- PC auto-connect: added `scripts/install-autoconnect.ps1` and `-Auto`/`-Watch`
+  modes in `scripts/connect-pc.ps1`. Installed two current-user tasks on the
+  PC: `ViaductAutoConnect` (logon + NetworkProfile event 10000, connected
+  network) and `ViaductProxyWatchdog` (every minute; starts the client only if
+  the system proxy still points at Viaduct while the client is dead). Both
+  refuse to start unless `connect_policy=tunnel_fallback`, so strict tunnel
+  mode can never cut the PC off. Verified live: clean `-Stop` restored
+  `ProxyEnable=0` and direct HTTPS 200; `Start-ScheduledTask
+  ViaductAutoConnect` started the client, restored the system proxy and wrote
+  `started client`/`ready` lines to `run/phone-test/autoconnect.log` with task
+  result 0; status showed `connected=True`, `policy=tunnel_fallback`,
+  `traffic_path=pc_direct` because the phone node is offline.
+- Stale-proxy hardening: if the live Windows proxy already points at Viaduct
+  with no valid backup, the client now restores it to disabled on stop instead
+  of saving its own dead endpoint as the "previous" setting. Added a Windows
+  unit test; client tests pass.
+- Termux helper: added `deploy/termux/phone-up.sh` (reconnect/restart helper
+  with wake lock and loop); the updated phone payload installer copies it to
+  `~/.viaduct/phone-up.sh` and links `viaduct-phone`. The phone still needs
+  its agent started in Termux; it was offline at the last relay check.
+- Hard limits (documented in README and `docs/relay-hosting.md`): a remote
+  relay on shellter.me cannot appear as a Wi-Fi network on the PC because
+  Wi-Fi association is local radio; Viaduct's PC link is a local proxy plus
+  Windows system proxy and user proxy variables. One weak cellular link
+  cannot be made faster than its radio capacity; Viaduct multiplexes over that
+  link but does not bond links. Real phone mobile data through this relay
+  measured about 398 KB/s down and 303 KB/s up. Recommended future features
+  (not claimed working): validated full-device TUN/VPN mode, a local
+  access-point image for a real "Viaduct" SSID, multi-node bonding for real
+  aggregated speed, optional compression proxy, and automatic link-quality
+  steering.
+- Evidence: `run/evidence/phase6-dashboard-upgrade.md` and
+  `run/evidence/phase7-autoconnect.md` (local, gitignored). Live preview images
+  are in `run/preview/` (local, gitignored; populated states use sample data).
+
+## State as of 2026-12-20: always-on relay dashboard deployed
+
+- Public read-only dashboard on the shellter.me relay:
+  `http://193.200.238.186:48451/`. It stays online when the PC client is not
+  running or the PC is off.
+- The relay now has optional `dashboard_listen` and `dashboard_token` config.
+  The status API requires the bearer token; `/api/status` returns HTTP 401
+  without it. The token is stored on the PC in `secrets/dashboard-token.txt`
+  (gitignored) and in the remote `relay.json` only.
+- Verified live from the PC: `/healthz` HTTP 200, `/` HTTP 200, `/api/status`
+  HTTP 401 without token and HTTP 200 with token. With the PC client stopped,
+  the page and health endpoint stayed HTTP 200 and the API showed
+  `client_connected=false`. Restarting the client reconnected automatically.
+- FreeBSD relay rebuilt from this tree and deployed; old binary and config
+  kept as `viaduct-freebsd-amd64.prev` and `relay.json.bak` on the host.
+  `watchdog.sh` now checks both `127.0.0.1:8081/status` and the dashboard
+  `/healthz` each minute. Evidence in
+  `run/evidence/phase5-relay-dashboard.md` (local, gitignored).
+- Limit: the public listener is plain HTTP on the shellter port slot, so the
+  password and status are not encrypted in transit. The dashboard is
+  read-only and exposes no tokens, keys or control actions. It depends on the
+  shellter.me host staying up; that host has no SLA.
+
+## State as of 2026-12-20: PC stays online when phone data is depleted
+
+- The production PC client config now uses `connect_policy=tunnel_fallback`.
+  It still prefers the phone tunnel, but uses the PC's own Wi-Fi/hotspot
+  internet whenever the phone node is offline, unpaired, has
+  `egress_ok=false`, or fails to open a tunnel stream. It returns to the phone
+  tunnel automatically when the phone is healthy again.
+- Fast path selection uses fresh relay status: when the relay reports the
+  active node offline or `egress_ok=false`, new connections skip the tunnel
+  wait and go direct immediately. After a stalled tunnel open, new
+  connections use direct for 8s before retrying the tunnel.
+- The dashboard and `/api/status` report `active_path` and `path_reason`.
+  Path changes add a visible warning event; strict `connect_policy=tunnel`
+  still refuses all direct traffic when privacy is more important than
+  availability.
+- The client re-checks the Windows system proxy and user proxy variables
+  every 5s while it runs. If the proxy is turned off or changed externally,
+  the client restores it until a clean `-Stop` (which restores the original
+  settings). This fixed a real incident where the Windows proxy was off while
+  `HTTP_PROXY` still forced CLIs to a dead local proxy.
+- Live verification with the phone offline: system proxy, PowerShell and
+  proxy-aware CLI requests returned HTTP 200 through the local proxy using
+  the PC's direct IP `102.0.4.68`; fallback counters advanced. A temporary
+  local agent then proved automatic return to the tunnel (`active_path=tunnel`,
+  `session_active=true`); stopping it returned the PC to direct within 4s.
+  External proxy disable and deleted `HTTP_PROXY` were restored within 8s,
+  and clean stop restored `ProxyEnable=0` and removed the proxy variables.
+  Evidence in `run/evidence/phase4-fallback.md` (local, gitignored).
+- Limit: direct fallback uses the PC's own working Wi-Fi or hotspot. If that
+  network also has no internet (for example the dead phone's own hotspot),
+  no software can supply internet.
+
+## State as of 2026-12-20: real phone node carries PC internet
+
+- Old zrok-era node on the phone (`~/.viaduct-node`) was stopped and its
+directory renamed to `.viaduct-node.disabled-20261220-093358`. Its autostart
+  files were already empty or disabled. One new agent runs from `~/.viaduct`.
+- Phone SIM 26 (Airtel) redirected all traffic to a carrier page (no data).
+  The phone now uses Safaricom (SIM 25) as the default data SIM. The phone
+  agent connects to shellter.me over mobile data.
+- Real end-to-end test with the phone as the exit node passed:
+  - Phone agent connected to the relay; PC client paired in `tunnel` mode.
+  - Egress IP through SOCKS5 and HTTP proxy: `105.164.70.123` (phone mobile
+    data); PC direct IP at the same time: `102.0.4.68`.
+  - 4 MiB download: HTTP 200, 398 KB/s. 4 MiB upload: HTTP 200, 303 KB/s.
+    8 parallel HTTPS requests: all 200. Client counters matched. Zero direct
+    fallbacks, zero direct streams.
+  - Phone locked with Termux in the background: same agent PID, SOCKS5 and
+    HTTP proxy requests returned HTTP 200, zero direct fallbacks.
+  - PC connected to the phone hotspot as a test; then the PC was put back on
+    its own Wi-Fi because the PC must use Viaduct, not the phone hotspot.
+- PC daily use now sets the Windows system proxy and user proxy variables
+  (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) to `127.0.0.1:11091` while the
+  client runs. PowerShell and headless Chrome both returned the phone egress
+  IP. A clean `-Stop` stopped the client with Ctrl+Break and restored the
+  previous proxy state (`ProxyEnable=0`, no proxy variables, direct IP back to
+  `102.0.4.68`). Apps that ignore proxies still use the normal network; TUN is
+  not used. See `run/evidence/phase3-real-phone.md` (local, gitignored).
+
+## State as of 2026-12-20: relay live on shellter.me
+
+- Phase 1 end-to-end test through the real Android phone passed in strict
+  tunnel mode: HTTPS 200, 8 MiB download and upload, 16 parallel requests,
+  negative test with zero direct fallbacks, restart recovery, and a 10-minute
+  probe (21/21 OK). See `run/evidence/phase1-e2e.md` (local, gitignored).
+- Relay kept on shellter.me and hardened: rebuilt from `e8ca679` with version
+  metadata, log rotation at 5 MB, and a per-minute cron watchdog that
+  restarted the relay ~30 s after a killed session. Scripts in
+  `deploy/shellter/`. See `run/evidence/phase2-relay.md`.
 
 ## State as of 2026-12-19: relay live on shellter.me
 
@@ -11,7 +219,8 @@ deployment"):
   `/home/hassan03/viaduct`.
 - Public endpoint: `193.200.238.186:48450` (TCP, from the account's IPv4 port
   slot). Health port `127.0.0.1:8081` is host-local only.
-- Binary `dist/viaduct-freebsd-amd64` built from `4141fae`; fresh PKI in
+- Binary `dist/viaduct-freebsd-amd64` rebuilt 2026-12-20 from `e8ca679` with
+  version metadata; fresh PKI in
   `secrets/relay-pki` on the PC (`ca-key.pem` stays on the PC only).
 - Runs in a detached tmux session with a restart loop; `start.sh` + crontab
   (`@reboot`, every 5 min) recreate it. No systemd, no root on the host.
@@ -27,9 +236,10 @@ deployment"):
 
 Deployment:
 
-- Run a real agent on the campus network with the new relay details (enroll
-  it or use `agent.json`), then run the PC client with `client.json` only when
-  needed. Do not enable the Windows system proxy, TUN or autostart on the PC.
+- Keep a real phone/campus agent connected to the relay (the phone agent was
+  offline at the last check). The PC client now intentionally uses the Windows
+  system proxy, user proxy variables, fallback policy and auto-connect tasks;
+  see the top section for the current setup.
 - Prove traffic through a real campus agent (the only e2e test so far used a
   temporary PC agent as egress).
 - Delete old temp files outside the repo: `%TEMP%\viaduct-oracle-key(.pub)`
@@ -40,13 +250,14 @@ Deployment:
   archived, and keep a copy of `secrets/relay-pki` (only on the PC, never in
   git).
 
-Application work (unchanged): privileged TUN run and WebRTC validation,
-remote 2–5 km node / WAN-loss drill, real phone Termux install, uninterrupted
-24-hour soak on the real path, and real Pi / campus Wi-Fi validation.
+Application work: privileged TUN run and WebRTC validation, remote 2–5 km
+node / WAN-loss drill, uninterrupted 24-hour soak on the real path, real Pi /
+campus Wi-Fi validation, and the future features listed in the top section.
 
 ## Earlier state as of 2026-12-19: PC cleaned; relay moving to an always-on host
 
-Note: this section is history. The relay is now live on shellter.me (see the
+Note: this section is history. The relay was live on shellter.me until that
+account was suspended on 2026-12-20; see the 2026-12-21 section at the top.
 top of this file); the Woiden/Hax plan below was not used.
 
 All local viaduct configuration and network changes were removed from the
@@ -110,7 +321,8 @@ longer active. See "What remains" at the top for the current list.
 | Real hardware validation | **partial (2026-12-16)** — a same-LAN phone node carried client traffic; a remote-node WAN-loss drill still needs independent egress | `RUNBOOK.md`; LAN drill below; no-link case is physically impossible |
 | Virtual-hardware validation (qemu ARM64, WSL systemd) | complete | `scripts/virtual-hardware.ps1`; `evidence/VIRTUAL_HARDWARE-20261210-230608.md` |
 | Production deployment on zrok (no VPS) | **was deployed & verified live; removed from the PC 2026-12-19** | `scripts/production-up.ps1`; RUNBOOK §0d; 2026-12-11 E2E log; cleanup notes above |
-| Remote relay on shellter.me | **deployed & verified 2026-12-19** | `docs/relay-hosting.md` → "Live deployment"; endpoint `193.200.238.186:48450`; real campus agent still to do |
+| Phone-hosted relay + Viaduct hotspot | **built & local-tested 2026-12-21** | `docs/relay-hosting.md`; phone package `run/viaduct-phone.zip`; real phone hotspot join still needs the phone |
+| Remote relay on shellter.me | **retired 2026-12-20 (account suspended)** | Endpoint `193.200.238.186:48450` and dashboard `:48451` offline; scripts kept in `deploy/shellter/` |
 | Android/Termux installs | **fixed & deployed** | `internal/androiddns` (Tailscale dnsproxyd, BSD-3-Clause); `viaduct dns`; installer DNS preflight; 14/14 WSL tests; served manifest hashes updated |
 | Node wizard + dashboard node switching | complete | RUNBOOK §0c; `internal/nodewizard`; switch UI in `internal/client/dashboard` |
 | 24 h virtual soak | **interrupted — no continuous-24 h claim** | 648 samples, 647 ok over ~21 h wall-clock; host sleep (2 large gaps) + app restart killed it at 17:24:52Z; details below |

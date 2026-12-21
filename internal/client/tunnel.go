@@ -345,6 +345,7 @@ func (t *tunnel) onSessionAck(f proto.Frame) error {
 	flowOn := ack.FlowControl
 	t.writeMu.Unlock()
 	t.flow.Store(flowOn)
+	t.c.tunnelDownUntil.Store(0)
 	t.c.sessionActive.Store(true)
 	t.c.notifyDash()
 	t.c.events.Add("info", "End-to-end session established")

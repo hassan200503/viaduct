@@ -318,7 +318,11 @@ to use its HTTP proxy, records the previous values under
 `HKCU\Software\Viaduct\ProxyBackup`, and asks WinINET to refresh. On clean
 shutdown it restores the previous settings. A forcibly killed client leaves a
 `Pending` backup with its `OwnerPID`; a later client start restores it only if
-that process is gone.
+that process is gone. While the client runs, it checks every 5s that
+`ProxyEnable`, `ProxyServer`, `ProxyOverride` and the absence of
+`AutoConfigURL` still match its own proxy. If another program or the user
+changes them, the client restores them and logs a warning event. The user
+environment proxy is checked the same way.
 
 Check the live state and end-to-end path:
 
@@ -344,9 +348,12 @@ connection:
 
 - `tunnel_fallback` (default): prefer the node tunnel, wait up to 4s for a
   reconnecting tunnel, and if the node path still cannot open the stream,
-  dial the target directly with the PC's own internet. The dashboard shows
-  `direct_fallbacks` and active direct streams, and the event log records
-  each fallback.
+  dial the target directly with the PC's own internet. When the relay reports
+  that the active node is offline or has `egress_ok=false`, the client skips
+  the tunnel wait and uses direct internet immediately. After a stalled
+  tunnel open it keeps new connections on the direct path for 8s, then tries
+  the tunnel again. The dashboard shows `active_path`, `direct_fallbacks`
+  and active direct streams; the event log records path changes.
 - `tunnel`: never bypass the nodes; a failed tunnel open fails the SOCKS
   request.
 - `direct`: always use the PC's own internet (bypass the fleet).
@@ -413,6 +420,77 @@ client re-paired and SOCKS/HTTP 200 after the move. The firewall rule
 Domain/Private/Public); a TCP connect to the LAN address succeeded from the
 host and from WSL across the NAT/firewall boundary. A connect from a second
 physical device is still the final LAN check.
+
+---
+
+## 0e. Current production deployment: phone-hosted relay + Viaduct hotspot (2026-12-21)
+
+The shellter.me account was suspended on 2026-12-20; its relay and dashboard
+are offline and retired. The live setup now uses no third-party host.
+
+- Topology: phone hotspot `Viaduct` (real Wi-Fi) <-> PC Wi-Fi; phone runs the
+  relay (`0.0.0.0:48450`, dashboard `0.0.0.0:48451`, health `127.0.0.1:8081`)
+  and the agent (`stats 127.0.0.1:8082`). PC runs the Viaduct client.
+- Phone: copy `run/viaduct-phone.zip` contents to
+  `/sdcard/Download/viaduct-phone/`, then in Termux run
+  `bash /sdcard/Download/viaduct-phone/install-phone.sh` once. The installer
+  starts the supervisor, takes a wake lock, installs `viaduct-phone`, and
+  writes the Termux:Boot hook. Later use `viaduct-phone` or
+  `bash ~/.viaduct/phone-up.sh` (`--status`, `--restart`, `--stop`).
+- Phone settings: portable hotspot name `Viaduct`, WPA2-Personal, strong
+  password, timeout never/off; keep mobile data or shared Wi-Fi on; install
+  Termux:Boot and disable battery optimization for Termux and Termux:Boot.
+- PC Wi-Fi profile: run `scripts/install-viaduct-wifi.ps1` once (asks for the
+  hotspot password without echo, no admin needed); check with `-Status`.
+- PC client: `run/phone-test` holds the new binary, certs, template and
+  config. `connect-pc.ps1 -Auto` joins `Viaduct` when in range, writes the
+  hotspot gateway into `client-tunnel.json`, and restarts the client if the
+  gateway changed. Policy is `tunnel_fallback`; HTTP proxy
+  `127.0.0.1:11091`, SOCKS5 `127.0.0.1:1080`, local dashboard
+  `http://127.0.0.1:8787`.
+- Relay dashboard: `http://<hotspot-gateway>:48451/` with the token in
+  `secrets/hotspot-dashboard-token.txt` (never commit or print it). It shows
+  real forwarded-byte rates/history, observed link-quality bars, nodes, and
+  phone telemetry. The bars come from relay evidence, not radio strength.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-viaduct-wifi.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-viaduct-wifi.ps1 -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1 -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1 -Stop
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autoconnect.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autoconnect.ps1 -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autoconnect.ps1 -Remove
+```
+
+Auto-connect installs `ViaductAutoConnect` (logon + NetworkProfile event
+10000) and `ViaductProxyWatchdog` (every minute; restarts the client only when
+the system proxy still points at Viaduct while the client is dead). Both use
+`-Auto`/`-Watch`, log to `run/phone-test/autoconnect.log`, and refuse to start
+unless policy is `tunnel_fallback`. A clean `-Stop` restores the proxy. If
+relay/phone fails while the PC is still on the hotspot, direct fallback keeps
+proxy-aware apps online and the hotspot gives all apps internet. If the
+hotspot disappears, Windows can join another known Wi-Fi and the network task
+starts the client there with direct fallback.
+
+Hard limits to state to users:
+
+- The old remote relay cannot appear in the PC's Wi-Fi list. The current
+  `Viaduct` SSID is the phone hotspot, so the PC joins real Wi-Fi; the relay
+  is reached at the hotspot gateway. Android hotspot cannot be enabled from
+  Termux without root.
+- No free, no-card external host carries traffic here; the phone is the host.
+  This is not enterprise-grade uptime: Android may stop Termux, battery/heat
+  can end it, and the phone is a single point of failure.
+- One weak cellular link cannot be made faster than its radio capacity.
+  Viaduct multiplexes streams over that link but does not bond links; the
+  phone-hosted path adds local Wi-Fi and phone CPU overhead. Earlier real
+  phone mobile data through a remote relay measured about 398 KB/s down and
+  303 KB/s up. More speed needs more link capacity or future bonding.
+- The dashboard on port 48451 is plain HTTP on the local hotspot; token and
+  status are not encrypted in transit. It is read-only and exposes no keys or
+  controls.
 
 ---
 

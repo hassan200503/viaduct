@@ -43,6 +43,51 @@ func restoreSystemEnvProxy() (bool, error) {
 	return restored, err
 }
 
+// envProxyMatches reports whether the user environment already carries all
+// four values this client publishes.
+func envProxyMatches(store sysProxyStore, addr string) (bool, error) {
+	values := proxyEnvValues(addr)
+	for _, name := range envProxyNames {
+		v, present, err := store.readString(`Environment`, name)
+		if err != nil {
+			return false, err
+		}
+		if !present || v != values[name] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// reconcileSystemEnvProxy re-applies the user proxy variables if they were
+// removed or changed while the client is running. It returns true only when
+// it had to restore them.
+func reconcileSystemEnvProxy(addr string) (bool, error) {
+	changed, err := reconcileSystemEnvProxyWith(activeSysProxyStore, addr)
+	if changed {
+		applyEnvToProcess(addr)
+	}
+	return changed, err
+}
+
+func reconcileSystemEnvProxyWith(store sysProxyStore, addr string) (bool, error) {
+	ok, err := envProxyMatches(store, addr)
+	if err != nil || ok {
+		return false, err
+	}
+	pending, present, err := store.readDWORD(envProxyBackupKey, "Pending")
+	if err != nil {
+		return false, err
+	}
+	if !present || pending != 1 {
+		return false, errors.New("client: environment proxy backup is not active")
+	}
+	if err := enableSystemEnvProxyWith(store, addr); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func restoreStaleSystemEnvProxy() (bool, error) {
 	pending, present, err := activeSysProxyStore.readDWORD(envProxyBackupKey, "Pending")
 	if err != nil || !present || pending != 1 {

@@ -55,6 +55,59 @@ func restoreSystemProxy() (bool, error) {
 	return restoreSystemProxyWith(activeSysProxyStore)
 }
 
+// systemProxyMatches reports whether the live per-user proxy settings already
+// point exactly at addr with no PAC URL overriding them.
+func systemProxyMatches(store sysProxyStore, addr string) (bool, error) {
+	enable, present, err := store.readDWORD(internetSettingsKey, "ProxyEnable")
+	if err != nil {
+		return false, err
+	}
+	if !present || enable != 1 {
+		return false, nil
+	}
+	server, present, err := store.readString(internetSettingsKey, "ProxyServer")
+	if err != nil {
+		return false, err
+	}
+	if !present || server != addr {
+		return false, nil
+	}
+	override, present, err := store.readString(internetSettingsKey, "ProxyOverride")
+	if err != nil {
+		return false, err
+	}
+	if !present || override != proxyOverrideValue {
+		return false, nil
+	}
+	if _, present, err := store.readString(internetSettingsKey, "AutoConfigURL"); err != nil {
+		return false, err
+	} else if present {
+		return false, nil
+	}
+	return true, nil
+}
+
+// reconcileSystemProxy re-applies the client's proxy if another program or
+// the user changed it while the client is running. It returns true only when
+// it had to restore the settings.
+func reconcileSystemProxy(addr string) (bool, error) {
+	ok, err := systemProxyMatches(activeSysProxyStore, addr)
+	if err != nil || ok {
+		return false, err
+	}
+	pending, present, err := activeSysProxyStore.readDWORD(proxyBackupKey, "Pending")
+	if err != nil {
+		return false, err
+	}
+	if !present || pending != 1 {
+		return false, errors.New("client: system proxy backup is not active")
+	}
+	if err := enableSystemProxyWith(activeSysProxyStore, addr); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func restoreStaleSystemProxy() (bool, error) {
 	pending, present, err := activeSysProxyStore.readDWORD(proxyBackupKey, "Pending")
 	if err != nil || !present || pending != 1 {
@@ -100,6 +153,15 @@ func enableSystemProxyWith(store sysProxyStore, addr string) error {
 		current, err := readCurrentSysProxy(store)
 		if err != nil {
 			return err
+		}
+		// If the live proxy already points at this Viaduct endpoint, the
+		// previous owner died before restoring or someone enabled it by
+		// hand. Never save our own dead proxy as the "previous" state:
+		// restoring it later would leave browsers pointing at a dead port.
+		if current.enable.present && current.enable.value == 1 &&
+			current.server.present && strings.Contains(current.server.value, addr) {
+			current.enable = dwordSetting{present: true, value: 0}
+			current.server = stringSetting{}
 		}
 		if err := saveSysProxyBackup(store, current); err != nil {
 			return err

@@ -148,7 +148,7 @@ $cli = Get-Content $clientPath -Raw | ConvertFrom-Json
 $cli | Add-Member -NotePropertyName http_proxy_listen -NotePropertyValue "127.0.0.1:11091" -Force
 $cli | Add-Member -NotePropertyName system_proxy -NotePropertyValue $true -Force
 $cli | Add-Member -NotePropertyName system_env_proxy -NotePropertyValue $true -Force
-$cli | Add-Member -NotePropertyName connect_policy -NotePropertyValue "tunnel" -Force
+$cli | Add-Member -NotePropertyName connect_policy -NotePropertyValue "tunnel_fallback" -Force
 Write-NoBom $clientPath ($cli | ConvertTo-Json -Depth 8)
 # Preserve a previously confirmed base URL instead of writing PENDING: an
 # attempt that dies before the share is re-confirmed must never poison

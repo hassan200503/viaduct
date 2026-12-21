@@ -34,15 +34,21 @@ type TLSFiles struct {
 
 // RelayConfig configures the relay role.
 type RelayConfig struct {
-	Role         string            `json:"role"`
-	Listen       string            `json:"listen"`
-	HealthListen string            `json:"health_listen"`
-	TLS          TLSFiles          `json:"tls"`
-	AgentToken   string            `json:"agent_token"`
-	ClientToken  string            `json:"client_token"`
-	LogLevel     string            `json:"log_level"`
-	Enroll       *EnrollConfig     `json:"enroll,omitempty"`
-	NodeHealth   *NodeHealthConfig `json:"node_health,omitempty"`
+	Role         string `json:"role"`
+	Listen       string `json:"listen"`
+	HealthListen string `json:"health_listen"`
+	// DashboardListen is an optional public listener for the always-on,
+	// read-only relay dashboard. It requires DashboardToken for access.
+	DashboardListen string `json:"dashboard_listen,omitempty"`
+	// DashboardToken is the bearer token browsers enter once on the relay
+	// dashboard. Never log or commit it.
+	DashboardToken string            `json:"dashboard_token,omitempty"`
+	TLS            TLSFiles          `json:"tls"`
+	AgentToken     string            `json:"agent_token"`
+	ClientToken    string            `json:"client_token"`
+	LogLevel       string            `json:"log_level"`
+	Enroll         *EnrollConfig     `json:"enroll,omitempty"`
+	NodeHealth     *NodeHealthConfig `json:"node_health,omitempty"`
 }
 
 // NodeHealthConfig controls relay-side node health supervision. The relay
@@ -332,6 +338,19 @@ func LoadRelay(path string) (*RelayConfig, error) {
 	}
 	if err := validateListen("health_listen", c.HealthListen); err != nil {
 		return nil, err
+	}
+	if c.DashboardListen != "" {
+		if err := validateListen("dashboard_listen", c.DashboardListen); err != nil {
+			return nil, err
+		}
+		if len(c.DashboardToken) < 24 {
+			return nil, errors.New("config: dashboard_token is required and must be at least 24 characters when dashboard_listen is set")
+		}
+		if strings.ContainsAny(c.DashboardToken, " \t\r\n") {
+			return nil, errors.New("config: dashboard_token must not contain whitespace")
+		}
+	} else if c.DashboardToken != "" {
+		return nil, errors.New("config: dashboard_token requires dashboard_listen")
 	}
 	if err := resolveTLS(path, &c.TLS, true); err != nil {
 		return nil, err

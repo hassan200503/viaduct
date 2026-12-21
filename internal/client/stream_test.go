@@ -9,6 +9,7 @@ import (
 
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/logbuf"
+	"github.com/hassan200503/viaduct/internal/status"
 )
 
 func streamTestClient(cfg *config.ClientConfig) *Client {
@@ -122,6 +123,107 @@ func TestDirectFallbackServesSOCKS(t *testing.T) {
 	}
 	if n := c.fallbackConns.Load(); n != 1 {
 		t.Fatalf("fallbackConns = %d, want 1", n)
+	}
+}
+
+func TestFallbackSkipsTunnelWaitWhenAgentIsOffline(t *testing.T) {
+	oldWait := tunnelWait
+	tunnelWait = 3 * time.Second
+	t.Cleanup(func() { tunnelWait = oldWait })
+
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnelFallback})
+	c.connected.Store(true)
+	c.setRelayStatus(&status.RelayStatus{
+		AgentConnected: false,
+		Paired:         false,
+		GeneratedAt:    time.Now().UTC(),
+	})
+	proxyLn := startTestSOCKS(t, c)
+	origin := echoServer(t)
+
+	start := time.Now()
+	conn, rep := socksConnect(t, proxyLn, origin)
+	defer conn.Close()
+	if rep != socksRepSucceeded {
+		t.Fatalf("SOCKS reply = %#x, want success", rep)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("fallback waited %v for a node the relay already reports offline", elapsed)
+	}
+	if n := c.fallbackConns.Load(); n != 1 {
+		t.Fatalf("fallbackConns = %d, want 1", n)
+	}
+	if path, _ := c.trafficPath(); path != "pc_direct" {
+		t.Fatalf("traffic path = %q, want pc_direct", path)
+	}
+}
+
+func TestFallbackSkipsTunnelWhenNodeEgressIsDown(t *testing.T) {
+	oldWait := tunnelWait
+	tunnelWait = 3 * time.Second
+	t.Cleanup(func() { tunnelWait = oldWait })
+
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnelFallback})
+	c.connected.Store(true)
+	c.sessionActive.Store(true)
+	now := time.Now().UTC()
+	egressOK := false
+	c.setRelayStatus(&status.RelayStatus{
+		AgentConnected: true,
+		Paired:         true,
+		Agent: &status.AgentStats{
+			Connected:       true,
+			EgressOK:        &egressOK,
+			EgressCheckedAt: &now,
+			At:              now,
+		},
+		GeneratedAt: now,
+	})
+	proxyLn := startTestSOCKS(t, c)
+	origin := echoServer(t)
+
+	start := time.Now()
+	conn, rep := socksConnect(t, proxyLn, origin)
+	defer conn.Close()
+	if rep != socksRepSucceeded {
+		t.Fatalf("SOCKS reply = %#x, want success", rep)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("fallback waited %v although the phone reports no internet", elapsed)
+	}
+	if n := c.fallbackConns.Load(); n != 1 {
+		t.Fatalf("fallbackConns = %d, want 1", n)
+	}
+}
+
+func TestTunnelOnlyNeverFallsBackWhenEgressIsDown(t *testing.T) {
+	shrinkTunnelWait(t)
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnel})
+	c.connected.Store(true)
+	c.sessionActive.Store(true)
+	now := time.Now().UTC()
+	egressOK := false
+	c.setRelayStatus(&status.RelayStatus{
+		AgentConnected: true,
+		Paired:         true,
+		Agent: &status.AgentStats{
+			Connected:       true,
+			EgressOK:        &egressOK,
+			EgressCheckedAt: &now,
+			At:              now,
+		},
+		GeneratedAt: now,
+	})
+	proxyLn := startTestSOCKS(t, c)
+	origin := echoServer(t)
+
+	conn, rep := socksConnect(t, proxyLn, origin)
+	defer conn.Close()
+	if rep != socksRepGeneralFailure {
+		t.Fatalf("SOCKS reply = %#x, want general failure under strict tunnel policy", rep)
+	}
+	if n := c.fallbackConns.Load(); n != 0 {
+		t.Fatalf("fallbackConns = %d, want 0 under strict tunnel policy", n)
 	}
 }
 

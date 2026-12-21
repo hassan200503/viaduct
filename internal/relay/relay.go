@@ -77,6 +77,9 @@ type Server struct {
 	agentStats  *status.AgentStats
 	bytesAgent  atomic.Uint64
 	bytesClient atomic.Uint64
+	// traffic derives real one-second throughput history from the two byte
+	// counters for the public dashboard.
+	traffic trafficTracker
 	// lastSeen records when each node last dropped its connection, keyed by
 	// node ID. Persisted to presence.json so a relay restart does not reset
 	// every enrolled device to "never seen".
@@ -277,6 +280,14 @@ func (s *Server) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("relay: health listen %s: %w", s.cfg.HealthListen, err)
 	}
+	var dashLn net.Listener
+	if s.cfg.DashboardListen != "" {
+		dashLn, err = net.Listen("tcp", s.cfg.DashboardListen)
+		if err != nil {
+			healthLn.Close()
+			return fmt.Errorf("relay: dashboard listen %s: %w", s.cfg.DashboardListen, err)
+		}
+	}
 	healthSrv := &http.Server{
 		Handler:           s.healthHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -294,8 +305,24 @@ func (s *Server) Run(ctx context.Context) error {
 			s.log.Error("health server stopped", "err", err)
 		}
 	}()
+	var dashSrv *http.Server
+	if dashLn != nil {
+		dashSrv = &http.Server{
+			Handler:           s.dashboardHandler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			if err := dashSrv.Serve(dashLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.log.Error("dashboard server stopped", "err", err)
+			}
+		}()
+	}
 	s.log.Info("relay listening",
-		"addr", s.cfg.Listen, "health", s.cfg.HealthListen, "version", version.Version)
+		"addr", s.cfg.Listen, "health", s.cfg.HealthListen,
+		"dashboard", s.cfg.DashboardListen, "version", version.Version)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -303,6 +330,8 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.statusLoop(runCtx, statusDone)
 	healthDone := make(chan struct{})
 	go s.healthLoop(runCtx, healthDone)
+	trafficDone := make(chan struct{})
+	go s.trafficLoop(runCtx, trafficDone)
 	presenceStop := make(chan struct{})
 	presenceDone := make(chan struct{})
 	go s.presenceLoop(presenceStop, presenceDone)
@@ -313,6 +342,9 @@ func (s *Server) Run(ctx context.Context) error {
 			cancelRun()
 			ln.Close()
 			s.closeAll()
+			if dashSrv != nil {
+				_ = dashSrv.Close()
+			}
 			shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = healthSrv.Shutdown(shCtx)
@@ -365,6 +397,7 @@ acceptLoop:
 	s.wg.Wait()
 	<-statusDone
 	<-healthDone
+	<-trafficDone
 	// Flush diagnostics only after every peer handler has recorded its
 	// final drop, so the last-seen timestamps of a relay shutdown survive.
 	close(presenceStop)

@@ -15,3 +15,11 @@ func restoreSystemProxy() (bool, error) {
 func restoreStaleSystemProxy() (bool, error) {
 	return false, nil
 }
+
+func reconcileSystemProxy(addr string) (bool, error) {
+	return false, nil
+}
+
+func reconcileSystemEnvProxy(addr string) (bool, error) {
+	return false, nil
+}

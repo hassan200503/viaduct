@@ -37,6 +37,8 @@ type dashStatus struct {
 	ConnectPolicy     string              `json:"connect_policy"`
 	DirectFallbacks   int64               `json:"direct_fallbacks"`
 	DirectActive      int64               `json:"direct_active"`
+	ActivePath        string              `json:"active_path"`
+	PathReason        string              `json:"path_reason"`
 	ReconnectAttempts int64               `json:"reconnect_attempts"`
 	LastError         string              `json:"last_error"`
 	Relay             *status.RelayStatus `json:"relay"`
@@ -47,6 +49,7 @@ type dashStatus struct {
 // dashboardPayload builds the JSON snapshot shared by /api/status and the
 // /api/events stream so both endpoints can never drift apart.
 func (c *Client) dashboardPayload() dashStatus {
+	activePath, pathReason := c.trafficPath()
 	return dashStatus{
 		Version:           version.Version,
 		Now:               time.Now().UTC(),
@@ -66,6 +69,8 @@ func (c *Client) dashboardPayload() dashStatus {
 		ConnectPolicy:     c.cfg.ConnectPolicy,
 		DirectFallbacks:   c.fallbackConns.Load(),
 		DirectActive:      c.fallbackActive.Load(),
+		ActivePath:        activePath,
+		PathReason:        pathReason,
 		ReconnectAttempts: c.reconnects.Load(),
 		LastError:         c.lastError(),
 		Relay:             c.relaySnapshot(),

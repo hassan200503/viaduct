@@ -14,7 +14,7 @@ cd "$root"
 
 ldflags="-s -w -X github.com/hassan200503/viaduct/internal/version.Version=$version -X github.com/hassan200503/viaduct/internal/version.Commit=$commit -X github.com/hassan200503/viaduct/internal/version.BuildDate=$date"
 
-for target in linux/amd64 linux/arm64 windows/amd64; do
+for target in linux/amd64 linux/arm64 freebsd/amd64 windows/amd64; do
     os=${target%/*}
     arch=${target#*/}
     ext=""

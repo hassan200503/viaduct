@@ -1,192 +1,250 @@
-# Always-on relay hosting (no card, instant setup)
+# Relay hosting and the Viaduct phone hotspot
 
-Status: **deployed on shellter.me** (2026-12-19). See "Live deployment"
-below.
-
-The production relay used to run on the owner's Windows PC through a zrok
-overlay. That PC deployment has been removed completely, and all further work
-is done from this repository. The relay must now run on a public host that
-stays on when the PC is off.
+Status: **phone-hosted relay + phone hotspot** (2026-12-21). The earlier
+shellter.me relay account was suspended on 2026-12-20; its public relay and
+dashboard are offline. No third-party host or paid VPS is used now.
 
 ## Target topology
 
 ```text
-home PC (client only, on when needed)
-   |
-   | mTLS to the relay's public port
-   v
-relay on an always-on public host  <-- mTLS --  campus device (agent/egress node)
+home PC (client, on when needed)
+  │  Windows system proxy 127.0.0.1:11091 / SOCKS5 127.0.0.1:1080
+  │
+  │  Wi-Fi "Viaduct" (real Android phone hotspot, WPA2-Personal)
+  ▼
+phone hotspot gateway (for example 192.168.43.1)
+  │  mTLS relay :48450 · dashboard :48451 (bearer token) · health 127.0.0.1:8081
+  │
+  └── same phone: Viaduct relay + agent (Termux supervisor + wake lock)
+          │  mTLS over loopback 127.0.0.1:48450
+          ▼
+      phone internet (mobile data or shared Wi-Fi) ──▶ internet targets
 ```
 
+- The phone is both the Wi-Fi access point and the relay host. The PC joins a
+  real Wi-Fi network named `Viaduct`; the relay is reached at the hotspot
+  gateway address.
 - The relay forwards ciphertext only. It holds `relay.json`, `ca.pem`,
-  `relay.pem`, `relay-key.pem` and never holds the E2E key or `ca-key.pem`.
-- The PC runs the client only when the tunnel is needed. Do not enable the
-  Windows system proxy, the TUN front end, or autostart on the PC.
-- The agent needs a device on the campus network. If no campus device is
-  available, the agent can run on the relay host, but that gives the relay
-  host's network location as the egress, not the campus.
-- A relay host failure stops the tunnel. This is a single point of failure.
+  `relay.pem`, `relay-key.pem`; it never holds the E2E key or `ca-key.pem`.
+- The phone package holds the Android binary, relay/agent configs and certs,
+  `install-phone.sh`, and `phone-up.sh`. It is built locally at
+  `run/viaduct-phone/` and zipped at `run/viaduct-phone.zip` (gitignored).
+- The PC client config is `run/phone-test/client-hotspot.template.json`. When
+  the PC is joined to `Viaduct`, `connect-pc.ps1 -Auto` writes the current
+  gateway into `client-tunnel.json`, keeps TLS name `viaduct.hotspot`, and
+  restarts the client if the gateway changed.
 
-## Local state at 2026-12-19
+## Why no external free host in this design
 
-The owner's PC is clean again:
+The old shellter.me free shell account was suspended (its banner bans tunnels,
+proxies and exit nodes). Free hosts that can carry a raw TCP/TLS relay fall
+into these groups:
 
-- Removed: scheduled task `ViaductWatchdog`, Startup entry
-  `viaduct-production.cmd`, `%LOCALAPPDATA%\ViaductNode`, `%USERPROFILE%\.zrok2`,
-  9 firewall rules, `HKCU\Software\Viaduct`, proxy environment variables,
-  WinHTTP proxy, temp artifacts, worktrees and Recycle Bin entries.
-- Verified: no `viaduct`/`zrok` processes, scheduled tasks, firewall rules,
-  Startup entries or listening ports remain.
-- Left in place: `wintun.sys` / `oem73.inf` (Windows driver store entries).
-- PC network: public IPv4 `154.159.254.105`; IPv6 does not work
-  (`curl -6` cannot resolve a host), so IPv6-only hosts need a public IPv4
-  front (see Hax below).
-- Temp files still to delete after deployment: SSH key pair
-  `%TEMP%\viaduct-oracle-key` and `%TEMP%\viaduct-oracle-key.pub`, and the
-  FreeBSD build `/tmp/viaduct-relay-freebsd-amd64` (not usable on Linux). Build
-  a `linux/amd64` relay binary for the new host.
+- **Telegram/account-gated free VPS** (for example Woiden.id, Hax.co.id): no
+  card, but registration needs Telegram and slots renew manually; still no
+  protection from a suspension or a ban on proxy/tunnel traffic.
+- **Card-required clouds** (Oracle, Google, Fly, Koyeb, Northflank): rejected
+  because the owner has no card.
+- **HTTP-only platforms** (Render, Back4App, Cloudflare, Neon, Vercel):
+  cannot carry this raw TCP mTLS relay without a rewrite and still need
+  accounts.
+- **Paid VPS**: out of scope; no money to spend.
 
-Repository head when this note was written: `45b621a` (`main`). No repo files
-changed by the cleanup itself.
+The phone is already online when the hotspot is on, so it is the only free,
+no-card host that needs no third-party account. The price is that uptime
+depends on the phone, Android, the battery and the hotspot.
 
-## Hosting options evaluated (no card, no approval wait)
+## Phone setup
 
-| Option | Result |
+1. In Android settings, set Portable hotspot:
+   - Network name: `Viaduct`
+   - Security: `WPA2-Personal`
+   - Password: 8-63 characters, not reused elsewhere
+   - Hotspot timeout: never / off
+2. Turn the hotspot on. A Termux script cannot enable Android hotspot without
+   root; this step is manual. Some phones turn the hotspot off after reboot.
+3. Copy `run/viaduct-phone.zip` contents to
+   `/sdcard/Download/viaduct-phone/` on the phone (USB or file transfer).
+4. Open Termux and run once:
+
+   ```sh
+   bash /sdcard/Download/viaduct-phone/install-phone.sh
+   ```
+
+   The installer copies files to `~/.viaduct`, starts the relay + agent
+   supervisor, takes a wake lock, installs `viaduct-phone`, and writes
+   `~/.termux/boot/viaduct.sh`.
+5. Install Termux:Boot and open it once; disable battery optimization for
+   Termux and Termux:Boot. Keep mobile data (or shared Wi-Fi) on.
+
+Daily control:
+
+```sh
+viaduct-phone                  # start or report already running
+bash ~/.viaduct/phone-up.sh --status
+bash ~/.viaduct/phone-up.sh --restart
+bash ~/.viaduct/phone-up.sh --stop
+```
+
+The supervisor runs relay and agent in separate restart loops; if one exits,
+it restarts after 3 seconds. The wake lock and boot hook keep the phone side
+running while the phone is on. Logs are `~/.viaduct/relay.log` and
+`~/.viaduct/agent.log`.
+
+## PC setup
+
+Add the Wi-Fi profile once:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-viaduct-wifi.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-viaduct-wifi.ps1 -Status
+```
+
+The script asks for the hotspot password without echo, creates a current-user
+WLAN profile (`WPA2PSK`, AES, auto-connect) and needs no administrator rights.
+`-Remove` deletes the profile. Windows can join `Viaduct` automatically when
+the phone hotspot is in range.
+
+Install or refresh the PC auto-start tasks:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autoconnect.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autoconnect.ps1 -Status
+```
+
+- `ViaductAutoConnect` runs at logon and on every Windows network-connected
+  event (NetworkProfile event 10000). In `-Auto` mode it requests a join to
+  `Viaduct` if the profile exists and the SSID is in range, resolves the
+  hotspot gateway, rewrites `client-tunnel.json` from the template, restarts
+  the client if the gateway changed, and starts the client if it is not
+  running.
+- `ViaductProxyWatchdog` runs every minute. It starts the client only when the
+  Windows proxy still points at `127.0.0.1:11091` while the client is dead.
+  A clean `-Stop` restores the proxy, so the watchdog stays quiet.
+- Both modes refuse to start unless `connect_policy` is `tunnel_fallback`.
+  They log to `run/phone-test/autoconnect.log`.
+
+Manual control and status:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1 -Status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1 -Stop
+```
+
+The client exposes SOCKS5 `127.0.0.1:1080`, HTTP proxy `127.0.0.1:11091`, and
+local dashboard `http://127.0.0.1:8787`. While running it sets the Windows
+system proxy and the user proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`) and repairs them every 5 seconds if another program changes them.
+A clean `-Stop` restores the previous settings.
+
+## Relay dashboard
+
+From the PC joined to the phone hotspot open:
+
+`http://<hotspot-gateway>:48451/` (for example `http://192.168.43.1:48451/`)
+
+Use the token in `secrets/hotspot-dashboard-token.txt` (gitignored; never copy
+it into docs, chat or git). The same value is `dashboard_token` in the
+phone's `relay.json`. `/healthz` is open; `/api/status` returns HTTP 401
+without the token and HTTP 200 with it.
+
+What it shows:
+
+- Real forwarded-byte rates (`down_bps`, `up_bps`), peaks, totals and a
+  90-second chart from one-second relay samples. Counters reset when the relay
+  restarts.
+- Five-bar observed link quality for phone, PC and browser-to-relay RTT,
+  derived from connection, telemetry freshness, `egress_ok`, pairing and
+  measured round-trip time. These are not cellular radio bars.
+- Relay, phone and PC status cards, enrolled node inventory, phone agent
+  telemetry, and relay sampling details.
+- Read-only page, sign-out, 2-second refresh, stale-data warning, strict CSP,
+  no external assets, responsive phone layout.
+
+The listener is plain HTTP on the local hotspot. The token and status are not
+encrypted in transit. It is read-only and exposes no tokens, keys or controls.
+Anyone on the hotspot who has the token can read it.
+
+## Failure and safety behavior
+
+| Event | What happens |
 | --- | --- |
-| Woiden.id | **Primary pick.** Free NAT VPS, automatic provisioning after Telegram registration, shared public IPv4 + dedicated IPv6, full root SSH, unlimited bandwidth. |
-| Hax.co.id | **Backup.** Same team and Telegram flow. IPv6-only with a public IPv4→IPv6 port gateway. Limited slots (some nodes show "Full"). |
-| Oracle Cloud Always Free | Abandoned: card verification failed. |
-| Google Cloud free VM | Rejected: US-only, card required, IPv4 billed (~$3.60/month), 90-day trial. |
-| Fly.io | Rejected: card required. |
-| Northflank, Koyeb | Rejected: card required / closed to new free users. |
-| Render, Back4App | Rejected: HTTP-only or sleep after idle; cannot carry a raw TCP/TLS relay. |
-| Serv00 | Rejected: terms ban proxy/VPN use. |
-| GratisVPS | Rejected: scam/high-risk reports despite appearing in search. |
-| Cloudflare, Neon | Rejected: cannot run a raw TCP relay. |
-| shellter.me, EFN shells | Rejected: manual approval wait. |
-| zrok (hosted free) | Not chosen for the relay: public shares are HTTP(S) only with an interstitial, private TCP/UDP shares are limited and need the zrok client on the host; the repo already uses zrok only as the no-VPS PC overlay. Free plan: 5 GB/day, 25 environments, 50 shares. |
+| Phone online, hotspot on, relay + agent running | PC joins `Viaduct`; client config uses hotspot gateway; proxy apps go through tunnel; all apps have internet. |
+| Phone hotspot on, relay process dies | Hotspot still gives the PC direct internet; `connect-pc.ps1` fallback uses direct; `phone-up.sh` supervisor restarts relay after 3 seconds; new streams return to tunnel. |
+| Phone agent crashes or has no data | Relay stays up; client sees node unavailable and uses direct fallback through local proxy; phone supervisor restarts agent. |
+| Phone hotspot turns off or phone sleeps | PC Wi-Fi disconnects; Windows can join another known network; network task starts client with direct fallback. When `Viaduct` returns, auto task joins it and restarts the client with the new gateway. |
+| PC starts or logs in away from the phone | Auto task starts client with existing config; proxy is set; direct fallback keeps internet working. |
+| Client crashes while proxy still points at Viaduct | `ViaductProxyWatchdog` restarts it within a minute; proxy drift repair covers changes while it runs. |
+| User runs `connect-pc.ps1 -Stop` | Client stops cleanly and restores previous Windows proxy and user proxy variables; watchdog stays idle. |
+| Hotspot subnet changes (Android 11+ random subnet) | Next network event rewrites `client-tunnel.json` with the new gateway and restarts the client; TLS name stays `viaduct.hotspot`. |
+| Phone has no internet at all | No software can create internet; PC must use another network or the phone must regain data. |
+| Windows profile not installed yet | Auto task skips the join request; PC still works on other networks; install profile with `install-viaduct-wifi.ps1`. |
 
-## Primary path: Woiden.id
+## Hard limits
 
-Observed pages on 2026-12-19:
+- **Real Wi-Fi needs a local access point.** The current SSID is the Android
+  hotspot `Viaduct`. A remote relay cannot show up in a Wi-Fi list.
+- **Hotspot control is manual.** Termux cannot turn on Android hotspot without
+  root or Shizuku; the user turns it on in phone settings.
+- **Uptime is not enterprise-grade.** Android may stop Termux, battery/heat
+  can end it, and one phone is a single point of failure. Disable battery
+  optimization, keep the phone charged, and use Termux:Boot.
+- **Speed is bounded by the phone link.** Viaduct encrypts and multiplexes; it
+  does not bond links or create capacity. The phone-hosted path adds local
+  Wi-Fi and phone CPU overhead. Earlier real mobile-data tests through a
+  remote relay measured about 398 KB/s down and 303 KB/s up; do not expect
+  more here.
+- **Proxy-aware apps only for the tunnel path.** Apps that ignore the Windows
+  proxy still use the hotspot directly. Full-device TUN mode is an optional
+  future step.
+- **No external relay for off-hotspot use.** This design covers the PC when
+  it can join the phone hotspot. Using Viaduct from a different network would
+  need a reachable public relay (paid or a new free host) or another tunnel.
 
-- Register at `https://woiden.id/register`: send `/getid` to `@HaxTG_bot` on
-  Telegram, paste the Telegram ID, submit, then enter the code from the bot.
-- Create VPS form: data center, OS (Ubuntu 22/24, Debian 12, AlmaLinux 9),
-  root password (letters and numbers only), purpose (includes **VPN Server**),
-  CAPTCHA, ToS checkbox. Provisioning is automatic, usually within minutes.
-- VPS Info page has a port request form (`/vps-nat`): type the port to expose
-  on the shared public IPv4 (beta, IPTables forwarding). Request the relay
-  port (TCP 7443) first, and later the wizard/health port (TCP 18083) if the
-  enrollment wizard is needed.
-- Renewal: the panel says you can renew your VPS at least 3 days before it
-  expires. Expiry and manual renewal are the main availability risks.
-- Not confirmed yet: whether the VPS is KVM or a container. Check for
-  `systemctl` after first SSH login. If systemd is unavailable, run the relay
-  under `tmux`/`screen` with a restart loop, or use the shipped
-  `deploy/systemd/viaduct-relay.service` if it is.
+## Regenerating the phone-hosted PKI and configs
 
-## Backup path: Hax.co.id
+Only needed if the PKI or tokens are lost or rotated. Run from the repo root;
+`secrets/` is gitignored.
 
-- Same Telegram registration and create form.
-- IPv6-only outbound on the host. Public IPv4 ingress uses the
-  `/ipv6-to-ipv4` gateway: a gateway address in `94.23.116.181`–`94.23.116.185`
-  maps a public port in `1000`–`10000` to an IPv6 destination port. Clients and
-  nodes dial `<gateway IPv4>:<public port>`.
-- Check available nodes first (some are "Full", e.g. US-OpenVZ-2/3, EU-1).
+```sh
+go run ./cmd/viaduct init --out ./secrets/hotspot-pki \
+  --relay-host viaduct.hotspot \
+  --relay-ip 127.0.0.1 --relay-ip 192.168.43.1 \
+  --relay-ip 192.168.49.1 --relay-ip 192.168.87.1 \
+  --relay-addr 127.0.0.1:48450 --relay-listen 0.0.0.0:48450 \
+  --relay-health-listen 127.0.0.1:8081 \
+  --socks-listen 127.0.0.1:1080 --http-proxy-listen 127.0.0.1:11091 \
+  --dashboard-listen 127.0.0.1:8787 --system-proxy \
+  --agent-stats-listen 127.0.0.1:8082
+```
 
-## Live deployment (2026-12-19)
+Then:
 
-- Host: shellter.me FreeBSD 15.1 shared shell, user `hassan03`
-  (`ssh hassan03@s.shellter.me -p 2222`), relay directory
-  `/home/hassan03/viaduct`.
-- Public endpoint: `193.200.238.186:48450` (TCP, from the account's IPv4 port
-  slot `193.200.238.186` ports 48450–48499). IPv6 addresses
-  `2a03:94e0:257e:172::1`–`::3` are available but the PC has no IPv6.
-- Binary: `dist/viaduct-freebsd-amd64` (FreeBSD x86-64, static), built from
-  commit `4141fae`.
-- Files on host: `viaduct-freebsd-amd64`, `relay.json`, `ca.pem`,
-  `relay.pem`, `relay-key.pem`, `start.sh`, `relay.log`. `ca-key.pem` stays
-  only on the PC (`secrets/relay-pki`).
-- Process control: no systemd and no root. The relay runs in a detached `tmux`
-  session `viaduct` inside a restart loop; `start.sh` recreates the session
-  if it is absent. Crontab runs `start.sh` at `@reboot` and every 5 minutes.
-- PKI was generated fresh on the PC with
-  `viaduct init --relay-host 193.200.238.186 --relay-ip 193.200.238.186 --relay-addr 193.200.238.186:48450 --relay-listen 0.0.0.0:48450`.
-- Verified from the PC: `openssl s_client` to `193.200.238.186:48450` with
-  the client cert returned `CONNECTION ESTABLISHED`, TLSv1.3, peer
-  `O=Viaduct, CN=193.200.238.186`, `Verification: OK`.
-- Verified end to end through the remote relay: a temporary agent and client
-  on the PC paired via the relay
-  (`agent_connected: true, client_connected: true, paired: true,
-  session_active: true`) and a SOCKS5 fetch of `http://example.com/` returned
-  HTTP 200. Both were stopped after the test; the PC stays clean.
-- Verified recovery: `~/viaduct/start.sh` brought the tmux session back after
-  a stop and the relay logged `relay listening` again.
-- Limits: the relay is a single point of failure; shellter.me has no SLA, no
-  root, and a shared host. The site banner states "no tunnels / proxies / exit
-  nodes" — the relay is a traffic forwarder, so an admin could suspend the
-  account. The account is archived after 90 days without a login. The relay
-  dies with the host until cron/`start.sh` restarts it.
+1. Add `dashboard_listen: "0.0.0.0:48451"` and a random `dashboard_token` of at
+   least 24 characters to `secrets/hotspot-pki/relay.json`; save the token in
+   `secrets/hotspot-dashboard-token.txt` (do not print it).
+2. Make `client-hotspot.template.json` from `client.json`: set
+   `relay` to `__RELAY_HOST__:48450`, `server_name` to `viaduct.hotspot`,
+   `connect_policy` to `tunnel_fallback`, `system_env_proxy` to `true`.
+3. Build `android/arm64` and `windows/amd64` binaries; copy phone files to
+   `run/viaduct-phone/` and zip; copy PC files to `run/phone-test/`.
+4. Reinstall the phone package and restart the PC client. Rotating the PKI
+   requires restarting all three roles.
 
-## Deployment checklist (state)
+## History: retired shellter.me relay (2026-12-19 to 2026-12-20)
 
-Done on 2026-12-19 (shellter.me path; the Woiden/Hax steps below were not
-used):
+The earlier design ran the relay on a free shellter.me FreeBSD shared shell
+account (`193.200.238.186:48450`; dashboard on `:48451`). It had no root, no
+systemd, a tmux restart loop, a crontab keeper and a per-minute watchdog. The
+FreeBSD binary and scripts were deployed and tested, including a temporary
+phone agent. That account was suspended on 2026-12-20, and public checks from
+the owner PC now time out on ports 48450/48451 and SSH closes after auth.
 
-- [x] Account created, SSH key added, key login works
-  (`ssh hassan03@s.shellter.me -p 2222`). No root; FreeBSD 15.1 shared host.
-- [x] Port slot read from the login banner: `193.200.238.186` TCP
-  48450–48499; relay uses 48450.
-- [x] FreeBSD relay built: `dist/viaduct-freebsd-amd64`.
-- [x] Fresh PKI generated on the PC in `secrets/relay-pki`; `ca-key.pem`
-  kept on the PC only.
-- [x] Files copied to `~/viaduct`; relay started in tmux with a restart loop,
-  `start.sh` and crontab (`@reboot`, `*/5`).
-- [x] Verified: TLS 1.3 with client cert from the PC, and a temporary
-  agent+client pair through the relay with a SOCKS5 HTTP 200 fetch.
-- [x] Live details recorded in this file and `STATUS.md` (no keys or
-  passwords in the repo).
-
-Still to do:
-
-- [ ] Put a real campus agent on the new relay (use `agent.json` or enroll a
-  node). Until then, egress is unproven beyond the PC test.
-- [ ] Run the PC client with `client.json` only when needed. Do not enable
-  the Windows system proxy, TUN or autostart on the PC.
-- [ ] Delete the old temp files outside the repo: `%TEMP%\viaduct-oracle-key`
-  (`.pub`) and the old FreeBSD build in `/tmp`.
-- [ ] Confirm the host policy with `#shellter @ IRCnet`; if the relay is not
-  allowed, move to Woiden.id / Hax.co.id / a small paid VPS using the same
-  config shape (a `linux/amd64` build is enough there).
-- [ ] Keep the shellter.me account active (login at least once every 90 days).
-
-Original reference steps (generic VPS, kept for a future move):
-
-1. Create the VPS and open the relay TCP port (7443 or the host's port slot).
-2. SSH in. Confirm OS, architecture and init system. Use key login and turn
-   off password SSH where root is available.
-3. Build the relay: `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o viaduct-linux-amd64 ./cmd/viaduct`.
-4. Generate fresh PKI on the PC with `viaduct init` (`--relay-host`,
-   `--relay-ip`, `--relay-addr`). Keep `ca-key.pem` off the host.
-5. Install binary, `relay.json`, `ca.pem`, `relay.pem`, `relay-key.pem`.
-   Start under systemd, or tmux + restart loop when there is no root.
-6. Verify TCP/TLS from the PC, relay `/status`, and an agent–client pair.
-7. Enable `/status` checks and record the result here.
-
-## Fallbacks
-
-- If the user has no Telegram account, Woiden and Hax are both unavailable;
-  an email-only instant host has not been found yet.
-- If Woiden is full or unavailable, use Hax with the IPv4→IPv6 gateway above.
-- If free hosting fails long-term, the same `relay.json` works on any small
-  VPS with a public IPv4. The repo's zrok private shares remain a fallback
-  only if the relay host can run the zrok client and accept a local TCP dial.
-
-## Open application work (unchanged, see [STATUS.md](../STATUS.md))
-
-- Privileged Windows TUN run and browser WebRTC validation.
-- Remote 2–5 km node / WAN-loss drill.
-- Real phone Termux install with a fresh wizard link.
-- Uninterrupted 24-hour soak on the real path.
-- Real Raspberry Pi and campus Wi-Fi validation (needs ICT permission).
+- Scripts remain in `deploy/shellter/` only as a reference; do not deploy
+  them again unless a new host explicitly permits a TCP relay.
+- The old dashboard URL is offline and must not be referenced as live.
+- `docs/relay-hosting.md` no longer claims an always-on public dashboard; the
+  active dashboard is the phone-hosted one at `<hotspot-gateway>:48451`.
+- Old local files on the owner PC are in `run/phone-test-shellter-backup/`
+  (gitignored) and `secrets/relay-pki/` (gitignored).

@@ -5,10 +5,13 @@ internet traffic through a device sitting on a campus network — joined by
 friends with one click, and validated without owning a single piece of
 hardware.**
 
-Current deployment (2026-12-19): the relay runs on a free shellter.me
-FreeBSD account at `193.200.238.186:48450`; the PC runs only the client when
-the tunnel is needed. Details: [`docs/relay-hosting.md`](docs/relay-hosting.md)
-and [`STATUS.md`](STATUS.md).
+Current deployment (2026-12-21): the relay now runs on the phone itself and
+the phone hotspot is the real Wi-Fi link. The PC joins the Wi-Fi network
+`Viaduct`, starts the client automatically, and reaches the phone relay on
+the hotspot gateway. The old shellter.me relay account was suspended on
+2026-12-20; its public relay and dashboard are offline and are kept only as
+decommissioned history. Details:
+[`docs/relay-hosting.md`](docs/relay-hosting.md) and [`STATUS.md`](STATUS.md).
 
 Viaduct is a single-binary, zero-dependency tunneling system written in Go.
 It pairs one *client* (your laptop) with one *active egress node* (any device
@@ -125,18 +128,36 @@ README overclaims.
 - The wizard page detects the visitor's platform and shows exactly one
   primary action: Windows opens with an automatic installer download,
   Android shows one copy-paste Termux command, Linux/Mac one shell line.
-- Enrolled nodes dial a relay address they can reach: the relay's public
-  port (currently `193.200.238.186:48450`), a private zrok share in the
-  no-VPS topology, or a LAN candidate when both sides share a network.
-  Contributors need no accounts, no port forwarding and no configuration.
+- Enrolled nodes dial a relay address they can reach: the current
+  phone-hosted relay at the hotspot gateway (`<gateway>:48450`), a private
+  zrok share in the no-VPS topology, or a LAN candidate when both sides share
+  a network. Contributors need no accounts, no port forwarding and no
+  configuration.
 - The public queue view (`/q`) exposes node ids and states only — never
   tokens.
 
 **Operations**
 
-- Live dashboard: connection state, session state, byte counters,
-  reconnect attempts, the full node table with platform, addresses and queue
-  positions, and one-click switching.
+- **Relay dashboard** at `http://<hotspot-gateway>:48451/` on the phone
+  (bearer token required). It is served by the phone relay, not the PC, and
+  shows real server-measured byte flow (1-second samples, 90-second chart,
+  current and peak rates, totals), observed link-quality bars, phone/PC/relay
+  state, enrolled nodes, and agent telemetry. The bars combine connection
+  state, telemetry freshness, internet-probe results and browser round-trip
+  time; they are not cellular radio bars. See
+  [Relay dashboard (phone-hosted)](#relay-dashboard-phone-hosted).
+- **PC auto-connect:** `scripts/install-autoconnect.ps1` installs two
+  current-user scheduled tasks. One starts the client at logon and when
+  Windows reports a network connection. The other restarts the client only if
+  the system proxy still points at Viaduct while the client is dead. A clean
+  `-Stop` restores the proxy, so the watchdog stays quiet. Auto-start is
+  refused unless `connect_policy` is `tunnel_fallback`.
+- **Proxy drift repair:** while running, the client re-checks the Windows
+  system proxy and user proxy variables every 5 seconds and restores them if
+  another program changes them.
+- Local client dashboard (`http://127.0.0.1:8787`): connection state,
+  session state, byte counters, reconnect attempts, the full node table with
+  platform, addresses and queue positions, and one-click switching.
 - JSON status endpoints on every role for scripted monitoring.
 - Structured logging with in-memory ring buffers.
 
@@ -162,9 +183,11 @@ README overclaims.
   certificates, tokens and the E2E key locally, writes them with restrictive
   permissions, and they are excluded from version control. Enrollment tokens
   are bearer secrets — treat wizard links like passwords.
-- **Loopback defaults.** SOCKS5, the optional HTTP proxy and the dashboard
-  bind to `127.0.0.1` by default. Keep them there; they have no authentication
-  layer of their own.
+- **Loopback defaults.** SOCKS5, the optional HTTP proxy and the PC client
+dashboard bind to `127.0.0.1` by default. Keep them there; they have no
+  authentication layer of their own. The relay dashboard on the phone hotspot
+  (port 48451) is read-only, requires a bearer token, and uses plain HTTP on
+  the local hotspot, so it must not expose secrets or controls.
 
 Full protocol, threat discussion and failure-mode table:
 [`docs/architecture.md`](docs/architecture.md).
@@ -173,48 +196,196 @@ Full protocol, threat discussion and failure-mode table:
 
 ## Quick start
 
-### Current deployment: remote relay (shellter.me)
+### Current deployment: phone-hosted relay + Viaduct hotspot (2026-12-21)
 
-The relay now runs on an always-on public host, not on the PC. As of
-2026-12-19 it is a shellter.me FreeBSD shared shell account (`hassan03`):
+The shellter.me account was suspended on 2026-12-20, so its public relay and
+dashboard are offline. No third-party host is used now: the phone is the relay
+host, and the phone hotspot is the real Wi-Fi link.
 
-- Public endpoint: `193.200.238.186:48450` (TCP, from the account's IPv4 port
-  slot). Health/status stays on `127.0.0.1:8081` on the host.
-- Files on the host in `~/viaduct`: `viaduct-freebsd-amd64`, `relay.json`,
-  `ca.pem`, `relay.pem`, `relay-key.pem`, `start.sh`, `relay.log`.
-- No root and no systemd on that host: the relay runs in a detached `tmux`
-  session inside a restart loop. `start.sh` recreates the session; crontab
-  runs it at `@reboot` and every 5 minutes.
-- PKI was generated on the PC in `secrets/relay-pki` with
-  `viaduct init --relay-host 193.200.238.186 --relay-ip 193.200.238.186 \
-  --relay-addr 193.200.238.186:48450 --relay-listen 0.0.0.0:48450`.
-  `secrets/` holds private keys and is git-ignored. Keep `ca-key.pem` on the
-  PC only; never copy it to the host.
-- The PC runs only the client, when needed:
-  `dist\viaduct.exe client -config secrets\relay-pki\client.json` (SOCKS5
-  `127.0.0.1:1080`, dashboard `http://127.0.0.1:8787`). Do not enable the
-  Windows system proxy, TUN or autostart on the PC.
-- A device on the campus network must run the agent
-  (`secrets/relay-pki/agent.json` or an enrolled node) to supply the egress.
-  See [`docs/relay-hosting.md`](docs/relay-hosting.md) → "Live deployment"
-  and [`STATUS.md`](STATUS.md) → "What remains".
+```
+PC browser / CLI
+  │ Windows system proxy 127.0.0.1:11091  (SOCKS5 127.0.0.1:1080)
+  ▼
+Viaduct client on PC ══ Wi-Fi "Viaduct" (phone hotspot) ══▶ Phone relay :48450
+                                                              │ mTLS + E2E
+                                                              ▼
+                                                        Phone agent
+                                                              ▼
+                                                       phone internet
+```
 
-Host risks to know: shellter.me gives no SLA, no root and 150 MB of disk; the
-account is archived after 90 days without a login; and its banner states "no
-tunnels / proxies / exit nodes", so an admin can suspend the relay account.
-Build a `freebsd/amd64` binary with
-`GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o dist/viaduct-freebsd-amd64 ./cmd/viaduct`
-(or a `linux/amd64` binary for a normal VPS).
+- **Phone hotspot:** set the Android portable hotspot name to `Viaduct`,
+  security to `WPA2-Personal`, a password of 8-63 characters, and hotspot
+  timeout to never/off. Turn the hotspot on. A Termux script cannot turn on
+  Android hotspot without root; this is a phone setting.
+- **Phone relay and agent:** one Termux command installs both and starts a
+  supervisor. It restarts the relay or agent if either exits, takes a wake
+  lock, and adds a Termux:Boot hook so both start after a phone reboot.
+- **Listeners on the phone:** mTLS relay `0.0.0.0:48450`, token-protected
+  relay dashboard `0.0.0.0:48451`, health `127.0.0.1:8081`, agent stats
+  `127.0.0.1:8082` (local only).
+- **PC:** `scripts/install-viaduct-wifi.ps1` adds a Windows WLAN profile for
+  `Viaduct` (auto-connect, current user, no admin). `install-autoconnect.ps1`
+  installs the logon/network tasks. In `-Auto` mode `connect-pc.ps1` asks
+  Windows to join `Viaduct` when it is in range, reads the current hotspot
+  gateway IP, and rebuilds `client-tunnel.json` from
+  `client-hotspot.template.json`. The TLS name stays `viaduct.hotspot`, so a
+  changing Android hotspot subnet still works.
+- **Secrets:** PKI is generated locally in `secrets/hotspot-pki` (gitignored;
+  keep `ca-key.pem` off the phone). The phone package gets only relay/agent
+  configs and certs. The relay dashboard token is in
+  `secrets/hotspot-dashboard-token.txt` (gitignored, never print it).
+- **Package:** `run/viaduct-phone.zip` (and `run/viaduct-phone/`) is the phone
+  payload built from the current tree.
 
-### Local PC-only topology (zrok overlay, optional)
+Hard limits of this zero-cost design:
+
+- There is no free, no-card external host carrying traffic here. Free VPS
+  hosts either need a Telegram/account sign-up or give no SLA and can ban
+  tunnels. The phone is the host.
+- This is not enterprise-grade uptime: Android can stop background apps, the
+  battery drains, the hotspot can sleep, and the phone is a single point of
+  failure. Disable battery optimization for Termux and Termux:Boot, keep the
+  phone charging, and use a strong hotspot password.
+- The hotspot link uses the phone's internet (mobile data or shared Wi-Fi).
+  Viaduct cannot make that radio link faster than it is. Traffic is encrypted
+  and routed, but throughput stays bounded by the phone's connection.
+- The dashboard on port 48451 is plain HTTP on the local hotspot; the token
+  and status are not encrypted in transit. It is read-only and exposes no
+  keys or controls.
+
+The old shellter.me relay files in `deploy/shellter/` are kept only as a
+decommissioned reference; `docs/relay-hosting.md` records that history.
+
+#### Phone setup (Termux)
+
+Copy `run/viaduct-phone.zip` contents to `/sdcard/Download/viaduct-phone/` on
+the phone (for example over USB), then in Termux run:
+
+```sh
+bash /sdcard/Download/viaduct-phone/install-phone.sh
+```
+
+The installer copies the phone payload to `~/.viaduct`, starts the relay and
+agent supervisor, takes a wake lock, installs `viaduct-phone`, and writes the
+Termux:Boot hook. Reconnect later with `viaduct-phone` or
+`bash ~/.viaduct/phone-up.sh`; add `--restart` to replace a stuck process or
+`--status` to inspect. Keep mobile data (or shared Wi-Fi) and the hotspot on.
+Install Termux:Boot and open it once; disable battery optimization for Termux
+and Termux:Boot so Android does not stop them.
+
+#### PC setup (Windows)
+
+1. Add the `Viaduct` Wi-Fi profile once. It asks for the phone hotspot
+   password without echo and does not need admin:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-viaduct-wifi.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-viaduct-wifi.ps1 -Status
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-viaduct-wifi.ps1 -Remove
+   ```
+
+2. Install the auto-connect tasks if they are not installed yet:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autoconnect.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autoconnect.ps1 -Status
+   ```
+
+3. Start, check, or stop the client by hand:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1 -Status
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\connect-pc.ps1 -Stop
+   ```
+
+The production folder is `run/phone-test`: `viaduct-client.exe`,
+`client-hotspot.template.json`, `client-tunnel.json`, and the CA/client
+certs. The client uses `connect_policy=tunnel_fallback`, HTTP proxy
+`127.0.0.1:11091`, SOCKS5 `127.0.0.1:1080`, local dashboard
+`http://127.0.0.1:8787`. When the PC is on the `Viaduct` hotspot, the auto
+task writes the current gateway into `client-tunnel.json` and restarts the
+client if the gateway changed. While the client runs, Windows system proxy and
+user proxy variables point at the local proxy; browsers and proxy-aware apps
+use the tunnel when healthy, and direct fallback when the relay/phone is down.
+Every app still has normal hotspot internet because the PC is joined to real
+Wi-Fi. A clean `-Stop` restores the previous proxy settings; the watchdog
+restarts the client if the proxy is left pointing at Viaduct while the client
+is dead. `-Auto` and `-Watch` log to `run/phone-test/autoconnect.log` and
+refuse to start unless policy is `tunnel_fallback`.
+
+### Relay dashboard (phone-hosted)
+
+The upgraded dashboard is served by the relay on the phone. On the PC joined
+to the phone hotspot open `http://<hotspot-gateway>:48451/` (for example
+`http://192.168.43.1:48451/`; `phone-up.sh --status` prints the phone's
+addresses). It needs the token in `secrets/hotspot-dashboard-token.txt`.
+`GET /api/status` returns HTTP 401 without it; `/healthz` is open. The page is
+read-only and exposes no credentials or control actions.
+
+What it shows:
+
+- Real byte flow: `down_bps`/`up_bps`, peak rates, total forwarded frame bytes
+  and a 90-second chart from one-second server-side samples. Counters reset
+  when the relay process restarts.
+- Signal strength: five-bar observed link quality for the phone link, the PC
+  link and the browser-to-relay round trip. The phone/PC scores use
+  connection state, telemetry freshness, internet-probe result and session
+  state; the relay score uses measured browser round-trip time. These are not
+  cellular radio bars.
+- Relay, phone and PC status cards, enrolled node inventory, phone agent
+  telemetry (bytes, channels, uptime, heap, goroutines, egress probe), and
+  relay transport/sampling details.
+- Logout, automatic refresh every 2 seconds, stale-data warning, responsive
+  phone layout, and a strict Content-Security-Policy with no external assets.
+
+The listener is plain HTTP on the local hotspot, so the token and status are
+not encrypted in transit. The PC's own client dashboard stays at
+`http://127.0.0.1:8787` with no token.
+
+### Wi-Fi, speed and failure behavior: plain facts
+
+- **The PC joins a real Wi-Fi network.** The SSID is the phone hotspot
+  `Viaduct`. A remote relay cannot appear in a Wi-Fi list; a local access
+  point can. Android cannot be told to enable hotspot by Termux without root,
+  so turn it on in the phone settings. Windows can auto-join it once the WLAN
+  profile is installed.
+- **Every PC app has internet through the hotspot.** Apps that use the
+  Windows system proxy or the proxy environment variables also go through the
+  Viaduct tunnel. Apps that ignore proxies still use the hotspot directly.
+- **Speed is bounded by the phone's link.** Viaduct encrypts and routes; it
+  does not bond links or create capacity. One weak cellular link stays weak.
+  A wired or better Wi-Fi uplink on the phone, or a second independent link
+  with future bonding, is the only way to add speed. Earlier real phone
+  mobile-data tests through a remote relay measured about 398 KB/s download
+  and 303 KB/s upload; the phone-hosted path adds local Wi-Fi and phone CPU
+  overhead on top of that.
+- **What happens when the phone or relay goes offline:** the PC loses the
+  Viaduct tunnel if the phone hotspot is gone, and Windows can join another
+  known Wi-Fi. The client is restarted by the logon/network tasks and uses
+  direct fallback through the local proxy. If the PC is still on the phone
+  hotspot and the relay process dies, the hotspot itself still provides
+  internet, so the PC stays online through direct fallback and returns to the
+  tunnel when the relay/agent restart. If the phone has no internet at all,
+  no software can provide internet; the PC must use another network.
+- **Recommended future features (not yet claimed working):** full-device TUN
+  mode so apps that ignore proxies use Viaduct; multi-node bonding across
+  independent links for real aggregated speed; optional compression for slow
+  browsing (see `viaduct-squeeze`); automatic link-quality steering; and a
+  phone-side toggle service (root/Shizuku) to start the hotspot from Termux.
+
+### Local PC-only topology (legacy, not current production)
 
 Previously the whole stack ran on the Windows PC through zrok; that setup was
-removed from the PC on 2026-12-19. The script still exists for a no-VPS local
-topology. One command brings up the relay, a zrok public share serving the
-wizard over the internet, the reserved zrok private share that nodes dial
-account-free, your client with SOCKS5 + HTTP proxy + dashboard, and your first
-minted wizard links. On Windows the HTTP proxy is also installed as the
-per-user system proxy automatically. It is idempotent and safe to re-run.
+removed from the PC on 2026-12-19. The `production-up.ps1` script is kept for
+a no-VPS local topology on a PC with zrok. It is not used by the current
+phone-hosted relay + hotspot deployment. One command
+brings up the relay, a zrok public share serving the wizard over the internet,
+the reserved zrok private share that nodes dial account-free, your client with
+SOCKS5 + HTTP proxy + local dashboard, and your first minted wizard links. On
+Windows the HTTP proxy is also installed as the per-user system proxy
+automatically. It is idempotent and safe to re-run.
 
 ```powershell
 git clone https://github.com/hassan200503/viaduct.git
@@ -229,16 +400,11 @@ You get:
 | SOCKS5 proxy | `127.0.0.1:11090` |
 | HTTP proxy | `127.0.0.1:11091` |
 | Windows system proxy | set automatically while the client runs |
-| Dashboard | `http://127.0.0.1:18799` |
+| Local legacy dashboard | `http://127.0.0.1:18799` |
 | Wizard + public queue | printed by the script (a `*.shares.zrok.io` HTTPS URL) |
 
-![Viaduct operator dashboard — live connection state, session, throughput, SOCKS5 endpoint and the egress-node queue with one-click switching](docs/screenshots/dashboard.png)
-
-The operator dashboard at a glance: mTLS relay link, campus agent pairing and
-the end-to-end AES-256-GCM session all live; SOCKS5 endpoint with copy button;
-the egress-node queue showing every enrolled node's state, host and last-seen
-time; one-click **Switch node**; and the current wizard address ready to copy
-and send to a friend.
+For the current phone-hosted relay dashboard, use
+`http://<hotspot-gateway>:48451/` (see [Relay dashboard (phone-hosted)](#relay-dashboard-phone-hosted)).
 
 Point any browser or application at the SOCKS5 listener ("SOCKS5 with remote
 DNS", e.g. `curl --socks5-hostname 127.0.0.1:11090`), and send the wizard URL
@@ -280,8 +446,10 @@ an agent built with the UDP data plane, and `wintun.dll` next to the binary.
 ```
 
 The launcher requests elevation itself if needed. Edit the config's `proxy`
-field to match the client's `socks_listen` (production uses
-`127.0.0.1:11090`). The config installs `198.18.0.1/15` on a Wintun adapter
+field to match the client's `socks_listen` (the legacy `production-up.ps1`
+topology uses `127.0.0.1:11090`; the current remote-relay client uses
+`127.0.0.1:1080`). TUN mode is optional and is not used by the current
+production PC link. The config installs `198.18.0.1/15` on a Wintun adapter
 named `Viaduct`. Stop with **Ctrl+C**; the split routes and adapter DNS are
 removed on exit. If the process is killed, the routes are marked
 `store=active` and disappear on reboot; the next run deletes them before
@@ -465,7 +633,7 @@ deploy/                systemd units, Termux support, Docker test topologies
 scripts/               build, production-up/autostart, virtual-hardware, soak,
                        run-tun, fetch-wintun, node/zrok builds, drill helpers
 docs/                  architecture, research decisions, virtual-hardware design,
-                       relay-hosting (live deployment) and plan-b notes
+                       relay-hosting (phone hotspot design, retired hosts) and plan-b notes
 ```
 
 ---
@@ -491,12 +659,15 @@ docs/                  architecture, research decisions, virtual-hardware design
   when the PC's WAN is down and an enrolled node is on the same network. A PC
   with no network path at all cannot be kept online; the LAN candidates make
   the same-LAN case work (relay bound to the LAN, firewall port 7443 open).
-- **Throughput follows the path.** The zrok overlay adds a round trip between
-  relay and node and measured far below direct in production (1 MB: ~0.25 Mbps
-  tunnel vs ~5 Mbps direct). The current shellter.me relay path has not been
-  throughput-tested with a real campus agent yet. Direct fallback and LAN
-  candidates avoid extra hops when available, but Viaduct is not a bandwidth
-  accelerator.
+- **Throughput follows the path, and physics wins.** Earlier real phone mobile
+  data through a remote relay measured about 398 KB/s download and 303 KB/s
+  upload. The current phone-hosted path adds local Wi-Fi and phone CPU work,
+  so its rate is no higher and may be lower. Viaduct multiplexes streams over
+  one phone link; it cannot add capacity that the phone's radio link does not
+  have. The old zrok overlay measured far below direct (1 MB: ~0.25 Mbps vs
+  ~5 Mbps direct) and remains only a legacy local option. Direct fallback and
+  LAN candidates avoid extra hops when available, but Viaduct is not a
+  bandwidth accelerator.
 - **Single user, single relay, one active node.** The standby pool exists for
   availability, not for bandwidth aggregation.
 - **Streams are not resumed** across a relay/agent restart: the tunnel
@@ -508,24 +679,26 @@ docs/                  architecture, research decisions, virtual-hardware design
 - **The relay sees metadata** (timing, sizes, channel counts) and can deny
   service. It cannot decrypt payloads. There is no traffic obfuscation or DPI
   evasion — this is a personal tunnel, not a censorship-resistance tool.
-- **Dashboard, SOCKS5 and the HTTP proxy are loopback-only** by design. Do
-  not expose them.
-- **The relay needs an always-on host and is a single point of failure.** The
-  current relay runs on a free shared FreeBSD shell account (shellter.me,
-  `193.200.238.186:48450`): no root, no systemd (tmux restart loop plus a
-  crontab keeper), 150 MB of disk, no SLA, and the account is archived after
-  90 days without a login. The site banner says "no tunnels / proxies / exit
-  nodes", so an admin can suspend the account. If the relay host is down, the
-  tunnel is down ([`docs/relay-hosting.md`](docs/relay-hosting.md)).
-- **Physical claims are bounded.** Real campus Wi-Fi behaviour, a physical
-  Raspberry Pi and real VPS throughput are validated by emulation or still
-  pending; the 24-hour soak on the production path is incomplete; and the
-  Windows TUN/UDP path is not yet validated end to end. The remote relay is
-  verified from the PC (TLS handshake and a temporary PC agent–client pair
-  with a SOCKS5 HTTP 200 fetch), but traffic through a real campus agent on
-  that relay is still to be proven. [`STATUS.md`](STATUS.md) says exactly
-  which is which. Emulation proves the software path, not radio physics or
-  thermal survival.
+- **PC client listeners are loopback-only.** SOCKS5, the HTTP proxy and the
+  PC client dashboard bind to `127.0.0.1`; do not expose them. The relay
+  dashboard on port 48451 listens on the phone hotspot, is read-only and
+  protected by a bearer token; it uses plain HTTP and is not a control
+  surface.
+- **The relay runs on the phone and is a single point of failure.** It needs
+  the phone to stay awake, Termux to keep running, and the hotspot to stay on.
+  Android can stop background apps or sleep the hotspot; battery, heat and OS
+  policy can end the relay. No free, no-card external host carries traffic in
+  this design; the old shellter.me account was suspended on 2026-12-20. If
+  the phone relay is down, the tunnel is down, but the PC keeps internet
+  through direct fallback or another Wi-Fi network
+  ([`docs/relay-hosting.md`](docs/relay-hosting.md)).
+- **Physical claims are bounded.** The local hotspot relay path was tested end
+  to end on one PC with the same configs and certificates, but the real phone
+  hotspot, Android background survival, a real campus Wi-Fi node, a 2–5 km
+  WAN-loss drill, a physical Raspberry Pi, an uninterrupted 24-hour soak and
+  Windows TUN/UDP end to end remain unproven. [`STATUS.md`](STATUS.md) says
+  exactly which is which. Emulation and local tests prove the software path,
+  not radio physics or thermal survival.
 
 ---
 

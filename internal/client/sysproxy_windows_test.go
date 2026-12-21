@@ -148,6 +148,40 @@ func TestEnableSystemProxyBacksUpAndRestores(t *testing.T) {
 	}
 }
 
+func TestReconcileSystemProxyRestoresExternalChange(t *testing.T) {
+	fake := newFakeSysProxyStore()
+	useFakeSysProxyStore(t, fake)
+	fake.writeDWORD(internetSettingsKey, "ProxyEnable", 0)
+	if err := enableSystemProxy("127.0.0.1:11091"); err != nil {
+		t.Fatal(err)
+	}
+	notifies := fake.notifies
+
+	changed, err := reconcileSystemProxy("127.0.0.1:11091")
+	if err != nil || changed {
+		t.Fatalf("reconcile with correct settings = %v %v, want false nil", changed, err)
+	}
+	if fake.notifies != notifies {
+		t.Fatal("reconcile notified when nothing changed")
+	}
+
+	// Simulate the user or another program turning the system proxy off.
+	fake.writeDWORD(internetSettingsKey, "ProxyEnable", 0)
+	changed, err = reconcileSystemProxy("127.0.0.1:11091")
+	if err != nil || !changed {
+		t.Fatalf("reconcile after external disable = %v %v, want true nil", changed, err)
+	}
+	requireDWORDValue(t, fake, internetSettingsKey, "ProxyEnable", 1)
+	requireStringValue(t, fake, internetSettingsKey, "ProxyServer", "127.0.0.1:11091")
+	// The original user settings must still be preserved for clean restore.
+	requireDWORDValue(t, fake, proxyBackupKey, "Pending", 1)
+	requireDWORDValue(t, fake, proxyBackupKey, "ProxyEnable", 0)
+	if restored, err := restoreSystemProxy(); err != nil || !restored {
+		t.Fatalf("restore = %v %v, want true nil", restored, err)
+	}
+	requireDWORDValue(t, fake, internetSettingsKey, "ProxyEnable", 0)
+}
+
 func TestEnableSystemProxyNoPreviousSettings(t *testing.T) {
 	fake := newFakeSysProxyStore()
 	useFakeSysProxyStore(t, fake)
@@ -167,6 +201,26 @@ func TestEnableSystemProxyNoPreviousSettings(t *testing.T) {
 		if v, present, _ := fake.readString(internetSettingsKey, name); present {
 			t.Errorf("string setting %s left behind: %q", name, v)
 		}
+	}
+}
+
+func TestEnableSystemProxyDoesNotPreserveItsOwnStaleProxy(t *testing.T) {
+	fake := newFakeSysProxyStore()
+	useFakeSysProxyStore(t, fake)
+	// Simulate a dead previous client or a manually enabled Viaduct proxy
+	// with no backup marker. A clean stop must disable the proxy, not
+	// restore this dead endpoint.
+	fake.writeDWORD(internetSettingsKey, "ProxyEnable", 1)
+	fake.writeString(internetSettingsKey, "ProxyServer", "127.0.0.1:11091")
+	if err := enableSystemProxy("127.0.0.1:11091"); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := restoreSystemProxy(); err != nil || !restored {
+		t.Fatalf("restoreSystemProxy = %v %v, want true nil", restored, err)
+	}
+	requireDWORDValue(t, fake, internetSettingsKey, "ProxyEnable", 0)
+	if v, present, err := fake.readString(internetSettingsKey, "ProxyServer"); err != nil || present {
+		t.Fatalf("ProxyServer after restore = %q present=%v err=%v, want absent", v, present, err)
 	}
 }
 

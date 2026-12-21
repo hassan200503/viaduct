@@ -51,6 +51,11 @@ type Client struct {
 	reconnects           atomic.Int64
 	fallbackConns        atomic.Int64
 	fallbackActive       atomic.Int64
+	tunnelDownUntil      atomic.Int64
+
+	pathMu     sync.Mutex
+	activePath string
+	pathReason string
 
 	lastErrMu sync.Mutex
 	lastErr   string
@@ -58,8 +63,9 @@ type Client struct {
 	tunMu  sync.Mutex
 	tunnel *tunnel
 
-	relayMu     sync.Mutex
-	relayStatus *status.RelayStatus
+	relayMu       sync.Mutex
+	relayStatus   *status.RelayStatus
+	relayStatusAt time.Time
 
 	// Dashboard event-stream fan-out: each /api/events subscriber registers a
 	// buffered channel and state changes wake every subscriber at once.
@@ -223,6 +229,18 @@ func (c *Client) Run(ctx context.Context) error {
 			c.log.Info("restored stale environment proxy settings")
 		}
 	}
+	if c.cfg.SystemProxy || c.cfg.SystemEnvProxy {
+		// Keep the proxy settings truthful if another program or the user
+		// turns them off while this client is running. This defer is
+		// registered after the restore defers, so it runs first and the
+		// watcher cannot re-enable a proxy during shutdown.
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			c.watchProxyState(ctx)
+		}()
+		defer func() { <-watchDone }()
+	}
 	go c.sampleLoop(ctx)
 	go func() {
 		<-ctx.Done()
@@ -383,6 +401,7 @@ func (c *Client) setRelayStatus(st *status.RelayStatus) {
 	c.relayMu.Lock()
 	prev := c.relayStatus
 	c.relayStatus = copyStatus
+	c.relayStatusAt = time.Now()
 	c.relayMu.Unlock()
 	c.notifyDash()
 	if copyStatus == nil {
@@ -399,9 +418,14 @@ func (c *Client) setRelayStatus(st *status.RelayStatus) {
 }
 
 func (c *Client) relaySnapshot() *status.RelayStatus {
+	st, _ := c.relaySnapshotAt()
+	return st
+}
+
+func (c *Client) relaySnapshotAt() (*status.RelayStatus, time.Time) {
 	c.relayMu.Lock()
 	defer c.relayMu.Unlock()
-	return c.relayStatus
+	return c.relayStatus, c.relayStatusAt
 }
 
 func (c *Client) historySnapshot() []Sample {
