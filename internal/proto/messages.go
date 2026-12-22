@@ -62,9 +62,12 @@ type AuthErr struct {
 }
 
 // PeerReady tells both peers that pairing is active. Session setup is initiated
-// by the client with SessionInit.
+// by the client with SessionInit. NodeID names the active agent node so the
+// client can derive that node's end-to-end key; empty for legacy relays and
+// anonymous agents.
 type PeerReady struct {
-	Role string `json:"role"`
+	Role   string `json:"role"`
+	NodeID string `json:"node_id,omitempty"`
 }
 
 // PeerLost tells a peer that the opposite role disconnected.
@@ -80,6 +83,10 @@ type SessionInit struct {
 	// FlowControl advertises per-channel credit flow control for this
 	// session. Older peers ignore the field and never acknowledge it.
 	FlowControl bool `json:"flow_control,omitempty"`
+	// KeyID requests the per-node end-to-end key for the named node. Older
+	// agents ignore it and use the shared key; new agents require it to
+	// match their configured key_id.
+	KeyID string `json:"key_id,omitempty"`
 }
 
 // SessionAck is sent by the agent once a SESSION_INIT has installed the new
@@ -91,6 +98,9 @@ type SessionAck struct {
 	// FlowControl is true only when the agent also supports credit flow
 	// control and the client offered it in SessionInit.
 	FlowControl bool `json:"flow_control,omitempty"`
+	// KeyID echoes the per-node key the agent accepted. Empty means the
+	// agent uses the shared base key (legacy build).
+	KeyID string `json:"key_id,omitempty"`
 }
 
 // WindowUpdate returns per-channel send credit (in DATA frames) to the peer.

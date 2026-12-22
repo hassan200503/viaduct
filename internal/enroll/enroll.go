@@ -17,8 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/audit"
 	"github.com/hassan200503/viaduct/internal/auth"
 	"github.com/hassan200503/viaduct/internal/certgen"
+	"github.com/hassan200503/viaduct/internal/secure"
 )
 
 // RetryWindow is how long a used token keeps returning the SAME node config.
@@ -92,7 +94,9 @@ type NodeConfig struct {
 	Key             string   `json:"key"`
 	Token           string   `json:"token"`
 	E2EKey          string   `json:"e2e_key"`
-	Heartbeat       int      `json:"heartbeat_seconds,omitempty"`
+	// KeyID marks a node that received its own derived end-to-end key.
+	KeyID     string `json:"key_id,omitempty"`
+	Heartbeat int    `json:"heartbeat_seconds,omitempty"`
 }
 
 type store struct {
@@ -125,6 +129,8 @@ type EnrollOptions struct {
 	E2EKey     string
 	StateFile  string
 	MaxNodes   int
+	// Audit is the optional security audit logger. Nil discards events.
+	Audit *audit.Logger
 	// RelayCandidates are operator-supplied alternates for enrolled nodes;
 	// private LAN addresses of the relay host are appended automatically.
 	RelayCandidates []string
@@ -197,6 +203,12 @@ func (s *Service) Valid(token string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Service) logAudit(ev audit.Event) {
+	if s.cfg.Audit != nil {
+		s.cfg.Audit.Log(ev)
+	}
 }
 
 func (s *Service) save() error {
@@ -272,6 +284,10 @@ func (s *Service) mint(n, maxUses int) ([]string, error) {
 	for _, t := range s.state.Tokens[len(s.state.Tokens)-n:] {
 		out = append(out, t.Token)
 	}
+	s.logAudit(audit.Event{
+		Event: "enroll.minted", Outcome: "success",
+		Detail: fmt.Sprintf("count=%d shared=%t max_uses=%d", n, maxUses > 0, maxUses),
+	})
 	return out, nil
 }
 
@@ -305,9 +321,20 @@ func (s *Service) Revoke(idOrToken string) (bool, error) {
 		}
 	}
 	if !found {
+		s.logAudit(audit.Event{Event: "enroll.revoked", Outcome: "denied", Detail: "no matching token or node"})
 		return false, nil
 	}
-	return true, s.save()
+	if err := s.save(); err != nil {
+		return false, err
+	}
+	ev := audit.Event{Event: "enroll.revoked", Outcome: "success"}
+	if strings.HasPrefix(idOrToken, "node-") {
+		ev.Node = idOrToken
+	} else {
+		ev.Detail = "wizard token"
+	}
+	s.logAudit(ev)
+	return true, nil
 }
 
 // Entry describes one token for listing.
@@ -366,7 +393,27 @@ func (s *Service) ZrokInfo() (share, dial, ztoken string) {
 // Single-use tokens bind one node with an idempotent retry window (see
 // RetryWindow); shared multi-use tokens mint a fresh node per call until
 // their uses run out.
-func (s *Service) Enroll(token string) (*NodeConfig, error) {
+func (s *Service) Enroll(token string) (cfg *NodeConfig, err error) {
+	defer func() {
+		if err != nil {
+			detail := "enrollment denied"
+			switch {
+			case errors.Is(err, ErrUnknownToken):
+				detail = "unknown or revoked token"
+			case errors.Is(err, ErrTokenUsed):
+				detail = "token already used"
+			case errors.Is(err, ErrExhausted):
+				detail = "link exhausted"
+			case errors.Is(err, ErrTooManyNodes):
+				detail = "node limit reached"
+			}
+			s.logAudit(audit.Event{Event: "enroll.denied", Outcome: "denied", Detail: detail})
+			return
+		}
+		if cfg != nil {
+			s.logAudit(audit.Event{Event: "enroll.node_enrolled", Outcome: "success", Node: cfg.NodeID})
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reloadIfNeeded()
@@ -536,6 +583,14 @@ func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("enroll: leaf cert: %w", err)
 	}
+	master, err := auth.DecodeEnvelope(s.cfg.E2EKey, 32)
+	if err != nil {
+		return nil, fmt.Errorf("enroll: master e2e key: %w", err)
+	}
+	nodeKey, err := secure.DeriveNodeKey(master, node.ID)
+	if err != nil {
+		return nil, fmt.Errorf("enroll: node e2e key: %w", err)
+	}
 	return &NodeConfig{
 		NodeID:          node.ID,
 		Relay:           s.cfg.RelayAddr,
@@ -547,7 +602,8 @@ func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
 		Cert:            string(leaf.CertPEM),
 		Key:             string(leaf.KeyPEM),
 		Token:           node.Token,
-		E2EKey:          s.cfg.E2EKey,
+		E2EKey:          auth.Encode(nodeKey),
+		KeyID:           node.ID,
 		Heartbeat:       s.cfg.Heartbeat,
 	}, nil
 }

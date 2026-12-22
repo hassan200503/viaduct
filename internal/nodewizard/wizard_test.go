@@ -450,7 +450,7 @@ func newEnrollService(t *testing.T) *enroll.Service {
 		ServerName: "viaduct-relay",
 		CACertPath: caCert,
 		CAKeyPath:  caKey,
-		E2EKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		E2EKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		StateFile:  filepath.Join(dir, "tokens.json"),
 		MaxNodes:   4,
 	})

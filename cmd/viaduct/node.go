@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/hassan200503/viaduct/internal/audit"
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/enroll"
 )
@@ -28,6 +29,7 @@ type nodePayload struct {
 	Key             string   `json:"key"`
 	Token           string   `json:"token"`
 	E2EKey          string   `json:"e2e_key"`
+	KeyID           string   `json:"key_id,omitempty"`
 }
 
 func runNodeInit(args []string) int {
@@ -114,12 +116,13 @@ func runNodeInit(args []string) int {
   "tls": {"ca": %q, "cert": %q, "key": %q},
   "token": %q,
   "e2e_key": %q,
+  "key_id": %q,
   "relay_candidates": %s,
   "stats_listen": %q,
   "ping_url": %q,
   "log_level": "info"
 }`,
-		agentRelay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey,
+		agentRelay, np.ServerName, np.NodeID, caAbs, certAbs, keyAbs, np.Token, np.E2EKey, np.KeyID,
 		candidates, *stats, np.PingURL)
 	agentPath := filepath.Join(*dir, "agent.json")
 	if err := writeSecret(agentPath, []byte(agentJSON)); err != nil {
@@ -178,7 +181,17 @@ func runEnroll(args []string) int {
 		fmt.Fprintln(os.Stderr, "viaduct enroll: relay.json has no enroll section")
 		return 1
 	}
+	var auditLog *audit.Logger
+	if cfg.AuditLog != "" {
+		auditLog, err = audit.Open(cfg.AuditLog)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "viaduct enroll: %v\n", err)
+			return 1
+		}
+		defer auditLog.Close()
+	}
 	svc, err := enroll.New(enroll.EnrollOptions{
+		Audit:      auditLog,
 		BaseURL:    cfg.Enroll.BaseURL,
 		RelayAddr:  cfg.Enroll.RelayAddr,
 		ServerName: cfg.Enroll.ServerName,

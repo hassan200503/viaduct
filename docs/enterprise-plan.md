@@ -1,8 +1,11 @@
 # Viaduct Enterprise Plan (Final)
 
 Date: 2026-12-22
-Status: Approved direction; Phase 0 and the first Phase 1 slice are in this
-branch. Nothing in this document is a certification claim.
+Status: Approved direction. Phase 0, per-node E2E key derivation, enrollment
+and admin audit events, HTTP listener hardening and optional dashboard TLS are
+implemented. Remaining Phase 1 items: signer separation, short-lived node
+certificates, key rotation, and removal of the plain-HTTP default. Nothing in
+this document is a certification claim.
 
 ## 1. Honest baseline
 
@@ -135,10 +138,15 @@ Planned technical changes:
 - Exit criteria: docs match code; `go test ./...` passes; CI includes
   `govulncheck` and CodeQL; no unverified enterprise claims remain.
 
-### Phase 1: Security foundations (started; complete next)
+### Phase 1: Security foundations (in progress)
 
-- Per-device and per-session E2E keys with key IDs and rotation overlap.
-- Move CA signing off the relay host; short-lived node certificates.
+- Per-device E2E keys with key IDs: done (ADR 0004). Per-session keys and
+  rotation overlap: open.
+- Enrollment mint/use/revoke and admin actions are audited; audit events for
+  node connect/queue already exist.
+- HTTP listeners have header limits, method guards and security headers;
+  dashboard TLS is opt-in. Plain-HTTP default removal: open.
+- Move CA signing off the relay host; short-lived node certificates: open.
 - Remove all plain-HTTP control surfaces by default (dashboard TLS or
   loopback-only), and remove the third-party geolocation code or keep it
   strictly opt-in behind HTTPS.

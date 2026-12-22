@@ -43,6 +43,12 @@ type RelayConfig struct {
 	// DashboardToken is the bearer token browsers enter once on the relay
 	// dashboard. Never log or commit it.
 	DashboardToken string `json:"dashboard_token,omitempty"`
+	// DashboardTLSCert and DashboardTLSKey enable HTTPS on the dashboard
+	// listener. Set both or neither; relative paths resolve against the
+	// config file directory. Without them the dashboard serves plain HTTP
+	// and must stay on a trusted local network.
+	DashboardTLSCert string `json:"dashboard_tls_cert,omitempty"`
+	DashboardTLSKey  string `json:"dashboard_tls_key,omitempty"`
 	// AuditLog is an optional path for the append-only JSON Lines security
 	// audit log. Relative paths resolve against the config file directory.
 	// When empty, auditing is off.
@@ -121,6 +127,9 @@ type AgentConfig struct {
 	StatsListen string   `json:"stats_listen"`
 	DNSServer   string   `json:"dns_server,omitempty"`
 	NodeID      string   `json:"node_id,omitempty"`
+	// KeyID marks an enrolled node that holds its own derived end-to-end
+	// key instead of the shared group key. It must equal NodeID when set.
+	KeyID string `json:"key_id,omitempty"`
 	// PingURL is the public wizard base URL. When the agent cannot reach the
 	// relay through the data path, it reports that here so the dashboard can
 	// distinguish a dark device from one that is trying and failing. Empty
@@ -397,6 +406,29 @@ func LoadRelay(path string) (*RelayConfig, error) {
 	if c.AuthFailureWindowSeconds < 0 {
 		return nil, errors.New("config: auth_failure_window_seconds must be >= 0")
 	}
+	if (c.DashboardTLSCert == "") != (c.DashboardTLSKey == "") {
+		return nil, errors.New("config: dashboard_tls_cert and dashboard_tls_key must be set together")
+	}
+	if c.DashboardTLSCert != "" && c.DashboardListen == "" {
+		return nil, errors.New("config: dashboard TLS requires dashboard_listen")
+	}
+	if c.DashboardTLSCert != "" {
+		for name, p := range map[string]string{"dashboard_tls_cert": c.DashboardTLSCert, "dashboard_tls_key": c.DashboardTLSKey} {
+			resolved := filepath.Clean(p)
+			if !filepath.IsAbs(resolved) {
+				resolved = filepath.Join(filepath.Dir(path), resolved)
+			}
+			if _, err := os.Stat(resolved); err != nil {
+				return nil, fmt.Errorf("config: %s: %w", name, err)
+			}
+			switch name {
+			case "dashboard_tls_cert":
+				c.DashboardTLSCert = resolved
+			case "dashboard_tls_key":
+				c.DashboardTLSKey = resolved
+			}
+		}
+	}
 	if c.AuditLog != "" {
 		p := filepath.Clean(c.AuditLog)
 		if !filepath.IsAbs(p) {
@@ -578,6 +610,14 @@ func LoadAgent(path string) (*AgentConfig, error) {
 	}
 	if _, err := auth.DecodeEnvelope(c.E2EKey, secure.KeyLen); err != nil {
 		return nil, fmt.Errorf("config: e2e_key: %w", err)
+	}
+	if c.KeyID != "" {
+		if len(c.KeyID) > 128 || strings.ContainsAny(c.KeyID, " \t\r\n") {
+			return nil, errors.New("config: key_id is malformed")
+		}
+		if c.NodeID != "" && c.KeyID != c.NodeID {
+			return nil, errors.New("config: key_id must equal node_id")
+		}
 	}
 	if c.StatsListen == "" {
 		c.StatsListen = "127.0.0.1:8082"

@@ -58,14 +58,15 @@ type tunnel struct {
 	conn   linkConn
 	hb     time.Duration
 
-	writeMu     sync.Mutex
-	flow        atomic.Bool
-	session     atomic.Pointer[secure.Session]
-	pending     *secure.Session
-	pendingID   string
-	ackGen      uint64
-	negotiating bool
-	closed      atomic.Bool
+	writeMu      sync.Mutex
+	flow         atomic.Bool
+	session      atomic.Pointer[secure.Session]
+	pending      *secure.Session
+	pendingID    string
+	pendingKeyID string
+	ackGen       uint64
+	negotiating  bool
+	closed       atomic.Bool
 
 	chMu     sync.Mutex
 	channels map[uint32]*channel
@@ -278,38 +279,69 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 	if f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxControlLen {
 		return errors.New("client: invalid PEER_READY")
 	}
+	var ready proto.PeerReady
+	if len(f.Payload) > 0 {
+		if err := proto.Unmarshal(f.Payload, &ready); err != nil {
+			return fmt.Errorf("client: invalid PEER_READY: %w", err)
+		}
+	}
+	// A named active node gets its own derived key. Legacy relays send an
+	// empty node ID, so the shared base key stays in use for old deployments.
+	keyID := ready.NodeID
+	key := t.c.e2eKey
+	if keyID != "" {
+		derived, err := secure.DeriveNodeKey(t.c.e2eKey, keyID)
+		if err != nil {
+			return err
+		}
+		key = derived
+	}
 	t.c.sessionActive.Store(false)
 	t.flow.Store(false)
 	t.c.notifyDash()
-	t.writeMu.Lock()
-	t.negotiating = true
-	t.writeMu.Unlock()
 	t.failAll(errors.New("pairing reset"))
 
-	id, err := secure.NewSessionID()
-	if err != nil {
-		return err
-	}
-	sess, err := secure.NewSession(t.c.e2eKey, id, "client")
-	if err != nil {
-		return err
-	}
-	sid := auth.Encode(id)
 	t.writeMu.Lock()
-	t.pending = sess
-	t.pendingID = sid
-	t.ackGen++
-	gen := t.ackGen
-	init := proto.SessionInit{Version: int(proto.Version), SessionID: sid, FlowControl: true}
-	err = t.conn.Send(proto.Frame{
-		Version: proto.Version, Type: proto.TSessionInit, Payload: proto.Marshal(init),
-	})
+	t.negotiating = true
+	gen, err := t.startSessionLocked(keyID, key)
 	t.writeMu.Unlock()
 	if err != nil {
-		return fmt.Errorf("client: send SESSION_INIT: %w", err)
+		return err
 	}
 	t.c.events.Add("info", "Pairing detected; negotiating end-to-end session")
 	t.c.log.Info("pairing detected; negotiating end-to-end session")
+	t.armAckTimeout(gen)
+	return nil
+}
+
+// startSessionLocked builds a pending session and sends SESSION_INIT. The
+// caller holds t.writeMu.
+func (t *tunnel) startSessionLocked(keyID string, key []byte) (uint64, error) {
+	id, err := secure.NewSessionID()
+	if err != nil {
+		return 0, err
+	}
+	sess, err := secure.NewSession(key, id, "client")
+	if err != nil {
+		return 0, err
+	}
+	sid := auth.Encode(id)
+	t.pending = sess
+	t.pendingID = sid
+	t.pendingKeyID = keyID
+	t.ackGen++
+	gen := t.ackGen
+	init := proto.SessionInit{Version: int(proto.Version), SessionID: sid, FlowControl: true, KeyID: keyID}
+	if err := t.conn.Send(proto.Frame{
+		Version: proto.Version, Type: proto.TSessionInit, Payload: proto.Marshal(init),
+	}); err != nil {
+		return 0, fmt.Errorf("client: send SESSION_INIT: %w", err)
+	}
+	return gen, nil
+}
+
+// armAckTimeout stops the tunnel if the matching SESSION_ACK does not arrive.
+func (t *tunnel) armAckTimeout(gen uint64) {
 	time.AfterFunc(ackTimeout, func() {
 		t.writeMu.Lock()
 		still := t.negotiating && t.ackGen == gen
@@ -319,7 +351,6 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 			t.stop()
 		}
 	})
-	return nil
 }
 
 func (t *tunnel) onSessionAck(f proto.Frame) error {
@@ -338,9 +369,26 @@ func (t *tunnel) onSessionAck(f proto.Frame) error {
 		t.writeMu.Unlock()
 		return errors.New("client: unexpected SESSION_ACK")
 	}
+	if ack.KeyID != t.pendingKeyID {
+		// A legacy agent ignores key IDs and keeps the shared base key.
+		// Retry once with the base key so mixed versions still connect.
+		if t.pendingKeyID != "" && ack.KeyID == "" {
+			t.c.log.Warn("agent does not support per-node keys; retrying with shared key")
+			gen, err := t.startSessionLocked("", t.c.e2eKey)
+			t.writeMu.Unlock()
+			if err != nil {
+				return err
+			}
+			t.armAckTimeout(gen)
+			return nil
+		}
+		t.writeMu.Unlock()
+		return errors.New("client: session ack key id mismatch")
+	}
 	t.session.Store(t.pending)
 	t.pending = nil
 	t.pendingID = ""
+	t.pendingKeyID = ""
 	t.negotiating = false
 	flowOn := ack.FlowControl
 	t.writeMu.Unlock()
@@ -361,6 +409,7 @@ func (t *tunnel) onPeerLost(f proto.Frame) error {
 	t.negotiating = false
 	t.pending = nil
 	t.pendingID = ""
+	t.pendingKeyID = ""
 	t.session.Store(nil)
 	t.writeMu.Unlock()
 	t.c.sessionActive.Store(false)

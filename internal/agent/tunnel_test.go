@@ -289,3 +289,38 @@ func TestTunnelSlowTargetDoesNotStallReader(t *testing.T) {
 		t.Fatal("no PONG after slow target write")
 	}
 }
+
+func TestTunnelSessionInitRequiresNodeKeyID(t *testing.T) {
+	tt, a, fl := testTunnel(t)
+	a.e2eKey = bytes.Repeat([]byte{0x77}, secure.KeyLen)
+	a.keyID = "node-2"
+	init, sid := sessionInitFrame(t)
+	if err := tt.handle(init); err == nil {
+		t.Fatal("SESSION_INIT without a key id was accepted")
+	}
+	if a.sessionActive.Load() {
+		t.Fatal("session activated after a key id mismatch")
+	}
+	f := proto.Frame{
+		Version: proto.Version,
+		Type:    proto.TSessionInit,
+		Payload: proto.Marshal(proto.SessionInit{Version: int(proto.Version), SessionID: sid, KeyID: "node-2"}),
+	}
+	if err := tt.handle(f); err != nil {
+		t.Fatalf("SESSION_INIT with key id: %v", err)
+	}
+	if !a.sessionActive.Load() {
+		t.Fatal("session not active after matching key id")
+	}
+	frames := fl.snapshot()
+	if len(frames) != 1 || frames[0].Type != proto.TSessionAck {
+		t.Fatalf("ack frames = %d", len(frames))
+	}
+	var ack proto.SessionAck
+	if err := proto.Unmarshal(frames[0].Payload, &ack); err != nil {
+		t.Fatal(err)
+	}
+	if ack.KeyID != "node-2" {
+		t.Fatalf("ack key id = %q, want node-2", ack.KeyID)
+	}
+}

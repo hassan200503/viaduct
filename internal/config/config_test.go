@@ -83,6 +83,44 @@ func TestLoadRelay(t *testing.T) {
 	}
 }
 
+func TestRelayDashboardTLSValidation(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"dash.pem", "dash-key.pem"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := func(extra string) string {
+		return `{"role":"relay","listen":"0.0.0.0:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"agent_token":"` + testToken(1) + `","client_token":"` + testToken(2) + `"` + extra + `}`
+	}
+	dash := `,"dashboard_listen":"0.0.0.0:48451","dashboard_token":"abcdefghijklmnopqrstuvwxyz123456"`
+	path := writeConfig(t, dir, "tls.json", base(dash+`,"dashboard_tls_cert":"dash.pem","dashboard_tls_key":"dash-key.pem"`))
+	c, err := LoadRelay(path)
+	if err != nil {
+		t.Fatalf("valid dashboard TLS rejected: %v", err)
+	}
+	if !filepath.IsAbs(c.DashboardTLSCert) || !filepath.IsAbs(c.DashboardTLSKey) {
+		t.Fatalf("dashboard TLS paths not resolved: %q %q", c.DashboardTLSCert, c.DashboardTLSKey)
+	}
+	// Both fields are required together.
+	bad := writeConfig(t, dir, "one.json", base(dash+`,"dashboard_tls_cert":"dash.pem"`))
+	if _, err := LoadRelay(bad); err == nil || !strings.Contains(err.Error(), "together") {
+		t.Fatalf("missing key error = %v", err)
+	}
+	// A missing cert file fails at load time.
+	missing := writeConfig(t, dir, "missing.json", base(dash+`,"dashboard_tls_cert":"nope.pem","dashboard_tls_key":"dash-key.pem"`))
+	if _, err := LoadRelay(missing); err == nil || !strings.Contains(err.Error(), "dashboard_tls_cert") {
+		t.Fatalf("missing cert error = %v", err)
+	}
+	// TLS without a listener is a configuration error.
+	noListen := writeConfig(t, dir, "nolisten.json", base(`,"dashboard_tls_cert":"dash.pem","dashboard_tls_key":"dash-key.pem"`))
+	if _, err := LoadRelay(noListen); err == nil || !strings.Contains(err.Error(), "dashboard_listen") {
+		t.Fatalf("TLS without listener error = %v", err)
+	}
+}
+
 func TestLoadRelayDashboardValidation(t *testing.T) {
 	dir := t.TempDir()
 	base := func(extra string) string {

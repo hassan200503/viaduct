@@ -38,3 +38,34 @@ func mustHex(t *testing.T, s string) []byte {
 	}
 	return b
 }
+
+func TestDeriveNodeKeyIsolatesNodes(t *testing.T) {
+	master := bytes.Repeat([]byte{0x11}, KeyLen)
+	k1, err := DeriveNodeKey(master, "node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1Again, err := DeriveNodeKey(master, "node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := DeriveNodeKey(master, "node-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(k1) != KeyLen || !bytes.Equal(k1, k1Again) {
+		t.Fatal("per-node derivation is not stable")
+	}
+	if bytes.Equal(k1, master) || bytes.Equal(k2, master) {
+		t.Fatal("node key equals the master key")
+	}
+	if bytes.Equal(k1, k2) {
+		t.Fatal("two nodes derived the same key")
+	}
+	if _, err := DeriveNodeKey(master, ""); err == nil {
+		t.Fatal("empty node id accepted")
+	}
+	if _, err := DeriveNodeKey([]byte{1}, "node-1"); err == nil {
+		t.Fatal("short master key accepted")
+	}
+}

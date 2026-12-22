@@ -2,6 +2,26 @@
 
 Updated: 2026-12-22
 
+## State as of 2026-12-22: Phase 1 security slice
+
+- Per-node end-to-end keys (ADR 0004): the enrollment service derives each
+  node's `e2e_key` from the master key and issues `key_id`. The client derives
+  the active node's key from `PEER_READY.node_id`. Legacy agents and relays
+  keep the shared-key fallback. Tests cover key isolation, key-id mismatch and
+  the legacy fallback.
+- Enrollment audit: `enroll.minted`, `enroll.node_enrolled`, `enroll.denied`
+  and `enroll.revoked` are written to the audit log from both the relay and
+  the `viaduct enroll` CLI. Tests assert no wizard token appears in the log.
+- Listener hardening: 16 KiB header limit on health and dashboard servers,
+  GET/HEAD guards on `/healthz`, `/status`, `/wizard` and `/enroll`, and
+  conservative security headers on the health/wizard listener.
+- Optional dashboard TLS: `dashboard_tls_cert` and `dashboard_tls_key` serve
+  the dashboard over HTTPS with TLS 1.2 minimum and HSTS. Plain HTTP is still
+  the default.
+- Verified locally: full `go test ./... -count=1` passed. Live phone/PC
+  deployment was not changed; next deploy should upgrade the relay before
+  enrolling new nodes.
+
 ## State as of 2026-12-22: enterprise foundation
 
 - Added `internal/audit`: append-only JSON Lines audit log (0600, rotates at

@@ -1,15 +1,21 @@
 package enroll
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/audit"
 	"github.com/hassan200503/viaduct/internal/auth"
 	"github.com/hassan200503/viaduct/internal/certgen"
+	"github.com/hassan200503/viaduct/internal/secure"
 )
 
 func testService(t *testing.T) *Service {
@@ -33,7 +39,7 @@ func testService(t *testing.T) *Service {
 		ServerName: "viaduct-relay",
 		CACertPath: caCert,
 		CAKeyPath:  caKey,
-		E2EKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		E2EKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 		StateFile:  filepath.Join(dir, "tokens.json"),
 		MaxNodes:   3,
 	})
@@ -41,6 +47,64 @@ func testService(t *testing.T) *Service {
 		t.Fatalf("New: %v", err)
 	}
 	return svc
+}
+
+func TestEnrollAuditEvents(t *testing.T) {
+	svc := testService(t)
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	al, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	defer al.Close()
+	svc.cfg.Audit = al
+	tokens, err := svc.Mint(2)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	if _, err := svc.Enroll(tokens[0]); err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	if _, err := svc.Enroll("not-a-real-token"); !errors.Is(err, ErrUnknownToken) {
+		t.Fatalf("unknown token error = %v", err)
+	}
+	if ok, err := svc.Revoke("node-1"); err != nil || !ok {
+		t.Fatalf("Revoke = %v, %v", ok, err)
+	}
+	_ = al.Close()
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	for _, tok := range tokens {
+		if strings.Contains(string(raw), tok) {
+			t.Fatal("audit log leaked a wizard token")
+		}
+	}
+	var events []audit.Event
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		var ev audit.Event
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			t.Fatalf("bad audit line %q: %v", sc.Text(), err)
+		}
+		events = append(events, ev)
+	}
+	if len(events) != 4 {
+		t.Fatalf("got %d audit events, want 4: %+v", len(events), events)
+	}
+	want := []struct{ event, outcome, node string }{
+		{"enroll.minted", "success", ""},
+		{"enroll.node_enrolled", "success", "node-1"},
+		{"enroll.denied", "denied", ""},
+		{"enroll.revoked", "success", "node-1"},
+	}
+	for i, w := range want {
+		ev := events[i]
+		if ev.Event != w.event || ev.Outcome != w.outcome || ev.Node != w.node {
+			t.Fatalf("event %d = %+v, want %+v", i, ev, w)
+		}
+	}
 }
 
 func TestMintAndEnroll(t *testing.T) {
@@ -174,7 +238,7 @@ func TestPersistenceAcrossReload(t *testing.T) {
 	opts := EnrollOptions{
 		BaseURL: "https://wiz.example.test", RelayAddr: "r:1", ServerName: "sn",
 		CACertPath: caCert, CAKeyPath: caKey,
-		E2EKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", StateFile: state,
+		E2EKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", StateFile: state,
 	}
 	svc1, err := New(opts)
 	if err != nil {
@@ -352,6 +416,45 @@ func TestLiveReloadAfterExternalRevoke(t *testing.T) {
 	for _, e := range svcA.List() {
 		if e.NodeID == cfg.NodeID {
 			t.Fatalf("service A still serves revoked %s after external write", cfg.NodeID)
+		}
+	}
+}
+
+func TestEnrolledNodesGetDerivedKeys(t *testing.T) {
+	svc := testService(t)
+	tokens, err := svc.Mint(2)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	master, err := auth.DecodeEnvelope(svc.cfg.E2EKey, 32)
+	if err != nil {
+		t.Fatalf("decode master: %v", err)
+	}
+	c1, err := svc.Enroll(tokens[0])
+	if err != nil {
+		t.Fatalf("Enroll 1: %v", err)
+	}
+	c2, err := svc.Enroll(tokens[1])
+	if err != nil {
+		t.Fatalf("Enroll 2: %v", err)
+	}
+	if c1.KeyID != c1.NodeID || c2.KeyID != c2.NodeID {
+		t.Fatalf("key ids = %q / %q, want node ids", c1.KeyID, c2.KeyID)
+	}
+	if c1.E2EKey == c2.E2EKey || c1.E2EKey == svc.cfg.E2EKey || c2.E2EKey == svc.cfg.E2EKey {
+		t.Fatal("enrolled nodes must not share or receive the master key")
+	}
+	for _, c := range []*NodeConfig{c1, c2} {
+		got, err := auth.DecodeEnvelope(c.E2EKey, 32)
+		if err != nil {
+			t.Fatalf("decode node key %s: %v", c.NodeID, err)
+		}
+		want, err := secure.DeriveNodeKey(master, c.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("node %s key is not the expected derived key", c.NodeID)
 		}
 	}
 }

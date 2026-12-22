@@ -270,6 +270,7 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 			E2EKey:          cfg.Enroll.E2EKey,
 			StateFile:       cfg.Enroll.StateFile,
 			MaxNodes:        cfg.Enroll.MaxNodes,
+			Audit:           s.audit,
 			Heartbeat:       heartbeat,
 			ZrokShare:       cfg.Enroll.ZrokShare,
 			ZrokDial:        cfg.Enroll.ZrokDial,
@@ -303,9 +304,22 @@ func (s *Server) Run(ctx context.Context) error {
 			healthLn.Close()
 			return fmt.Errorf("relay: dashboard listen %s: %w", s.cfg.DashboardListen, err)
 		}
+		if s.cfg.DashboardTLSCert != "" {
+			cert, err := tls.LoadX509KeyPair(s.cfg.DashboardTLSCert, s.cfg.DashboardTLSKey)
+			if err != nil {
+				dashLn.Close()
+				healthLn.Close()
+				return fmt.Errorf("relay: dashboard TLS: %w", err)
+			}
+			dashLn = tls.NewListener(dashLn, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			})
+		}
 	}
 	healthSrv := &http.Server{
 		Handler:           s.healthHandler(),
+		MaxHeaderBytes:    16 << 10,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		// No WriteTimeout: the health listener also serves the node wizard's
@@ -325,6 +339,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if dashLn != nil {
 		dashSrv = &http.Server{
 			Handler:           s.dashboardHandler(),
+			MaxHeaderBytes:    16 << 10,
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       10 * time.Second,
 			WriteTimeout:      10 * time.Second,
@@ -862,11 +877,15 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		s.paired = true
 		s.mu.Unlock()
 		s.log.Info("pairing established", "agent", s.agentRemote(), "client", s.clientRemote())
-		if err := p.sendJSON(proto.TPeerReady, proto.PeerReady{Role: other.role}); err != nil {
+		activeNode := p.nodeID
+		if p.role != "agent" {
+			activeNode = other.nodeID
+		}
+		if err := p.sendJSON(proto.TPeerReady, proto.PeerReady{Role: other.role, NodeID: activeNode}); err != nil {
 			p.close()
 			return nil, err
 		}
-		if err := other.sendJSON(proto.TPeerReady, proto.PeerReady{Role: p.role}); err != nil {
+		if err := other.sendJSON(proto.TPeerReady, proto.PeerReady{Role: p.role, NodeID: activeNode}); err != nil {
 			other.close()
 		}
 	}
@@ -1063,10 +1082,10 @@ func (s *Server) repairPairing() {
 		return
 	}
 	s.log.Info("pairing established", "agent", agent.remote, "client", client.remote)
-	if err := client.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "agent"}); err != nil {
+	if err := client.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "agent", NodeID: agent.nodeID}); err != nil {
 		client.close()
 	}
-	if err := agent.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "client"}); err != nil {
+	if err := agent.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "client", NodeID: agent.nodeID}); err != nil {
 		agent.close()
 	}
 }
@@ -1581,12 +1600,22 @@ func (s *Server) enrolledNodes() []enroll.Entry {
 func (s *Server) healthHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		if err := json.NewEncoder(w).Encode(s.snapshot()); err != nil {
@@ -1598,7 +1627,20 @@ func (s *Server) healthHandler() http.Handler {
 		// and the live queue. Served on the public HTTPS front-end (zrok).
 		nodewizard.Handler(mux, s.enroll, s.cfg.Enroll.BinDir, s.nodeStateFunc(), s.recordNodePing)
 	}
-	return mux
+	return healthSecurityHeaders(mux)
+}
+
+// healthSecurityHeaders adds conservative browser headers to the health and
+// wizard listener without a restrictive CSP, because the wizard pages use
+// inline styles and scripts.
+func healthSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // wizardBase returns the configured public Node Wizard base URL for the

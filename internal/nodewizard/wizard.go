@@ -83,12 +83,22 @@ func Handler(mux *http.ServeMux, svc *enroll.Service, binDir string, state State
 		diagPath = filepath.Join(filepath.Dir(binDir), "install-diag.log")
 	}
 	mux.HandleFunc("/wizard", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		t := r.URL.Query().Get("t")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write([]byte(wizardPage(svc, t, state, r.UserAgent(), requestBase(r))))
 	})
 	mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		t := r.URL.Query().Get("t")
 		cfg, err := svc.Enroll(t)
 		if err != nil {
@@ -838,11 +848,11 @@ if [ "$HAVE_ID" = 0 ]; then
   printf '%b' "$(jget "$ENROLL_SRC" key)" > agent-key.pem
   NID=$(jget "$ENROLL_SRC" node_id); SNAME=$(jget "$ENROLL_SRC" server_name)
   TOK=$(jget "$ENROLL_SRC" token);    E2E=$(jget "$ENROLL_SRC" e2e_key)
-  CANDJSON=$(jlist "$ENROLL_SRC" relay_candidates)
+  KID=$(jget "$ENROLL_SRC" key_id);   CANDJSON=$(jlist "$ENROLL_SRC" relay_candidates)
 else
   NID=$(jget agent.json node_id); SNAME=$(jget agent.json server_name)
   TOK=$(jget agent.json token);    E2E=$(jget agent.json e2e_key)
-  CANDJSON=$(jlist agent.json relay_candidates)
+  KID=$(jget agent.json key_id);   CANDJSON=$(jlist agent.json relay_candidates)
 fi
 [ -n "$CANDJSON" ] || CANDJSON="[]"
 PURL="$BASE"
@@ -873,6 +883,7 @@ cat > agent.json <<EOJ
   "tls": {"ca": "ca.pem", "cert": "agent.pem", "key": "agent-key.pem"},
   "token": "$TOK",
   "e2e_key": "$E2E",
+  "key_id": "$KID",
   "relay_candidates": $CANDJSON,
   "stats_listen": "127.0.0.1:18082",
   "ping_url": "$PURL",

@@ -43,10 +43,13 @@ Do not open a public issue for a security problem.
 
 ## Security properties we do not claim yet
 
-- Per-device or per-session end-to-end keys derived from independent device
-  keys (current build uses one shared `e2e_key` per enrollment group).
+- Automatic key rotation or per-session keys from independent device key
+  pairs. Enrolled nodes now receive a per-node derived `e2e_key`; legacy nodes
+  keep the shared-key fallback until re-enrolled.
 - User identity, SSO/OIDC, MFA, RBAC or per-user policy.
-- Encrypted dashboard transport or authenticated admin write actions.
+- Authenticated admin write actions, OIDC/RBAC policy, or signer separation.
+  Dashboard TLS is optional through `dashboard_tls_cert` / `dashboard_tls_key`;
+  plain HTTP is still the default.
 - Automatic certificate or key rotation.
 - High availability, multi-relay failover or backup/restore tooling.
 - Traffic analysis resistance.

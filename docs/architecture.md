@@ -98,10 +98,14 @@ by `viaduct init` and never committed.
 
 ### 2.4 End-to-end session and channels
 
-After both peers are authenticated the Relay sends `PEER_READY` to each. The
-Client generates a random 16-byte session ID and sends `SESSION_INIT` (plaintext
-metadata; the Relay may see the random ID but cannot use it without the key).
-Both endpoints derive:
+After both peers are authenticated the Relay sends `PEER_READY` to each,
+including the active `node_id`. Enrolled nodes hold their own key derived from
+the client's master key (`HKDF-SHA256(master, salt="viaduct-node-key-v1",
+info="viaduct-node-v1 <node-id>")`) and the client derives the same key for
+the active node. Legacy nodes and relays use the shared key. The Client
+generates a random 16-byte session ID and sends `SESSION_INIT` (plaintext
+metadata with `key_id`; the Relay may see the random ID but cannot use it
+without the key). Both endpoints derive:
 
 ```
 key_c2a = HKDF-SHA256(ikm = e2e_key, salt = session_id, info = "viaduct-e2e-v1 c2a", 32)
@@ -116,8 +120,11 @@ sequence number; duplicates, reordering or gaps close the session. New session
 IDs on every pairing prevent nonce reuse across reconnects.
 
 The Agent installs the session when it receives `SESSION_INIT` and replies with
-`SESSION_ACK` carrying the same session ID. The Client keeps its previous
-session until that ACK arrives, then switches atomically. This ordering prevents
+`SESSION_ACK` carrying the same session ID and its `key_id`. An agent with a
+configured `key_id` rejects a missing or different one. If a legacy agent
+returns an ACK without a `key_id`, the client retries once with the shared base
+key so mixed versions still connect. The Client keeps its previous session
+until that ACK arrives, then switches atomically. This ordering prevents
 frames already in flight from the previous pairing from being decrypted with the
 new key. The Relay forwards the ACK without interpreting it.
 

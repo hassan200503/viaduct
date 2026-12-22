@@ -206,13 +206,18 @@ README overclaims.
   certificates, tokens and the E2E key locally, writes them with restrictive
   permissions, and they are excluded from version control. Enrollment tokens
   are bearer secrets — treat wizard links like passwords. The current build
-  uses one shared `e2e_key` per enrollment group; per-device keys are the next
-  security phase (see [`docs/enterprise-plan.md`](docs/enterprise-plan.md)).
+  derives a separate `e2e_key` for each enrolled node from the client's
+  master key, so a node holds only its own key. Nodes enrolled before this
+  change keep the legacy shared-key fallback until they are re-enrolled. Key
+  rotation, identity and policy are still roadmap items (see
+  [`docs/enterprise-plan.md`](docs/enterprise-plan.md)).
 - **Loopback defaults.** SOCKS5, the optional HTTP proxy and the PC client
 dashboard bind to `127.0.0.1` by default. Keep them there; they have no
   authentication layer of their own. The relay dashboard on the phone hotspot
-  (port 48451) is read-only, requires a bearer token, and uses plain HTTP on
-  the local hotspot, so it must not expose secrets or controls.
+  (port 48451) is read-only and requires a bearer token. It uses plain HTTP by
+  default on the local hotspot, so it must not expose secrets or controls.
+  Set `dashboard_tls_cert` and `dashboard_tls_key` to serve it over HTTPS.
+  The optional `audit_log` path writes a JSON Lines security audit trail.
 
 Full protocol, threat discussion and failure-mode table:
 [`docs/architecture.md`](docs/architecture.md).

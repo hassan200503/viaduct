@@ -178,6 +178,29 @@ func TestGeoLookupIsOffByDefault(t *testing.T) {
 	}
 }
 
+func TestHealthListenerHardening(t *testing.T) {
+	s := &Server{
+		cfg: &config.RelayConfig{},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	h := s.healthHandler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz = %d, want 200", rec.Code)
+	}
+	for _, name := range []string{"X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy"} {
+		if rec.Header().Get(name) == "" {
+			t.Fatalf("missing header %s", name)
+		}
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/healthz", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /healthz = %d, want 405", rec.Code)
+	}
+}
+
 func TestDashboardAuditDoesNotLeakToken(t *testing.T) {
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	al, err := audit.Open(auditPath)

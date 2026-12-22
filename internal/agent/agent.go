@@ -44,7 +44,10 @@ type Agent struct {
 	tlsCfg *tls.Config
 	token  []byte
 	e2eKey []byte
-	start  time.Time
+	// keyID is set when this node holds its own derived end-to-end key.
+	// Empty keeps the legacy shared-key behavior.
+	keyID string
+	start time.Time
 
 	connected     atomic.Bool
 	sessionActive atomic.Bool
@@ -89,7 +92,7 @@ func New(cfg *config.AgentConfig, logger *slog.Logger) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Agent{cfg: cfg, log: logger, tlsCfg: tlsCfg, token: token, e2eKey: e2eKey, start: time.Now()}
+	a := &Agent{cfg: cfg, log: logger, tlsCfg: tlsCfg, token: token, e2eKey: e2eKey, keyID: cfg.KeyID, start: time.Now()}
 	a.egressState.Store(-1)
 	if cfg.EgressInterface != "" {
 		binder, err := netif.New(cfg.EgressInterface)

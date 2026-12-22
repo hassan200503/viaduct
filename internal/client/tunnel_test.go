@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"net"
 	"sync"
@@ -116,5 +117,112 @@ func TestTunnelSlowAppWriteDoesNotStallReader(t *testing.T) {
 	}
 	if !pong {
 		t.Fatal("no PONG after slow app write")
+	}
+}
+
+func TestTunnelSessionUsesPerNodeKey(t *testing.T) {
+	master := bytes.Repeat([]byte{0x42}, secure.KeyLen)
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnel})
+	c.e2eKey = master
+	fl := &fakeLink{}
+	tt := newTunnel(context.Background(), c, fl, 20*time.Second)
+	t.Cleanup(tt.stop)
+
+	ready := proto.Frame{Version: proto.Version, Type: proto.TPeerReady, Payload: proto.Marshal(proto.PeerReady{Role: "agent", NodeID: "node-2"})}
+	if err := tt.handle(ready); err != nil {
+		t.Fatalf("PEER_READY: %v", err)
+	}
+	frames := fl.snapshot()
+	if len(frames) != 1 || frames[0].Type != proto.TSessionInit {
+		t.Fatalf("expected one SESSION_INIT, got %d frames", len(frames))
+	}
+	var init proto.SessionInit
+	if err := proto.Unmarshal(frames[0].Payload, &init); err != nil {
+		t.Fatal(err)
+	}
+	if init.KeyID != "node-2" {
+		t.Fatalf("SESSION_INIT key id = %q, want node-2", init.KeyID)
+	}
+	ack := proto.Frame{Version: proto.Version, Type: proto.TSessionAck, Payload: proto.Marshal(proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID, KeyID: "node-2"})}
+	if err := tt.handle(ack); err != nil {
+		t.Fatalf("SESSION_ACK: %v", err)
+	}
+	if !c.sessionActive.Load() {
+		t.Fatal("session not active after ack")
+	}
+	nodeKey, err := secure.DeriveNodeKey(master, "node-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := base64.RawURLEncoding.DecodeString(init.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSess, err := secure.NewSession(nodeKey, id, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := agentSess.SealFrame(proto.TData, 5, []byte("per-node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.session.Load().OpenFrame(frame); err != nil {
+		t.Fatalf("session does not use the derived node key: %v", err)
+	}
+}
+
+func TestTunnelFallsBackToSharedKeyForLegacyAgent(t *testing.T) {
+	master := bytes.Repeat([]byte{0x42}, secure.KeyLen)
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnel})
+	c.e2eKey = master
+	fl := &fakeLink{}
+	tt := newTunnel(context.Background(), c, fl, 20*time.Second)
+	t.Cleanup(tt.stop)
+
+	ready := proto.Frame{Version: proto.Version, Type: proto.TPeerReady, Payload: proto.Marshal(proto.PeerReady{Role: "agent", NodeID: "node-2"})}
+	if err := tt.handle(ready); err != nil {
+		t.Fatalf("PEER_READY: %v", err)
+	}
+	frames := fl.snapshot()
+	var first proto.SessionInit
+	if err := proto.Unmarshal(frames[0].Payload, &first); err != nil {
+		t.Fatal(err)
+	}
+	legacyAck := proto.Frame{Version: proto.Version, Type: proto.TSessionAck, Payload: proto.Marshal(proto.SessionAck{Version: int(proto.Version), SessionID: first.SessionID})}
+	if err := tt.handle(legacyAck); err != nil {
+		t.Fatalf("legacy SESSION_ACK: %v", err)
+	}
+	frames = fl.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("sent %d frames after legacy ack, want 2 (retry)", len(frames))
+	}
+	var retry proto.SessionInit
+	if err := proto.Unmarshal(frames[1].Payload, &retry); err != nil {
+		t.Fatal(err)
+	}
+	if retry.KeyID != "" || retry.SessionID == first.SessionID {
+		t.Fatalf("retry init = %+v, want empty key id and fresh session id", retry)
+	}
+	ack := proto.Frame{Version: proto.Version, Type: proto.TSessionAck, Payload: proto.Marshal(proto.SessionAck{Version: int(proto.Version), SessionID: retry.SessionID})}
+	if err := tt.handle(ack); err != nil {
+		t.Fatalf("retry SESSION_ACK: %v", err)
+	}
+	if !c.sessionActive.Load() {
+		t.Fatal("session not active after fallback ack")
+	}
+	id, err := base64.RawURLEncoding.DecodeString(retry.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSess, err := secure.NewSession(master, id, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := agentSess.SealFrame(proto.TData, 5, []byte("legacy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.session.Load().OpenFrame(frame); err != nil {
+		t.Fatalf("fallback session does not use the shared key: %v", err)
 	}
 }

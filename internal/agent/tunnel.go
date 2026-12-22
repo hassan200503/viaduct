@@ -220,6 +220,9 @@ func (t *tunnel) onSessionInit(f proto.Frame) error {
 	if init.Version != int(proto.Version) {
 		return fmt.Errorf("agent: session version %d", init.Version)
 	}
+	if t.a.keyID != "" && init.KeyID != t.a.keyID {
+		return fmt.Errorf("agent: session key id %q does not match node key id %q", init.KeyID, t.a.keyID)
+	}
 	id, err := base64.RawURLEncoding.DecodeString(init.SessionID)
 	if err != nil || len(id) != secure.SessionIDLen {
 		return errors.New("agent: malformed session id")
@@ -233,7 +236,7 @@ func (t *tunnel) onSessionInit(f proto.Frame) error {
 	t.flow.Store(flowOn)
 	t.writeMu.Lock()
 	t.session.Store(sess)
-	ack := proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID, FlowControl: flowOn}
+	ack := proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID, FlowControl: flowOn, KeyID: t.a.keyID}
 	err = t.writeJSONLocked(proto.TSessionAck, ack)
 	t.writeMu.Unlock()
 	if err != nil {
