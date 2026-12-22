@@ -43,4 +43,5 @@ new nodes.
   nodes (unchanged trust level).
 - Nodes enrolled before this change keep working through the legacy fallback.
   They can be upgraded by enrolling again or by rotating their key.
-- Key rotation and short-lived node credentials are not included yet.
+- Automated per-node key rotation with overlap is added in ADR 0006.
+- Short-lived node certificates are added in ADR 0005.

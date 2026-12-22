@@ -165,6 +165,7 @@ func runEnroll(args []string) int {
 	uses := fs.Int("uses", 25, "devices per shared link (with -shared)")
 	list := fs.Bool("list", false, "list tokens and nodes")
 	revoke := fs.String("revoke", "", "revoke a token or node id")
+	rotate := fs.String("rotate-node", "", "advance a node's end-to-end key epoch (old epoch stays accepted until the next rotation)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -234,6 +235,15 @@ func runEnroll(args []string) int {
 			return 1
 		}
 		fmt.Println("revoked:", *revoke)
+		return 0
+	case *rotate != "":
+		keyID, err := svc.RotateNode(*rotate)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "viaduct enroll: %v\n", err)
+			return 1
+		}
+		fmt.Printf("rotated %s: current key id %s (previous epoch accepted until the next rotation)\n", *rotate, keyID)
+		fmt.Println("The agent picks up the new key on its next /node-key poll (within 5 minutes) and reconnects.")
 		return 0
 	default:
 		var tokens []string

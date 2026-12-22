@@ -52,8 +52,8 @@ the real value in `RUNBOOK.md` rather than trusting this estimate.
 
 | Option | Benefits | Costs / risks |
 | --- | --- | --- |
-| Raw TLS sockets (mTLS) | Standard library, battle-tested, easy cert rotation, works through TCP-only campus networks, survives captive portals/NAT | Needs a framing layer; TLS itself is not a tunnel; metadata is visible at the relay unless an inner layer is added |
-| QUIC | Stream multiplexing, 0-RTT, better loss recovery | UDP is frequently blocked or throttled on campus Wi-Fi; adds a large third-party dependency; harder to debug |
+| Raw TLS sockets (mTLS) | Standard library, battle-tested, easy cert rotation, works through TCP-only restrictive networks, survives captive portals/NAT | Needs a framing layer; TLS itself is not a tunnel; metadata is visible at the relay unless an inner layer is added |
+| QUIC | Stream multiplexing, 0-RTT, better loss recovery | UDP is frequently blocked or throttled on restrictive networks; adds a large third-party dependency; harder to debug |
 | WireGuard as a library | Excellent performance, small protocol | VPN semantics (IP layer), kernel/userspace complexity, not designed for application-level single-user pairing; owner explicitly wants a self-built tool |
 
 **Decision: TLS 1.3 (minimum 1.2) with mutual TLS for node authentication,
@@ -70,7 +70,7 @@ Why not "just WireGuard/Tailscale": those are general-purpose VPNs. They would
 solve the network problem but not provide the requested single-agent pairing,
 role authentication, application-level channel isolation, in-process dashboard,
 or a codebase the owner can audit and own. WireGuard's IP-level semantics also
-make the traffic more visibly VPN-like to a campus network. This project is
+make the traffic more visibly VPN-like to a restrictive network. This project is
 deliberately an application tunnel, not a VPN replacement.
 
 ## 4. Testing and validation tooling
@@ -82,7 +82,7 @@ deliberately an application tunnel, not a VPN replacement.
 - **`tc netem`** inside the containers to add 20–80 ms latency, jitter and
   0.5–2 % packet loss on the agent/client links. Containers need
   `CAP_NET_ADMIN`; the harness records baseline vs impaired throughput.
-- **`iperf3`** in the real-world runbook to characterize the campus uplink
+- **`iperf3`** in the real-world runbook to characterize the real network uplink
   between the Pi and the VPS. iperf3 is not used inside the simulated tunnel;
   the runbook explains how to run it directly and how to compare.
 - **GitHub Actions** for lint, unit, native integration, Docker integration,

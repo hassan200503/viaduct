@@ -38,3 +38,6 @@ Thumbs.db
 
 # wrangler local dev state (never commit)
 /viaduct-squeeze/worker/.wrangler/
+
+# Test coverage output
+coverage

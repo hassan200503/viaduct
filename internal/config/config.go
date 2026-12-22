@@ -51,8 +51,8 @@ type RelayConfig struct {
 	DashboardTLSCert string `json:"dashboard_tls_cert,omitempty"`
 	DashboardTLSKey  string `json:"dashboard_tls_key,omitempty"`
 	// DashboardAllowPlainHTTP permits the dashboard to serve plain HTTP on a
-	// non-loopback address. This is an explicit risk acceptance for trusted
-	// LANs and hotspots; prefer dashboard TLS for anything else.
+	// non-loopback address. This is an explicit risk acceptance for a trusted
+	// local network; prefer dashboard TLS for anything else.
 	DashboardAllowPlainHTTP bool `json:"dashboard_allow_plain_http,omitempty"`
 	// AuditLog is an optional path for the append-only JSON Lines security
 	// audit log. Relative paths resolve against the config file directory.
@@ -136,7 +136,8 @@ type AgentConfig struct {
 	DNSServer   string   `json:"dns_server,omitempty"`
 	NodeID      string   `json:"node_id,omitempty"`
 	// KeyID marks an enrolled node that holds its own derived end-to-end
-	// key instead of the shared group key. It must equal NodeID when set.
+	// key instead of the shared group key. It is the node id, optionally
+	// followed by @<epoch> after a key rotation (for example node-2@3).
 	KeyID string `json:"key_id,omitempty"`
 	// PingURL is the public wizard base URL. When the agent cannot reach the
 	// relay through the data path, it reports that here so the dashboard can
@@ -196,7 +197,7 @@ const (
 )
 
 // DefaultTunDNS is the resolver list installed on the TUN adapter. Public
-// resolvers are reachable from the active node; the hotspot's private
+// resolvers are reachable from the active node; a local network's private
 // resolver is not when the node is remote.
 var DefaultTunDNS = []string{"1.1.1.1", "8.8.8.8"}
 
@@ -631,11 +632,15 @@ func LoadAgent(path string) (*AgentConfig, error) {
 		return nil, fmt.Errorf("config: e2e_key: %w", err)
 	}
 	if c.KeyID != "" {
-		if len(c.KeyID) > 128 || strings.ContainsAny(c.KeyID, " \t\r\n") {
+		if len(c.KeyID) > 128 {
 			return nil, errors.New("config: key_id is malformed")
 		}
-		if c.NodeID != "" && c.KeyID != c.NodeID {
-			return nil, errors.New("config: key_id must equal node_id")
+		keyNode, _, err := secure.ParseNodeKeyID(c.KeyID)
+		if err != nil {
+			return nil, fmt.Errorf("config: key_id: %w", err)
+		}
+		if c.NodeID != "" && keyNode != c.NodeID {
+			return nil, errors.New("config: key_id must match node_id (optionally with @epoch)")
 		}
 	}
 	if c.StatsListen == "" {

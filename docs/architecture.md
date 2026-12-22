@@ -4,19 +4,19 @@
 
 ```mermaid
 flowchart LR
-    subgraph Home["Home network (~2 km)"]
-        B["Owner's browser<br/>apps → SOCKS5"]
+    subgraph ClientNet["Client network"]
+        B["Client apps<br/>apps → SOCKS5"]
         C["viaduct client<br/>SOCKS5 + dashboard + E2E"]
         B -->|SOCKS5 127.0.0.1:1080| C
         D["Dashboard<br/>127.0.0.1:8787"]
         C -->|serves| D
     end
 
-    subgraph VPS["Public VPS"]
+    subgraph RelayHost["Relay host"]
         R["viaduct relay<br/>mTLS listener + health"]
     end
 
-    subgraph Campus["University Wi-Fi"]
+    subgraph Egress["Egress network"]
         A["viaduct agent<br/>outbound TCP + E2E"]
         T["Internet targets<br/>TCP 80/443/…"]
         A -->|TCP| T
@@ -29,7 +29,7 @@ flowchart LR
 
 The Relay pairs exactly one Agent with exactly one Client. The Agent is the
 only node that opens connections to internet targets. The Client exposes a
-SOCKS5 proxy to the home device. The dashboard is served locally by the Client.
+SOCKS5 proxy to local apps. The dashboard is served locally by the Client.
 
 ## 2. Wire protocol (v1)
 
@@ -133,7 +133,7 @@ Channels:
 1. A SOCKS5 `CONNECT` at the Client allocates a channel and sends an encrypted
    `OPEN{network:"tcp", host, port}`.
 2. The Agent validates the request, dials the target with a 10 s timeout
-   (resolving names on the campus side) and replies `OPEN_OK` or `OPEN_ERR`.
+   (resolving names at the egress) and replies `OPEN_OK` or `OPEN_ERR`.
 3. Both directions exchange encrypted `DATA` frames (≤32 KiB plaintext).
 4. `CLOSE` means "the sender has finished writing". The receiver half-closes
    the corresponding TCP write side and continues reading until its own EOF,
@@ -172,7 +172,7 @@ the client keeps its least-privilege loopback posture:
    the physical default route without replacing it.
 2. The netstack dialer is split. Every captured UDP flow is carried by the
    client's SOCKS5 `UDP ASSOCIATE`; every captured TCP flow is dialed directly
-   on the physical adapter with `IP_UNICAST_IF`, so relay/zrok TCP never
+   on the physical adapter with `IP_UNICAST_IF`, so relay TCP never
    hairpins through the node.
 3. DNS is installed on the adapter (public resolvers) and therefore also
    travels the split path. IPv6 and link-local multicast are not captured in
@@ -214,11 +214,11 @@ end-to-end TUN validation still requires an elevated run.
   pairing; strict sequence numbers inside a session.
 - **Fail closed:** unknown protocol version/type, AEAD failure, sequence
   mismatch and TLS errors terminate the connection rather than downgrading.
-- **Trusted but honest Relay assumption:** the owner operates the Relay. It is
+- **Trusted but honest Relay assumption:** the operator runs the Relay. It is
   trusted for availability and metadata, not for plaintext. A compromised
   Relay can deny service, drop/reorder frames (which fails closed), or lie in
   `STATUS`; it cannot read or forge proxied payloads without the E2E key.
-- **Endpoint trust:** a compromised home laptop or Pi can read traffic at the
+- **Endpoint trust:** a compromised client or node host can read traffic at the
   endpoint. This system does not defend against a compromised endpoint.
 - **No traffic obfuscation:** TLS is visible as TLS. This is not a censorship
   circumvention or DPI-evasion product.
@@ -244,8 +244,10 @@ end-to-end TUN validation still requires an elevated run.
 - No resumable streams across reconnects; no transparent IP forwarding.
 - No web admin for the Relay; no remote dashboard exposure by default.
 - No Windows service installer in v1 (documented start/stop scripts instead).
-- No automatic certificate rotation; `viaduct init` regenerates/rotates.
-- No claim of legal permission for campus use; see the README legal note.
+- Node certificates renew automatically for enrolled nodes; certificates from
+  `viaduct init` must be rotated manually.
+- No claim of legal permission for any specific network; see the README
+  acceptable-use note.
 
 ## 6. Validation topology (virtual hardware)
 
@@ -266,8 +268,8 @@ flowchart LR
     C -. "AES-256-GCM end-to-end" .-> A
 ```
 
-- **Production vs test.** In production the Agent runs on a Raspberry Pi and
-  dials the public relay through the campus network. In the validation
+- **Production vs test.** In production the Agent runs on an egress host
+  and dials the relay over its network. In the validation
   topology every server-side role runs in one WSL VM, and the WAN emulator
   sits between Agent and Relay purely to impose impairment. The agent binary,
   its systemd unit and the wire protocol are identical in both.

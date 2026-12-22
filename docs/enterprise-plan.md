@@ -1,13 +1,13 @@
 # Viaduct Enterprise Plan (Final)
 
 Date: 2026-12-22
-Status: Approved direction. Phase 0 is done. Phase 1 is nearly complete:
-per-node E2E keys (ADR 0004), enrollment/renewal audit events, HTTP listener
-hardening, optional dashboard TLS, explicit plain-HTTP dashboard opt-in,
-separated offline-root/intermediate signer and short-lived renewable node
-certificates (ADR 0005) are implemented. Remaining Phase 1 item: automated E2E
-key rotation with overlap. Phase 2 identity and policy is next. Nothing in
-this document is a certification claim.
+Status: Approved direction. Phase 0 and Phase 1 are done: per-node E2E keys
+(ADR 0004), enrollment/renewal audit events, HTTP listener hardening, optional
+dashboard TLS, explicit plain-HTTP dashboard opt-in, separated
+offline-root/intermediate signer and short-lived renewable node certificates
+(ADR 0005), and automated per-node key rotation with one-epoch overlap
+(ADR 0006). Phase 2 identity and policy is next. Nothing in this document is a
+certification claim.
 
 ## 1. Honest baseline
 
@@ -19,9 +19,8 @@ What Viaduct has today:
 - One active egress node plus a FIFO standby queue with health-based
   automatic failover, per-node enrollment and revocation, and direct fallback
   so the client stays online when the tunnel is down.
-- A phone-hosted deployment: relay and agent in Termux, real Android hotspot,
-  PC client with auto-connect and proxy watchdog. It is a single point of
-  failure by design.
+- A reference deployment with one relay, one active node and a standby queue.
+  The relay host is a single point of failure by design.
 - Verification: unit and integration tests, race tests, fuzz targets, seeded
   fault schedules, Docker topologies, WSL virtual hardware and a soak script.
 
@@ -30,8 +29,9 @@ What it is not today:
 - It is not multi-user. There is one client role, one shared client token, and
   one shared `e2e_key` for all enrolled nodes.
 - It has no identity provider, SSO, MFA, RBAC or per-user policy.
-- The relay dashboard is read-only over plain HTTP on the hotspot with a
-  bearer token. The health listener exposes `/status` on loopback.
+- The relay dashboard is read-only with a bearer token. It requires TLS or a
+  loopback listen; plain HTTP elsewhere needs explicit opt-in. The health
+  listener exposes `/status` on loopback.
 - The enrollment CA key lives on the relay host.
 - State is JSON files with mtime reload; there is no database, backup or
   restore tooling.
@@ -39,8 +39,7 @@ What it is not today:
   evidence.
 
 Rating before this work: junior to mid-level. The protocol and testing are
-above average for a personal project. The product, identity, operations and
-assurance layers are missing.
+solid. The product, identity, operations and assurance layers are missing.
 
 ## 2. Positioning and demand
 
@@ -97,7 +96,7 @@ Map to NIST SP 800-207 components:
   authenticated".
 - **Supporting feeds:** identity provider, audit store, node health
   telemetry, admin configuration. All optional for the single-user mode so
-  the phone deployment keeps working.
+  single-user deployments keep working.
 
 Planned technical changes:
 
@@ -140,10 +139,10 @@ Planned technical changes:
 - Exit criteria: docs match code; `go test ./...` passes; CI includes
   `govulncheck` and CodeQL; no unverified enterprise claims remain.
 
-### Phase 1: Security foundations (almost complete)
+### Phase 1: Security foundations (complete)
 
-- Per-device E2E keys with key IDs: done (ADR 0004). Automated key rotation
-  with overlap: open.
+- Per-device E2E keys with key IDs: done (ADR 0004). Automated per-node key
+  rotation with one-epoch overlap: done (ADR 0006).
 - Enrollment mint/use/revoke, certificate renewal and admin actions are
   audited; audit events for node connect/queue already exist.
 - HTTP listeners have header limits, method guards and security headers;
@@ -154,7 +153,7 @@ Planned technical changes:
 - Geolocation remains strictly opt-in and off by default.
 - Exit criteria: key compromise of one node does not expose another node's
   traffic; replay and downgrade tests pass; threat model updated and tested.
-  The remaining key-rotation item keeps this phase open.
+  Phase 1 exit criteria are met for the current scope.
 
 ### Phase 2: Identity and policy MVP
 
@@ -221,18 +220,18 @@ Implemented now:
    default, so no node public IP leaves the relay over plain HTTP unless the
    operator asks for it.
 4. Governance documents: `docs/enterprise-plan.md`, `docs/threat-model.md`,
-   `SECURITY.md`, `CONTRIBUTING.md`, `.github/CODEOWNERS` and three ADRs.
+   `SECURITY.md`, `CONTRIBUTING.md`, `.github/CODEOWNERS` and the ADRs under
+   `docs/adr/`.
 5. CI security: `govulncheck` job added to CI; CodeQL workflow; Dependabot
    for Go modules and GitHub Actions.
-6. Version bumped to `0.2.0-dev`. The live phone deployment is untouched.
+6. Version bumped to `0.2.0-dev`. Existing deployments are untouched.
 
 Review gates for this branch: `gofmt`, `go vet`, `go build`, full
 `go test ./...`, targeted race tests, `govulncheck`, and a diff review.
 
-Next branch (Phase 1 completion): key isolation and signer separation.
-That work changes the wire protocol and enrollment format, so it lands in
-its own branch with protocol version negotiation and migration notes before
-any phone or PC config changes.
+Next phase: identity and policy (OIDC, RBAC, admin API, deny-by-default policy
+engine, and audit on every allow/deny). Key rotation with overlap completed
+Phase 1.
 
 ## 6. Risks and decisions that need the owner
 

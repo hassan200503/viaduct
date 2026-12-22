@@ -47,9 +47,10 @@ Do not open a public issue for a security problem.
 
 ## Security properties we do not claim yet
 
-- Automated end-to-end key rotation with overlap. Enrolled nodes now receive a
-  per-node derived `e2e_key`; legacy nodes keep the shared-key fallback until
-  re-enrolled.
+- Automated rotation of the shared master key. Per-node derived keys rotate
+  with a one-epoch overlap (`viaduct enroll -rotate-node`, ADR 0006); legacy
+  nodes keep the shared-key fallback until re-enrolled. Changing the master
+  key still requires re-enrolling nodes.
 - User identity, SSO/OIDC, MFA, RBAC or per-user policy.
 - Authenticated admin write actions or OIDC/RBAC policy.
 - Dashboard TLS is optional through `dashboard_tls_cert` / `dashboard_tls_key`.

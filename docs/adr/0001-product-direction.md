@@ -5,10 +5,9 @@
 
 ## Context
 
-Viaduct started as a personal tunnel: one relay, one client, one active
-egress node, with a shared E2E key and shared role tokens. That works for the
-phone-hosted hotspot deployment, but it is not a multi-user or enterprise
-product. The market and guidance (NIST SP 800-207, NCSC ZTNA guidance,
+Viaduct started as a single-user tunnel: one relay, one client, one active
+egress node, with a shared E2E key and shared role tokens. That works for a
+single user or small lab, but it is not a multi-user or enterprise product. The market and guidance (NIST SP 800-207, NCSC ZTNA guidance,
 OWASP ASVS 5.0) all center on identity, device posture, policy decisions,
 continuous verification, enforcement points and audit. The 2026 Versa ZTNA
 survey shows adoption driven by user experience (47%) and security (37%),
@@ -33,7 +32,7 @@ automatic failover, and direct fallback so the client stays online.
   for identity, policy, audit, TLS dashboard and independent review are met.
 - Phase 0 and Phase 1 work focuses on truth in docs, threat modeling, audit
   events, rate limits, privacy defaults and key separation.
-- The personal phone-hosted deployment stays valid and keeps working while
-  the platform grows.
+- Simple single-user and small-lab deployments stay supported while the
+  platform grows.
 - New features are judged by one question: does this help an operator grant,
   monitor and revoke access for a real team?

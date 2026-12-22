@@ -57,6 +57,13 @@ func Dial(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []by
 // the relay treat the connection as a wizard node (queued, failover-capable)
 // rather than a legacy single agent.
 func DialNode(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []byte, nodeID string) (*Conn, AuthInfo, error) {
+	return DialNodeKey(ctx, tlsCfg, addr, role, token, nodeID, "")
+}
+
+// DialNodeKey is DialNode with the node's end-to-end key id (for example
+// "node-2" or "node-2@3" after rotation). The relay echoes the presented key
+// id to the client in PEER_READY so the client derives the matching key.
+func DialNodeKey(ctx context.Context, tlsCfg *tls.Config, addr, role string, token []byte, nodeID, keyID string) (*Conn, AuthInfo, error) {
 	if len(token) != auth.TokenLen {
 		return nil, AuthInfo{}, fmt.Errorf("link: token must be %d bytes", auth.TokenLen)
 	}
@@ -79,7 +86,7 @@ func DialNode(ctx context.Context, tlsCfg *tls.Config, addr, role string, token 
 		tc.Close()
 		return nil, AuthInfo{}, err
 	}
-	info, err := authenticate(tc, role, token, nodeID)
+	info, err := authenticate(tc, role, token, nodeID, keyID)
 	if err != nil {
 		tc.Close()
 		return nil, AuthInfo{}, err
@@ -91,12 +98,12 @@ func DialNode(ctx context.Context, tlsCfg *tls.Config, addr, role string, token 
 	return &Conn{conn: tc, role: role, heartbeat: info.Heartbeat}, info, nil
 }
 
-func authenticate(tc *tls.Conn, role string, token []byte, nodeID string) (AuthInfo, error) {
+func authenticate(tc *tls.Conn, role string, token []byte, nodeID, keyID string) (AuthInfo, error) {
 	nonce, err := auth.NewNonce()
 	if err != nil {
 		return AuthInfo{}, err
 	}
-	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce), NodeID: nodeID, NodeInfo: selfInfo()}
+	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce), NodeID: nodeID, KeyID: keyID, NodeInfo: selfInfo()}
 	if err := proto.WriteFrame(tc, proto.Frame{
 		Version: proto.Version, Type: proto.THello, Payload: proto.Marshal(hello),
 	}); err != nil {

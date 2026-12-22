@@ -1,4 +1,4 @@
-// Package agent implements the campus-side role. It maintains an outbound
+// Package agent implements the egress-node role. It maintains an outbound
 // authenticated connection to the relay and opens TCP connections to internet
 // targets on behalf of the paired client.
 package agent
@@ -37,7 +37,7 @@ const (
 	relayAttemptTimeout = 6 * time.Second
 )
 
-// Agent is the campus-side process.
+// Agent is the egress-side process.
 type Agent struct {
 	cfg    *config.AgentConfig
 	log    *slog.Logger
@@ -45,7 +45,9 @@ type Agent struct {
 	token  []byte
 	e2eKey []byte
 	// keyID is set when this node holds its own derived end-to-end key.
-	// Empty keeps the legacy shared-key behavior.
+	// Empty keeps the legacy shared-key behavior. keyMu guards keyID and
+	// e2eKey because rotation can update them while the tunnel runs.
+	keyMu sync.RWMutex
 	keyID string
 	start time.Time
 
@@ -136,6 +138,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		"relay", a.cfg.Relay, "stats", a.cfg.StatsListen, "version", version.Version)
 	go a.egressLoop(ctx)
 	go a.renewLoop(ctx)
+	go a.keyLoop(ctx)
 
 	attempt := 0
 	for ctx.Err() == nil {
@@ -246,9 +249,11 @@ func (a *Agent) dialRelay(ctx context.Context) (*link.Conn, link.AuthInfo, error
 		var info link.AuthInfo
 		var err error
 		if a.cfg.NodeID != "" {
-			// Enrolled wizard node: present its identity so the relay can
-			// queue and fail over between nodes.
-			lnk, info, err = link.DialNode(dctx, a.tlsCfg, addr, "agent", a.token, a.cfg.NodeID)
+			// Enrolled wizard node: present its identity and current key id so
+			// the relay can queue and fail over between nodes and tell the
+			// client which end-to-end key to derive.
+			keyID, _ := a.nodeKey()
+			lnk, info, err = link.DialNodeKey(dctx, a.tlsCfg, addr, "agent", a.token, a.cfg.NodeID, keyID)
 		} else {
 			lnk, info, err = link.Dial(dctx, a.tlsCfg, addr, "agent", a.token)
 		}
@@ -347,7 +352,7 @@ func (a *Agent) statsHandler() http.Handler {
 }
 
 // reportUnreachable tells the relay's public node-ping path that the data
-// path is down, so the owner's dashboard can distinguish a dark device from
+// path is down, so the relay dashboard can distinguish a dark device from
 // one that is trying and failing. Throttled to at most one report every 4
 // minutes (the relay throttles per node as well) and strictly best-effort:
 // any failure here is silently ignored and dialing continues on schedule.

@@ -62,4 +62,4 @@ the operator issued credentials to". Its common name is `agent`.
 - The relay still needs a reachable public HTTPS wizard base (`PingURL`) for
   renewal. A node installed without one keeps its certificate until it is
   re-enrolled.
-- Automatic E2E key rotation with overlap remains open.
+- Automated E2E key rotation with overlap is added in ADR 0006.

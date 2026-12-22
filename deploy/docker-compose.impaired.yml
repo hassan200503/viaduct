@@ -1,5 +1,5 @@
 # Impairment overlay for the Docker e2e topology: adds one-way latency,
-# jitter and loss on both the agent (campus side) and client (home side)
+# jitter and loss on both the agent (egress side) and client (client side)
 # interfaces with tc netem, emulating a long Wi-Fi hop.
 #
 #   docker compose -f deploy/docker-compose.test.yml \

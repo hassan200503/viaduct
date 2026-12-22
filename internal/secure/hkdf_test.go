@@ -69,3 +69,79 @@ func TestDeriveNodeKeyIsolatesNodes(t *testing.T) {
 		t.Fatal("short master key accepted")
 	}
 }
+
+func TestNodeKeyEpochsAreDistinct(t *testing.T) {
+	master := bytes.Repeat([]byte{7}, KeyLen)
+	k1, err := DeriveNodeKeyEpoch(master, "node-1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := DeriveNodeKey(master, "node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(k1, legacy) {
+		t.Fatal("epoch 1 must match the original derivation")
+	}
+	k2, err := DeriveNodeKeyEpoch(master, "node-1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k3, err := DeriveNodeKeyEpoch(master, "node-1", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(k1, k2) || bytes.Equal(k2, k3) || bytes.Equal(k1, k3) {
+		t.Fatal("different epochs derived the same key")
+	}
+	other, err := DeriveNodeKeyEpoch(master, "node-2", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(k2, other) {
+		t.Fatal("different nodes derived the same epoch key")
+	}
+	if _, err := DeriveNodeKeyEpoch(master, "node-1", 0); err == nil {
+		t.Fatal("epoch 0 was accepted")
+	}
+}
+
+func TestNodeKeyIDRoundTrip(t *testing.T) {
+	master := bytes.Repeat([]byte{9}, KeyLen)
+	if got := NodeKeyID("node-1", 1); got != "node-1" {
+		t.Fatalf("epoch 1 key id = %q", got)
+	}
+	if got := NodeKeyID("node-1", 4); got != "node-1@4" {
+		t.Fatalf("epoch 4 key id = %q", got)
+	}
+	for _, tc := range []struct {
+		id    string
+		node  string
+		epoch int
+	}{
+		{"node-7", "node-7", 1},
+		{"node-7@2", "node-7", 2},
+		{"node-7@15", "node-7", 15},
+	} {
+		node, epoch, err := ParseNodeKeyID(tc.id)
+		if err != nil || node != tc.node || epoch != tc.epoch {
+			t.Fatalf("ParseNodeKeyID(%q) = %q,%d,%v", tc.id, node, epoch, err)
+		}
+	}
+	for _, bad := range []string{"", " node-1", "node-1@", "node-1@x", "node-1@0", "@2", "a@b@2"} {
+		if _, _, err := ParseNodeKeyID(bad); err == nil {
+			t.Fatalf("ParseNodeKeyID(%q) was accepted", bad)
+		}
+	}
+	byID, err := DeriveNodeKeyByID(master, "node-1@3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct, err := DeriveNodeKeyEpoch(master, "node-1", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(byID, direct) {
+		t.Fatal("DeriveNodeKeyByID does not match DeriveNodeKeyEpoch")
+	}
+}

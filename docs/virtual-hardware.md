@@ -1,14 +1,12 @@
 # Virtual Hardware Validation
 
-How Viaduct's deployment path is proven without any physical hardware, any
-VPS, any spend, and any campus access — and exactly what this can and cannot
-prove.
+How Viaduct's deployment path is proven without physical hardware or a
+separate lab network — and exactly what this can and cannot prove.
 
 ## Why emulation
 
-The owner has no money, no hardware, no VPS, no Raspberry Pi and no campus
-network access. The honest way to exercise the real deployment path is to make
-one Windows machine behave like both halves of the topology:
+Not every project has a spare second host. One Windows machine can behave
+like both halves of the topology:
 
 - **Egress side (WSL2 Ubuntu, systemd):** the real `linux/arm64` agent binary,
   executed through qemu-user binfmt, supervised by the shipped
@@ -40,13 +38,12 @@ Complementary in-process verification that emulation cannot express:
 - Fuzz targets: frame parsing and SOCKS5 request parsing fail closed.
 - Backoff bounds: the client retries forever without unbounded delay.
 - Node queue: promotion, most-recent-standby switching and failover
-  re-pairing (`internal/relay/relay_test.go`), proven live on the production
-  zrok stack on 2026-12-11.
+  re-pairing (`internal/relay/relay_test.go`), proven in the relay integration tests.
 
 ## What is NOT proven by this
 
-- That a specific campus Wi-Fi permits the connection, or that a physical Pi
-  behaves identically (user-mode qemu is not a Pi).
+- That a specific network permits the connection, or that a physical ARM
+  device behaves identically (user-mode qemu is not a Pi).
 - Real public-internet throughput from inside the WSL VM (egress currently
   blocked there); no internet-speed claims are made.
 - Thermal, power or radio events on physical hardware.
@@ -65,5 +62,4 @@ probe per minute across the impaired path, with per-sample health gates, a CSV
 log and a Markdown summary at completion. Endurance is the one property that
 cannot be simulated, so it is never shortened.
 
-See `RUNBOOK.md` §0b/§0d for the no-hardware protocol and the production zrok
-deployment.
+See `RUNBOOK.md` for the deployment procedure.

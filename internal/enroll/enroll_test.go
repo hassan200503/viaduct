@@ -553,3 +553,89 @@ func TestEnrollShortLivedCertAndRenew(t *testing.T) {
 		t.Fatalf("renewal audit events: renewed=%d denied=%d, want 1 and >=3", renewed, denied)
 	}
 }
+
+func TestNodeKeyRotationWithOverlap(t *testing.T) {
+	svc := testService(t)
+	tokens, err := svc.Mint(1)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	first, err := svc.Enroll(tokens[0])
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	master, err := auth.DecodeEnvelope(svc.cfg.E2EKey, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svc.KeyIDAllowed(first.NodeID, first.KeyID) {
+		t.Fatal("initial key id not allowed")
+	}
+
+	keyID, err := svc.RotateNode(first.NodeID)
+	if err != nil {
+		t.Fatalf("RotateNode: %v", err)
+	}
+	if keyID != first.NodeID+"@2" {
+		t.Fatalf("rotated key id = %q, want %s@2", keyID, first.NodeID)
+	}
+	// Overlap: both the new and previous key ids are accepted.
+	if !svc.KeyIDAllowed(first.NodeID, keyID) {
+		t.Fatal("rotated key id not allowed")
+	}
+	if !svc.KeyIDAllowed(first.NodeID, first.KeyID) {
+		t.Fatal("previous key id not allowed during overlap")
+	}
+	if svc.KeyIDAllowed(first.NodeID, first.NodeID+"@3") || svc.KeyIDAllowed("node-9", first.NodeID) {
+		t.Fatal("unexpected key id allowed")
+	}
+
+	// The agent-facing endpoint returns the new derived key, not the master.
+	bundle, err := svc.NodeKey(first.NodeID, first.Token)
+	if err != nil {
+		t.Fatalf("NodeKey: %v", err)
+	}
+	if bundle.KeyID != keyID || bundle.Epoch != 2 {
+		t.Fatalf("NodeKey = %q epoch %d", bundle.KeyID, bundle.Epoch)
+	}
+	got, err := auth.DecodeEnvelope(bundle.E2EKey, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := secure.DeriveNodeKeyEpoch(master, first.NodeID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) || bundle.E2EKey == svc.cfg.E2EKey {
+		t.Fatal("NodeKey did not return the rotated derived key")
+	}
+	if _, err := svc.NodeKey(first.NodeID, "wrong"); err == nil {
+		t.Fatal("wrong token accepted by NodeKey")
+	}
+
+	// A second rotation moves the overlap window: the oldest epoch drops out.
+	third, err := svc.RotateNode(first.NodeID)
+	if err != nil {
+		t.Fatalf("second RotateNode: %v", err)
+	}
+	if third != first.NodeID+"@3" {
+		t.Fatalf("second rotated key id = %q", third)
+	}
+	if !svc.KeyIDAllowed(first.NodeID, third) || !svc.KeyIDAllowed(first.NodeID, keyID) {
+		t.Fatal("current or previous epoch not allowed after second rotation")
+	}
+	if svc.KeyIDAllowed(first.NodeID, first.KeyID) {
+		t.Fatal("epoch 1 still allowed after second rotation")
+	}
+
+	// Revoked nodes cannot rotate or fetch keys.
+	if ok, err := svc.Revoke(first.NodeID); err != nil || !ok {
+		t.Fatalf("Revoke: %v, %v", ok, err)
+	}
+	if _, err := svc.RotateNode(first.NodeID); err == nil {
+		t.Fatal("revoked node rotated")
+	}
+	if _, err := svc.NodeKey(first.NodeID, first.Token); err == nil {
+		t.Fatal("revoked node fetched a key")
+	}
+}

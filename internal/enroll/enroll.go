@@ -70,6 +70,28 @@ type NodeInfo struct {
 	ID        string    `json:"id"` // node-1, node-2, ...
 	Token     string    `json:"token"`
 	CreatedAt time.Time `json:"created_at"`
+	// KeyEpoch is the node's end-to-end key rotation epoch. Zero and one
+	// mean the original derivation; each rotation increments it.
+	KeyEpoch int `json:"key_epoch,omitempty"`
+}
+
+func nodeKeyEpoch(n *NodeInfo) int {
+	if n == nil || n.KeyEpoch < 1 {
+		return 1
+	}
+	return n.KeyEpoch
+}
+
+func nodeKeyID(n *NodeInfo) string {
+	return secure.NodeKeyID(n.ID, nodeKeyEpoch(n))
+}
+
+// KeyBundle carries a node's current end-to-end key id and derived key from
+// the node-key endpoint. It never contains the master key.
+type KeyBundle struct {
+	KeyID  string `json:"key_id"`
+	E2EKey string `json:"e2e_key"`
+	Epoch  int    `json:"epoch"`
 }
 
 // NodeConfig is what /enroll returns to a node installer. It is the complete
@@ -86,7 +108,7 @@ type NodeConfig struct {
 	ZrokShare string `json:"zrok_share,omitempty"`
 	Dial      string `json:"dial,omitempty"`
 	// PingURL is the public wizard base: when the data path is down the
-	// agent reports diagnostics to <ping_url>/node-ping so the owner's
+	// agent reports diagnostics to <ping_url>/node-ping so the relay's
 	// dashboard can tell a dark device from one that is trying and failing.
 	PingURL string `json:"ping_url,omitempty"`
 	// RelayCandidates are alternate relay addresses the agent tries when the
@@ -297,6 +319,80 @@ func (s *Service) mint(n, maxUses int) ([]string, error) {
 		Detail: fmt.Sprintf("count=%d shared=%t max_uses=%d", n, maxUses > 0, maxUses),
 	})
 	return out, nil
+}
+
+// RotateNode advances a node's end-to-end key epoch. The node's derived key
+// and key id change (for example node-2 becomes node-2@2). During the overlap
+// window the relay accepts both the previous and the new key id, so a node
+// that has not fetched its new key yet keeps working until it reconnects.
+// The caller's node id is unchanged.
+func (s *Service) RotateNode(nodeID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	node := s.findNodeLocked(nodeID)
+	if node == nil {
+		s.logAudit(audit.Event{Event: "enroll.node_rotated", Outcome: "denied", Node: nodeID, Detail: "unknown node"})
+		return "", ErrUnknownToken
+	}
+	old := node.KeyEpoch
+	node.KeyEpoch = nodeKeyEpoch(node) + 1
+	if err := s.save(); err != nil {
+		node.KeyEpoch = old
+		return "", err
+	}
+	keyID := nodeKeyID(node)
+	s.logAudit(audit.Event{Event: "enroll.node_rotated", Outcome: "success", Node: nodeID, Detail: "key_id=" + keyID})
+	return keyID, nil
+}
+
+// NodeKey returns the node's current end-to-end key id and derived key after
+// verifying the per-node token in constant time. It never returns the master.
+func (s *Service) NodeKey(nodeID, token string) (*KeyBundle, error) {
+	if nodeID == "" || token == "" {
+		s.logAudit(audit.Event{Event: "enroll.key_denied", Outcome: "denied", Detail: "missing node or token"})
+		return nil, ErrUnknownToken
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	node := s.findNodeLocked(nodeID)
+	if node == nil || subtle.ConstantTimeCompare([]byte(node.Token), []byte(token)) != 1 {
+		s.logAudit(audit.Event{Event: "enroll.key_denied", Outcome: "denied", Node: nodeID, Detail: "unknown node or bad token"})
+		return nil, ErrUnknownToken
+	}
+	master, err := auth.DecodeEnvelope(s.cfg.E2EKey, 32)
+	if err != nil {
+		return nil, fmt.Errorf("enroll: master e2e key: %w", err)
+	}
+	epoch := nodeKeyEpoch(node)
+	key, err := secure.DeriveNodeKeyEpoch(master, node.ID, epoch)
+	if err != nil {
+		return nil, fmt.Errorf("enroll: node e2e key: %w", err)
+	}
+	return &KeyBundle{KeyID: nodeKeyID(node), E2EKey: auth.Encode(key), Epoch: epoch}, nil
+}
+
+// KeyIDAllowed reports whether keyID is valid for an enrolled, non-revoked
+// node. Both the current epoch and the immediately previous epoch are allowed
+// so a rotation has an overlap window. Unknown nodes and ids are rejected.
+func (s *Service) KeyIDAllowed(nodeID, keyID string) bool {
+	id, epoch, err := secure.ParseNodeKeyID(keyID)
+	if err != nil || id != nodeID {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	node := s.findNodeLocked(nodeID)
+	if node == nil {
+		return false
+	}
+	cur := nodeKeyEpoch(node)
+	if epoch == cur {
+		return true
+	}
+	return cur > 1 && epoch == cur-1
 }
 
 // Revoke makes a token unusable (by exact token or by node id). Revoking a
@@ -670,7 +766,8 @@ func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("enroll: master e2e key: %w", err)
 	}
-	nodeKey, err := secure.DeriveNodeKey(master, node.ID)
+	epoch := nodeKeyEpoch(node)
+	nodeKey, err := secure.DeriveNodeKeyEpoch(master, node.ID, epoch)
 	if err != nil {
 		return nil, fmt.Errorf("enroll: node e2e key: %w", err)
 	}
@@ -686,7 +783,7 @@ func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
 		Key:             bundle.Key,
 		Token:           node.Token,
 		E2EKey:          auth.Encode(nodeKey),
-		KeyID:           node.ID,
+		KeyID:           nodeKeyID(node),
 		Heartbeat:       s.cfg.Heartbeat,
 	}, nil
 }

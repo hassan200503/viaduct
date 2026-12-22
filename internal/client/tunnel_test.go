@@ -226,3 +226,54 @@ func TestTunnelFallsBackToSharedKeyForLegacyAgent(t *testing.T) {
 		t.Fatalf("fallback session does not use the shared key: %v", err)
 	}
 }
+
+func TestTunnelSessionUsesRotatedNodeKey(t *testing.T) {
+	master := bytes.Repeat([]byte{0x42}, secure.KeyLen)
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnel})
+	c.e2eKey = master
+	fl := &fakeLink{}
+	tt := newTunnel(context.Background(), c, fl, 20*time.Second)
+	t.Cleanup(tt.stop)
+
+	ready := proto.Frame{Version: proto.Version, Type: proto.TPeerReady, Payload: proto.Marshal(proto.PeerReady{Role: "agent", NodeID: "node-2@3"})}
+	if err := tt.handle(ready); err != nil {
+		t.Fatalf("PEER_READY: %v", err)
+	}
+	frames := fl.snapshot()
+	if len(frames) != 1 || frames[0].Type != proto.TSessionInit {
+		t.Fatalf("expected one SESSION_INIT, got %d frames", len(frames))
+	}
+	var init proto.SessionInit
+	if err := proto.Unmarshal(frames[0].Payload, &init); err != nil {
+		t.Fatal(err)
+	}
+	if init.KeyID != "node-2@3" {
+		t.Fatalf("SESSION_INIT key id = %q, want node-2@3", init.KeyID)
+	}
+	ack := proto.Frame{Version: proto.Version, Type: proto.TSessionAck, Payload: proto.Marshal(proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID, KeyID: "node-2@3"})}
+	if err := tt.handle(ack); err != nil {
+		t.Fatalf("SESSION_ACK: %v", err)
+	}
+	if !c.sessionActive.Load() {
+		t.Fatal("session not active after ack")
+	}
+	nodeKey, err := secure.DeriveNodeKeyEpoch(master, "node-2", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := base64.RawURLEncoding.DecodeString(init.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSess, err := secure.NewSession(nodeKey, id, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := agentSess.SealFrame(proto.TData, 5, []byte("rotated"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.session.Load().OpenFrame(frame); err != nil {
+		t.Fatalf("session does not use the rotated node key: %v", err)
+	}
+}

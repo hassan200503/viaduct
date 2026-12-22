@@ -59,7 +59,7 @@ func TestImpairedLinkStaysCorrect(t *testing.T) {
 	}
 
 	// 35 ms one-way each way ⇒ ~70 ms extra RTT, ±8 ms jitter, 0.5% retransmit
-	// penalty, and a 4 MiB/s per-direction cap that models a campus-Wi-Fi
+	// penalty, and a 4 MiB/s per-direction cap that models an impaired
 	// uplink far below loopback speed.
 	const channelCap = 4 << 20
 	pp.SetParams(35*time.Millisecond, 8*time.Millisecond, 0.005, channelCap)

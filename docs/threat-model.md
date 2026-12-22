@@ -21,15 +21,15 @@ This is a working engineering document, not a certification artifact.
 - **Operator**: runs the relay, owns PKI and tokens.
 - **Client user**: runs the client on a laptop.
 - **Node contributor**: runs an agent on a network.
-- **Network attacker**: on-path or on the same hotspot/Wi-Fi.
+- **Network attacker**: on-path or on the same local network/Wi-Fi.
 - **Malicious or compromised node**: valid credentials, hostile behavior.
 - **Malicious or compromised relay host**: owns the rendezvous process.
-- **Curious user / browser on the hotspot**: can reach open listeners.
+- **Curious user / browser on the local network**: can reach open listeners.
 - **External third-party service**: receives data only if an operator opts in.
 
 ## 3. Trust boundaries
 
-1. Internet / hotspot link: untrusted; TLS and E2E protect the data plane.
+1. Internet / local network link: untrusted; TLS and E2E protect the data plane.
 2. Relay process: trusted for availability and metadata, not for plaintext.
 3. Client endpoint and node endpoint: trusted for their own traffic.
 4. Relay dashboard: TLS, loopback, or explicit plain-HTTP opt-in; bearer
@@ -45,15 +45,15 @@ This is a working engineering document, not a certification artifact.
 | T2 | Active MITM or relay impersonation | Traffic forgery | Private CA verification, server name check, role CN check, TLS 1.2 minimum | No certificate pinning; CA compromise breaks all |
 | T3 | Stolen token or cert replay | Unauthorized peer | Both cert and token required; fresh 32-byte challenge; single-use proof; role-bound proof | Shared role tokens in single-agent mode; per-device identity in Phase 1 |
 | T4 | Online token guessing / auth flood | DoS, credential risk | Challenge-response; per-IP failure limit (default 10 per 5 min); audit events | No global rate limit or account lockout; per-IP keyed on peer address |
-| T5 | Compromised node reads or tampers with other clients' traffic | Confidentiality/integrity loss | Only one active node per pairing; per-node derived keys so a node holds only its own key; legacy shared-key fallback is explicit and logged | Compromised client still holds the master key; automated E2E key rotation with overlap is not implemented yet |
+| T5 | Compromised node reads or tampers with other clients' traffic | Confidentiality/integrity loss | Only one active node per pairing; per-node derived keys so a node holds only its own key; legacy shared-key fallback is explicit and logged | Compromised client still holds the master key; per-node rotation with one-epoch overlap is available (`viaduct enroll -rotate-node`, ADR 0006); master-key rotation is not automated yet |
 | T6 | Compromised relay reads payloads | Confidentiality loss | Relay has no E2E key and forwards ciphertext only | Relay can deny service, drop frames or lie in status; cannot decrypt |
 | T7 | Malicious node adds itself via leaked wizard link | Unauthorized egress | Single-use or capped shared links, per-node tokens, revocation | Link is a bearer secret; no user auth yet |
-| T8 | Dashboard token theft or brute force | Read-only info disclosure | Constant-time compare, per-IP failure limit, strict CSP, read-only API, no secrets in payload, optional TLS (`dashboard_tls_cert` / `dashboard_tls_key`) with HSTS; plain HTTP is allowed only on loopback or with explicit `dashboard_allow_plain_http: true` | Operators who opt in to plain HTTP on a hotspot accept token exposure to that network; use dashboard TLS when possible |
+| T8 | Dashboard token theft or brute force | Read-only info disclosure | Constant-time compare, per-IP failure limit, strict CSP, read-only API, no secrets in payload, optional TLS (`dashboard_tls_cert` / `dashboard_tls_key`) with HSTS; plain HTTP is allowed only on loopback or with explicit `dashboard_allow_plain_http: true` | Operators who opt in to plain HTTP on another address accept token exposure to that network; use dashboard TLS when possible |
 | T9 | Node public IP sent to third party | Privacy leak | `geo_lookup` is off by default (changed in 0.2.0) | If enabled, lookup uses plain HTTP to ip-api.com |
 | T10 | Log injection or secret leakage in logs | Integrity/confidentiality | Audit sanitizer strips control chars and bounds field length; no tokens/payloads logged; test asserts token never appears | Audit file local; no tamper-evident hash chain yet |
 | T11 | Local unprivileged user reads config or keys | Credential theft | 0600 files created by `init`; secrets directory gitignored | Depends on host permissions; no OS keychain yet |
 | T12 | Malicious local process on client uses loopback proxy | Traffic through tunnel | Loopback-only bindings | No auth on loopback SOCKS/HTTP/dashboard; OS-level isolation expected |
-| T13 | Relay or phone host outage | Availability loss | Auto-restart supervisor, boot hook, wake lock, failover to standby nodes, direct fallback | Phone hotspot is a single point of failure; no HA relay yet |
+| T13 | Relay host outage | Availability loss | Service supervision (systemd/Docker restart), failover to standby nodes, direct fallback | Relay host is a single point of failure; no HA relay yet |
 | T14 | Enrollment CA key on relay host | PKI compromise | Offline root CA; relay holds only a path-length-0 intermediate CA (`viaduct ca intermediate`); node certs are short-lived (default 30 days) and renew with per-node tokens; CA files are gitignored | Relay host compromise can still sign node certs with the intermediate until it is replaced; root key must stay offline |
 | T18 | Stolen or long-lived node certificate | Unauthorized peer | Node certificates default to 30 days; agents renew when less than one third remains; renewal requires the per-node token and is audited; TLS still requires the token proof | A stolen certificate alone cannot authenticate without the node token; a node without a public wizard URL keeps its certificate until re-enrolled |
 | T15 | Dependency vulnerability | Varies | Minimal dependencies; `go vet`, tests, govulncheck and CodeQL in CI | No SBOM/signing yet |
@@ -66,8 +66,8 @@ This is a working engineering document, not a certification artifact.
   tunnel.
 - The relay is operated by someone trusted for availability and metadata, but
   not for payload confidentiality.
-- The local hotspot network is trusted enough for a read-only dashboard over
-  plain HTTP only when the operator accepts that risk.
+- A local network is trusted enough for a read-only dashboard over plain HTTP
+  only when the operator explicitly accepts that risk.
 - Clocks are roughly correct for log timestamps; TLS relies on certificate
   validity and the private CA, not a public timestamp authority.
 
@@ -85,3 +85,6 @@ This is a working engineering document, not a certification artifact.
   `TestCertReloaderUsesRenewedFile`.
 - Dashboard TLS / plain-HTTP opt-in validation: `TestRelayDashboardTLSValidation`,
   `TestLoadRelayDashboardValidation`.
+- Per-node key epochs, rotation overlap, node-key endpoint and reconnect:
+  `TestNodeKeyRotationWithOverlap`, `TestNodeKeyRotationEndpointAndHello`,
+  `TestRefreshNodeKeyPicksUpRotation`, `TestTunnelSessionUsesRotatedNodeKey`.

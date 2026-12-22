@@ -603,7 +603,7 @@ echo __SETUP_OK__
   Check "$([int]($BaselineBytes / 1MB)) MiB transfer is byte-exact through the impaired link" {
     Assert-TunnelDownload $BaselineBytes
   }
-  Check "remote DNS resolves on the campus side" {
+  Check "remote DNS resolves on the egress side" {
     $localDns = $null
     try { $localDns = Resolve-DnsName origin.test -ErrorAction Stop } catch { }
     Detail "Windows local resolution of origin.test: $(if ($localDns) { 'present' } else { 'absent' })"
@@ -677,7 +677,7 @@ echo __SETUP_OK__
   } elseif (-not $script:browserExe) {
     Skip "headless browser rendering" "no Edge/Chrome found"
   } else {
-    Check "headless browser renders the campus origin through SOCKS5" {
+    Check "headless browser renders the egress origin through SOCKS5" {
       $profileDir = Join-Path $runDir "browser-profile"
       $domFile = Join-Path $runDir "browser-dom.txt"
       $shotFile = Join-Path $runDir "browser-screenshot.png"

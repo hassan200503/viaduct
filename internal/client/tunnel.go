@@ -285,14 +285,15 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 			return fmt.Errorf("client: invalid PEER_READY: %w", err)
 		}
 	}
-	// A named active node gets its own derived key. Legacy relays send an
+	// A named active node gets its own derived key. The id is usually the
+	// node id, or node-id@epoch after a key rotation. Legacy relays send an
 	// empty node ID, so the shared base key stays in use for old deployments.
 	keyID := ready.NodeID
 	key := t.c.e2eKey
 	if keyID != "" {
-		derived, err := secure.DeriveNodeKey(t.c.e2eKey, keyID)
+		derived, err := secure.DeriveNodeKeyByID(t.c.e2eKey, keyID)
 		if err != nil {
-			return err
+			return fmt.Errorf("client: peer key id %q: %w", keyID, err)
 		}
 		key = derived
 	}

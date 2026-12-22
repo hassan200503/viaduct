@@ -138,6 +138,10 @@ type peer struct {
 	server *Server
 	role   string
 	nodeID string
+	// keyID is the enrolled node's end-to-end key id for this connection
+	// (node-id or node-id@epoch after rotation). Empty for legacy agents;
+	// the relay then advertises the plain node id.
+	keyID  string
 	info   *proto.NodeInfo
 	conn   *tls.Conn
 	remote string
@@ -832,11 +836,24 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		s.log.Warn("authentication failed", "role", hello.Role, "remote", remote)
 		return s.authReject(tc, remote, hello.Role, "auth_failed", "invalid token proof")
 	}
+	// A node may present its current or previous key id after a rotation.
+	// Anything else is rejected, so a forged id never reaches the client.
+	keyID := ""
+	if hello.Role == "agent" && nodeID != "" {
+		if hello.KeyID != "" {
+			if s.enroll == nil || !s.enroll.KeyIDAllowed(nodeID, hello.KeyID) {
+				return s.authReject(tc, remote, hello.Role, "bad_key_id", "unknown node key id")
+			}
+			keyID = hello.KeyID
+		}
+	} else if hello.KeyID != "" {
+		return s.authReject(tc, remote, hello.Role, "bad_hello", "only enrolled agents carry a key id")
+	}
 	s.authLimiter.Reset(ip)
 
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
-	p := &peer{server: s, role: hello.Role, nodeID: nodeID, info: hello.NodeInfo, conn: tc, remote: remote, since: time.Now().UTC()}
+	p := &peer{server: s, role: hello.Role, nodeID: nodeID, keyID: keyID, info: hello.NodeInfo, conn: tc, remote: remote, since: time.Now().UTC()}
 	other, replaced, active := s.register(p)
 	s.kickPresence()
 	s.kickStatus()
@@ -878,15 +895,16 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		s.paired = true
 		s.mu.Unlock()
 		s.log.Info("pairing established", "agent", s.agentRemote(), "client", s.clientRemote())
-		activeNode := p.nodeID
+		activePeer := p
 		if p.role != "agent" {
-			activeNode = other.nodeID
+			activePeer = other
 		}
-		if err := p.sendJSON(proto.TPeerReady, proto.PeerReady{Role: other.role, NodeID: activeNode}); err != nil {
+		activeKeyID := peerKeyID(activePeer)
+		if err := p.sendJSON(proto.TPeerReady, proto.PeerReady{Role: other.role, NodeID: activeKeyID}); err != nil {
 			p.close()
 			return nil, err
 		}
-		if err := other.sendJSON(proto.TPeerReady, proto.PeerReady{Role: p.role, NodeID: activeNode}); err != nil {
+		if err := other.sendJSON(proto.TPeerReady, proto.PeerReady{Role: p.role, NodeID: activeKeyID}); err != nil {
 			other.close()
 		}
 	}
@@ -1068,6 +1086,19 @@ func (s *Server) drop(p *peer) {
 	}
 }
 
+// peerKeyID returns the end-to-end key id advertised in PEER_READY for an
+// enrolled agent. Legacy agents present no key id, so their epoch-1 node id
+// is used. Clients ignore PEER_READY for a non-agent peer.
+func peerKeyID(p *peer) string {
+	if p == nil {
+		return ""
+	}
+	if p.keyID != "" {
+		return p.keyID
+	}
+	return p.nodeID
+}
+
 // repairPairing re-establishes pairing between the current active agent and
 // client when both are authenticated and ready. It is used after automatic
 // failover and after an operator-forced node switch: both sides receive
@@ -1083,10 +1114,11 @@ func (s *Server) repairPairing() {
 		return
 	}
 	s.log.Info("pairing established", "agent", agent.remote, "client", client.remote)
-	if err := client.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "agent", NodeID: agent.nodeID}); err != nil {
+	keyID := peerKeyID(agent)
+	if err := client.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "agent", NodeID: keyID}); err != nil {
 		client.close()
 	}
-	if err := agent.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "client", NodeID: agent.nodeID}); err != nil {
+	if err := agent.sendJSON(proto.TPeerReady, proto.PeerReady{Role: "client", NodeID: keyID}); err != nil {
 		agent.close()
 	}
 }
@@ -1627,6 +1659,7 @@ func (s *Server) healthHandler() http.Handler {
 		// Node Wizard: one-click enrollment, install scripts, node binaries
 		// and the live queue. Served on the public HTTPS front-end (zrok).
 		mux.HandleFunc("/node-renew", s.nodeRenewHandler)
+		mux.HandleFunc("/node-key", s.nodeKeyHandler)
 		nodewizard.Handler(mux, s.enroll, s.cfg.Enroll.BinDir, s.nodeStateFunc(), s.recordNodePing)
 	}
 	return healthSecurityHeaders(mux)

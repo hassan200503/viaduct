@@ -1,8 +1,8 @@
 # viaduct-squeeze
 
-Server-side HTML weight reduction for metered links — the D15 multiplier.
-When the home link is a trickle (paid-out hotspot, congested campus uplink),
-every byte saved upstream is a byte that never crosses the meter. The engine
+Server-side HTML weight reduction for metered or slow links. When the client
+link is a trickle (measured mobile data or a congested uplink), every byte
+saved upstream is a byte that never crosses the link. The engine
 strips `<script>`, `<iframe>` and speculative `<link rel=preload/prefetch>`
 elements, keeps stylesheets/text/UTF-8 intact, and blocks ~24 known ad and
 tracker hosts. It never rewrites document structure and fails open: any parse

@@ -1,5 +1,5 @@
 [Unit]
-Description=Viaduct relay (public VPS entry node)
+Description=Viaduct relay host
 Documentation=https://github.com/hassan200503/viaduct/blob/main/RUNBOOK.md
 After=network-online.target
 Wants=network-online.target

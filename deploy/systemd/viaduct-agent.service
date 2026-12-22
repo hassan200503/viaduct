@@ -1,5 +1,5 @@
 [Unit]
-Description=Viaduct agent (campus egress node)
+Description=Viaduct egress node
 Documentation=https://github.com/hassan200503/viaduct/blob/main/RUNBOOK.md
 After=network-online.target
 Wants=network-online.target

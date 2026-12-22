@@ -13,6 +13,10 @@ type Hello struct {
 	// NodeID identifies an enrolled node (wizard flow). Empty for legacy
 	// single-agent deployments, which keep the newest-connection-wins rule.
 	NodeID string `json:"node_id,omitempty"`
+	// KeyID is the enrolled node's end-to-end key id for this connection,
+	// for example "node-2" or "node-2@3" after a key rotation. Empty means
+	// a legacy agent, and the relay falls back to the node id.
+	KeyID string `json:"key_id,omitempty"`
 	// NodeInfo is the peer's self-report (hostname, platform, addresses).
 	// Optional; the relay surfaces it in status for operator dashboards.
 	NodeInfo *NodeInfo `json:"node_info,omitempty"`
@@ -62,9 +66,10 @@ type AuthErr struct {
 }
 
 // PeerReady tells both peers that pairing is active. Session setup is initiated
-// by the client with SessionInit. NodeID names the active agent node so the
-// client can derive that node's end-to-end key; empty for legacy relays and
-// anonymous agents.
+// by the client with SessionInit. NodeID carries the active node's key id
+// ("node-2", or "node-2@3" after rotation) so the client can derive the matching
+// end-to-end key; empty for legacy relays and anonymous agents. The field name
+// stays for compatibility with older clients.
 type PeerReady struct {
 	Role   string `json:"role"`
 	NodeID string `json:"node_id,omitempty"`
@@ -83,9 +88,9 @@ type SessionInit struct {
 	// FlowControl advertises per-channel credit flow control for this
 	// session. Older peers ignore the field and never acknowledge it.
 	FlowControl bool `json:"flow_control,omitempty"`
-	// KeyID requests the per-node end-to-end key for the named node. Older
-	// agents ignore it and use the shared key; new agents require it to
-	// match their configured key_id.
+	// KeyID requests the per-node end-to-end key id (node id, optionally
+	// node-id@epoch after rotation). Older agents ignore it and use the
+	// shared key; new agents require it to match their configured key_id.
 	KeyID string `json:"key_id,omitempty"`
 }
 

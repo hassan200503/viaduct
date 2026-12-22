@@ -98,7 +98,7 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `viaduct — a private span across the campus network
+	fmt.Fprint(os.Stderr, `viaduct — self-hosted zero-trust access and egress tunnel
 
 Usage:
   viaduct relay    -config relay.json
@@ -107,7 +107,7 @@ Usage:
   viaduct tun      -config tun.json            (Windows, elevated)
   viaduct init     --relay-host HOST [--relay-ip IP ...] [--out DIR]
   viaduct node-init -config node.json -dir DIR   (install scripts; writes agent config)
-  viaduct enroll   -config relay.json [-n 3] [-list] [-revoke ID]
+  viaduct enroll   -config relay.json [-n 3] [-list] [-revoke ID] [-rotate-node ID]
   viaduct ca       root | intermediate | leaf   (offline root and relay CA)
   viaduct version  [-json]
   viaduct dns      [-json] HOST...
@@ -116,8 +116,8 @@ Roles:
   relay     rendezvous that pairs one active agent and one client; with the
             optional "enroll" section it also serves the Node Wizard and
             queues additional nodes with automatic failover
-  agent     campus device that opens outbound TCP connections
-  client    home device with SOCKS5 proxy and dashboard
+  agent     egress device that opens outbound TCP connections
+  client    device with SOCKS5 proxy and dashboard
   tun       Windows TUN front end: UDP through the client, direct TCP
   init      generate the private CA, certificates, tokens and role configs
   enroll    mint single-use wizard links for additional nodes
