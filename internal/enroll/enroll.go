@@ -6,6 +6,7 @@ package enroll
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,10 @@ import (
 	"github.com/hassan200503/viaduct/internal/certgen"
 	"github.com/hassan200503/viaduct/internal/secure"
 )
+
+// DefaultCertValidity is the lifetime of an enrolled node certificate when no
+// shorter or longer value is configured. Nodes renew before this expires.
+const DefaultCertValidity = 30 * 24 * time.Hour
 
 // RetryWindow is how long a used token keeps returning the SAME node config.
 // It makes the one-click install resilient: if the friend's phone loses
@@ -135,6 +140,9 @@ type EnrollOptions struct {
 	// private LAN addresses of the relay host are appended automatically.
 	RelayCandidates []string
 	Heartbeat       int
+	// CertValidity is the lifetime of node leaf certificates. Zero uses
+	// DefaultCertValidity.
+	CertValidity time.Duration
 }
 
 // New loads (or creates) the persistent store and prepares the service.
@@ -570,18 +578,93 @@ func (s *Service) LookupNodeToken(tokenB64 string) (nodeID string, ok bool) {
 	return "", false
 }
 
+// CertBundle is the certificate material returned by Renew. It carries no
+// wizard or e2e secrets, only a fresh client certificate signed by the
+// enrollment CA.
+type CertBundle struct {
+	Cert     string    `json:"cert"`
+	Key      string    `json:"key"`
+	CA       string    `json:"ca"`
+	NotAfter time.Time `json:"not_after"`
+}
+
+// Renew issues a fresh short-lived leaf certificate for an existing enrolled
+// node. The node authenticates with its per-node token, so a compromised
+// node cannot renew another node's certificate. The node store is unchanged.
+func (s *Service) Renew(nodeID, token string) (*CertBundle, error) {
+	if nodeID == "" || token == "" {
+		s.logAudit(audit.Event{Event: "enroll.renew_denied", Outcome: "denied", Detail: "missing node or token"})
+		return nil, ErrUnknownToken
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reloadIfNeeded()
+	node := s.findNodeLocked(nodeID)
+	if node == nil || subtle.ConstantTimeCompare([]byte(node.Token), []byte(token)) != 1 {
+		s.logAudit(audit.Event{Event: "enroll.renew_denied", Outcome: "denied", Node: nodeID, Detail: "unknown node or bad token"})
+		return nil, ErrUnknownToken
+	}
+	bundle, err := s.issueCertLocked()
+	if err != nil {
+		s.logAudit(audit.Event{Event: "enroll.renew_denied", Outcome: "denied", Node: nodeID, Detail: "certificate issue failed"})
+		return nil, err
+	}
+	s.logAudit(audit.Event{Event: "enroll.cert_renewed", Outcome: "success", Node: nodeID})
+	return bundle, nil
+}
+
+// findNodeLocked resolves a node id to its enrolled record, ignoring revoked
+// tokens and links. Caller holds s.mu.
+func (s *Service) findNodeLocked(nodeID string) *NodeInfo {
+	for i := range s.state.Tokens {
+		t := &s.state.Tokens[i]
+		if t.Revoked {
+			continue
+		}
+		if t.Node != nil && t.Node.ID == nodeID {
+			return t.Node
+		}
+		for _, n := range t.Nodes {
+			if n.ID == nodeID {
+				return n
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) certValidity() time.Duration {
+	if s.cfg.CertValidity > 0 {
+		return s.cfg.CertValidity
+	}
+	return DefaultCertValidity
+}
+
+func (s *Service) issueCertLocked() (*CertBundle, error) {
+	if err := s.loadCA(); err != nil {
+		return nil, fmt.Errorf("enroll: load CA: %w", err)
+	}
+	leaf, err := s.ca.NewLeaf(certgen.LeafOptions{CommonName: "agent", Validity: s.certValidity()})
+	if err != nil {
+		return nil, fmt.Errorf("enroll: leaf cert: %w", err)
+	}
+	return &CertBundle{
+		Cert:     string(leaf.CertPEM),
+		Key:      string(leaf.KeyPEM),
+		CA:       string(s.ca.TrustBundlePEM()),
+		NotAfter: leaf.Cert.NotAfter,
+	}, nil
+}
+
 // buildNodeConfig re-issues the node's credential set during the retry
 // window. Node tokens are persisted; leaf private keys are never stored
 // server-side, so a retry re-mints the leaf. That is safe: the relay accepts
 // any CA-signed certificate with CN=agent, and the node token (which the
 // relay DOES persist) is what authenticates the node.
 func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
-	if err := s.loadCA(); err != nil {
-		return nil, fmt.Errorf("enroll: load CA: %w", err)
-	}
-	leaf, err := s.ca.NewLeaf(certgen.LeafOptions{CommonName: "agent"})
+	bundle, err := s.issueCertLocked()
 	if err != nil {
-		return nil, fmt.Errorf("enroll: leaf cert: %w", err)
+		return nil, err
 	}
 	master, err := auth.DecodeEnvelope(s.cfg.E2EKey, 32)
 	if err != nil {
@@ -598,9 +681,9 @@ func (s *Service) buildNodeConfig(node *NodeInfo) (*NodeConfig, error) {
 		Dial:            s.cfg.ZrokDial,
 		ServerName:      s.cfg.ServerName,
 		RelayCandidates: s.relayCandidates(),
-		CA:              string(s.ca.CertPEM),
-		Cert:            string(leaf.CertPEM),
-		Key:             string(leaf.KeyPEM),
+		CA:              bundle.CA,
+		Cert:            bundle.Cert,
+		Key:             bundle.Key,
 		Token:           node.Token,
 		E2EKey:          auth.Encode(nodeKey),
 		KeyID:           node.ID,

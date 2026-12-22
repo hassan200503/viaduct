@@ -214,9 +214,17 @@ README overclaims.
 - **Loopback defaults.** SOCKS5, the optional HTTP proxy and the PC client
 dashboard bind to `127.0.0.1` by default. Keep them there; they have no
   authentication layer of their own. The relay dashboard on the phone hotspot
-  (port 48451) is read-only and requires a bearer token. It uses plain HTTP by
-  default on the local hotspot, so it must not expose secrets or controls.
-  Set `dashboard_tls_cert` and `dashboard_tls_key` to serve it over HTTPS.
+  (port 48451) is read-only and requires a bearer token. It serves plain HTTP
+  on loopback, or on another address only when `dashboard_allow_plain_http:
+  true` is set for a trusted hotspot. Set `dashboard_tls_cert` and
+  `dashboard_tls_key` to serve it over HTTPS.
+- **Signer separation and short-lived node certificates.** Create an offline
+  root with `viaduct ca root`, a relay intermediate with `viaduct ca
+  intermediate`, and configure the relay `enroll.ca_cert` / `enroll.ca_key`
+  with the intermediate files. Enrolled node certificates default to 30 days
+  (`enroll.cert_validity_days`) and renew through the token-authenticated
+  `/node-renew` endpoint before expiry. See
+  [`docs/adr/0005-separated-signer-short-lived-node-certs.md`](docs/adr/0005-separated-signer-short-lived-node-certs.md).
   The optional `audit_log` path writes a JSON Lines security audit trail.
 
 Full protocol, threat discussion and failure-mode table:
@@ -286,7 +294,8 @@ Hard limits of this zero-cost design:
 - The hotspot link uses the phone's internet (mobile data or shared Wi-Fi).
   Viaduct cannot make that radio link faster than it is. Traffic is encrypted
   and routed, but throughput stays bounded by the phone's connection.
-- The dashboard on port 48451 is plain HTTP on the local hotspot; the token
+- The dashboard on port 48451 needs `dashboard_allow_plain_http: true` for
+  plain HTTP on the local hotspot; the token
   and status are not encrypted in transit. It is read-only and exposes no
   keys or controls.
 
@@ -408,9 +417,10 @@ What it shows:
 - Logout, automatic refresh every 2 seconds, stale-data warning, responsive
   phone layout, and a strict Content-Security-Policy with no external assets.
 
-The listener is plain HTTP on the local hotspot, so the token and status are
-not encrypted in transit. Keep port 48451 on the local hotspot and do not
-forward it to the internet. The PC's own client dashboard stays at
+The listener needs `dashboard_allow_plain_http: true` for plain HTTP on the
+local hotspot (or configure dashboard TLS). Plain HTTP means the token and
+status are not encrypted in transit. Keep port 48451 on the local hotspot and
+do not forward it to the internet. The PC's own client dashboard stays at
 `http://127.0.0.1:8787` with no token.
 
 ### Wi-Fi, speed and failure behavior: plain facts
@@ -751,8 +761,9 @@ docs/                  architecture, research decisions, virtual-hardware design
 - **PC client listeners are loopback-only.** SOCKS5, the HTTP proxy and the
   PC client dashboard bind to `127.0.0.1`; do not expose them. The relay
   dashboard on port 48451 listens on the phone hotspot, is read-only and
-  protected by a bearer token; it uses plain HTTP and is not a control
-  surface.
+  protected by a bearer token; it uses plain HTTP only with explicit
+  `dashboard_allow_plain_http: true` (or TLS when configured) and is not a
+  control surface.
 - **The relay runs on the phone and is a single point of failure.** It needs
   the phone to stay awake, Termux to keep running, and the hotspot to stay on.
   Android can stop background apps or sleep the hotspot; battery, heat and OS

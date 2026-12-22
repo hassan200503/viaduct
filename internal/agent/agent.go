@@ -92,6 +92,11 @@ func New(cfg *config.AgentConfig, logger *slog.Logger) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Load the client certificate on each handshake so a renewed short-lived
+	// node certificate takes effect without restarting the process.
+	reloader := newCertReloader(cfg.TLS.Cert, cfg.TLS.Key)
+	tlsCfg.GetClientCertificate = reloader.get
+	tlsCfg.Certificates = nil
 	a := &Agent{cfg: cfg, log: logger, tlsCfg: tlsCfg, token: token, e2eKey: e2eKey, keyID: cfg.KeyID, start: time.Now()}
 	a.egressState.Store(-1)
 	if cfg.EgressInterface != "" {
@@ -130,6 +135,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.log.Info("agent starting",
 		"relay", a.cfg.Relay, "stats", a.cfg.StatsListen, "version", version.Version)
 	go a.egressLoop(ctx)
+	go a.renewLoop(ctx)
 
 	attempt := 0
 	for ctx.Err() == nil {

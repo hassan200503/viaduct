@@ -276,6 +276,7 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 			ZrokDial:        cfg.Enroll.ZrokDial,
 			ZrokToken:       cfg.Enroll.ZrokToken,
 			RelayCandidates: cfg.Enroll.RelayCandidates,
+			CertValidity:    time.Duration(cfg.Enroll.CertValidityDays) * 24 * time.Hour,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("relay: enroll service: %w", err)
@@ -1625,6 +1626,7 @@ func (s *Server) healthHandler() http.Handler {
 	if s.enroll != nil {
 		// Node Wizard: one-click enrollment, install scripts, node binaries
 		// and the live queue. Served on the public HTTPS front-end (zrok).
+		mux.HandleFunc("/node-renew", s.nodeRenewHandler)
 		nodewizard.Handler(mux, s.enroll, s.cfg.Enroll.BinDir, s.nodeStateFunc(), s.recordNodePing)
 	}
 	return healthSecurityHeaders(mux)

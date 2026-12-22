@@ -1,6 +1,6 @@
 module github.com/hassan200503/viaduct
 
-go 1.26.9
+go 1.26.12
 
 require (
 	github.com/xjasonlyu/tun2socks/v2 v2.6.0

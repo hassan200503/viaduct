@@ -1,7 +1,7 @@
 # Multi-stage build for the Viaduct binaries. The runtime stage carries curl,
 # iproute2 (tc netem) and openssl so the same image can be the relay, agent,
 # client, deterministic origin or the end-to-end test driver in CI.
-FROM golang:1.24-alpine AS build
+FROM golang:1.26.12-alpine AS build
 WORKDIR /src
 COPY go.mod ./
 COPY . .

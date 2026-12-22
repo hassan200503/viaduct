@@ -36,6 +36,10 @@ Do not open a public issue for a security problem.
   strict sequence numbers. The relay forwards ciphertext only.
 - Per-node enrollment credentials; revoking a shared wizard link revokes its
   nodes.
+- Enrolled node certificates are short-lived (default 30 days) and renew
+  automatically with the per-node token. Renewal and denial are audited.
+- The root CA can stay offline. The relay holds only an intermediate CA
+  (path length 0) when the operator uses `viaduct ca`.
 - Relay auth and dashboard token failures are limited per remote IP (default:
   10 failures per 5 minutes) and written to the audit log when `audit_log` is
   set.
@@ -43,14 +47,14 @@ Do not open a public issue for a security problem.
 
 ## Security properties we do not claim yet
 
-- Automatic key rotation or per-session keys from independent device key
-  pairs. Enrolled nodes now receive a per-node derived `e2e_key`; legacy nodes
-  keep the shared-key fallback until re-enrolled.
+- Automated end-to-end key rotation with overlap. Enrolled nodes now receive a
+  per-node derived `e2e_key`; legacy nodes keep the shared-key fallback until
+  re-enrolled.
 - User identity, SSO/OIDC, MFA, RBAC or per-user policy.
-- Authenticated admin write actions, OIDC/RBAC policy, or signer separation.
-  Dashboard TLS is optional through `dashboard_tls_cert` / `dashboard_tls_key`;
-  plain HTTP is still the default.
-- Automatic certificate or key rotation.
+- Authenticated admin write actions or OIDC/RBAC policy.
+- Dashboard TLS is optional through `dashboard_tls_cert` / `dashboard_tls_key`.
+  Plain HTTP is allowed only on loopback or with an explicit
+  `dashboard_allow_plain_http: true` setting.
 - High availability, multi-relay failover or backup/restore tooling.
 - Traffic analysis resistance.
 - Protection against a compromised endpoint.
@@ -59,16 +63,21 @@ Do not open a public issue for a security problem.
 
 1. Keep private keys and `secrets/` off version control. Never paste tokens
    into issues, chat or logs.
-2. Keep the CA private key off the relay and phone host. The current build can
-   hold it for enrollment; the roadmap moves signing to an offline or separate
-   signer role.
+2. Keep the root CA private key offline. Create it with `viaduct ca root`,
+   sign a two-year intermediate with `viaduct ca intermediate`, and configure
+   the relay's `enroll.ca_cert` / `enroll.ca_key` with the intermediate files
+   and `tls.ca` with the root certificate. Issue the relay server certificate
+   from the intermediate with `viaduct ca leaf --server`.
 3. Set `audit_log` in `relay.json`, ship the JSON Lines file to your SIEM or
    log store, and review `auth.failed`, `auth.rate_limited`,
-   `dashboard.auth_failed` and `node.*` events.
+   `dashboard.auth_failed`, `enroll.cert_renewed`, `enroll.renew_denied` and
+   `node.*` events.
 4. Leave `geo_lookup` off unless you accept that node public IPs are sent to a
    third-party service over plain HTTP.
-5. Keep the relay dashboard on a trusted network. It uses plain HTTP on the
-   phone hotspot and a bearer token; do not expose it to the internet.
+5. Enable dashboard TLS (`dashboard_tls_cert` / `dashboard_tls_key`) on any
+   untrusted network. Plain HTTP on a non-loopback address now fails config
+   validation unless `dashboard_allow_plain_http: true` is set. Do not expose
+   the dashboard to the internet.
 6. Keep SOCKS5, HTTP proxy and client dashboard listeners on loopback.
 7. Set `auth_max_failures` lower than the default for internet-facing relays
    if your clients retry slowly, and monitor `auth.rate_limited`.

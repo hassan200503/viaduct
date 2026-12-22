@@ -45,10 +45,15 @@ type RelayConfig struct {
 	DashboardToken string `json:"dashboard_token,omitempty"`
 	// DashboardTLSCert and DashboardTLSKey enable HTTPS on the dashboard
 	// listener. Set both or neither; relative paths resolve against the
-	// config file directory. Without them the dashboard serves plain HTTP
-	// and must stay on a trusted local network.
+	// config file directory. Without them the dashboard may serve plain
+	// HTTP only on a loopback address, or when DashboardAllowPlainHTTP is
+	// explicitly set.
 	DashboardTLSCert string `json:"dashboard_tls_cert,omitempty"`
 	DashboardTLSKey  string `json:"dashboard_tls_key,omitempty"`
+	// DashboardAllowPlainHTTP permits the dashboard to serve plain HTTP on a
+	// non-loopback address. This is an explicit risk acceptance for trusted
+	// LANs and hotspots; prefer dashboard TLS for anything else.
+	DashboardAllowPlainHTTP bool `json:"dashboard_allow_plain_http,omitempty"`
 	// AuditLog is an optional path for the append-only JSON Lines security
 	// audit log. Relative paths resolve against the config file directory.
 	// When empty, auditing is off.
@@ -109,6 +114,9 @@ type EnrollConfig struct {
 	BinDir     string `json:"bin_dir"`              // directory of downloadable node binaries
 	StateFile  string `json:"state_file"`           // token/node store (JSON), e.g. run/wizard/tokens.json
 	MaxNodes   int    `json:"max_nodes,omitempty"`
+	// CertValidityDays is the lifetime of newly issued node certificates.
+	// Zero uses 30 days. Nodes renew automatically before expiry.
+	CertValidityDays int `json:"cert_validity_days,omitempty"`
 	// RelayCandidates are additional relay addresses handed to every
 	// enrolled node. The relay auto-appends its private LAN addresses at
 	// enroll time so a node on the same network can reach the relay even
@@ -412,6 +420,11 @@ func LoadRelay(path string) (*RelayConfig, error) {
 	if c.DashboardTLSCert != "" && c.DashboardListen == "" {
 		return nil, errors.New("config: dashboard TLS requires dashboard_listen")
 	}
+	if c.DashboardListen != "" && c.DashboardTLSCert == "" && !c.DashboardAllowPlainHTTP {
+		if err := requireLoopback("dashboard_listen", c.DashboardListen); err != nil {
+			return nil, errors.New("config: dashboard_listen needs dashboard_tls_cert and dashboard_tls_key for a non-loopback address (or set dashboard_allow_plain_http: true for a trusted local network)")
+		}
+	}
 	if c.DashboardTLSCert != "" {
 		for name, p := range map[string]string{"dashboard_tls_cert": c.DashboardTLSCert, "dashboard_tls_key": c.DashboardTLSKey} {
 			resolved := filepath.Clean(p)
@@ -573,6 +586,12 @@ func validateEnroll(e *EnrollConfig) error {
 	}
 	if e.MaxNodes == 0 {
 		e.MaxNodes = 16
+	}
+	if e.CertValidityDays < 0 || e.CertValidityDays > 3650 {
+		return fmt.Errorf("config: enroll.cert_validity_days must be between 0 and 3650 (0 uses the 30-day default)")
+	}
+	if e.CertValidityDays == 0 {
+		e.CertValidityDays = 30
 	}
 	if e.BinDir == "" {
 		e.BinDir = filepath.Join(filepath.Dir(e.StateFile), "bin")

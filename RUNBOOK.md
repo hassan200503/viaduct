@@ -56,6 +56,36 @@ Notes:
 
 ---
 
+## 0b. Hardened PKI: offline root, relay intermediate, short-lived node certs
+
+On a new deployment, keep the root key offline and give the relay only an
+intermediate CA (ADR 0005):
+
+```powershell
+.\viaduct.exe ca root --out root-ca.pem --key-out root-ca-key.pem
+# move root-ca-key.pem offline after this step
+.\viaduct.exe ca intermediate --root root-ca.pem --root-key root-ca-key.pem `
+  --out intermediate-ca.pem --key-out intermediate-ca-key.pem
+.\viaduct.exe ca leaf --ca intermediate-ca.pem --ca-key intermediate-ca-key.pem `
+  --cn relay.example --dns relay.example --server `
+  --out relay.pem --key-out relay-key.pem
+```
+
+In `relay.json`: set `tls.ca` to `root-ca.pem`, `tls.cert` to `relay.pem`,
+`tls.key` to `relay-key.pem`, `enroll.ca_cert` to `intermediate-ca.pem`, and
+`enroll.ca_key` to `intermediate-ca-key.pem`. Set `enroll.cert_validity_days`
+if 30 days is not wanted. Existing single-CA deployments continue to work.
+
+Enrolled agents renew their own certificate through `POST /node-renew` when
+less than one third of the lifetime remains. The agent needs `ping_url` in its
+config (the wizard installer sets it). Review `enroll.cert_renewed` and
+`enroll.renew_denied` in the audit log.
+
+On redeploy of the existing phone relay: its dashboard listens on
+`0.0.0.0:48451` without TLS, so add `"dashboard_allow_plain_http": true` to
+`relay.json` for the trusted hotspot (or configure `dashboard_tls_cert` and
+`dashboard_tls_key`).
+
 ## 0c. Node Wizard (one-click enrolled egress nodes)
 
 The node wizard turns any spare Android phone (Termux), Linux shell or Windows

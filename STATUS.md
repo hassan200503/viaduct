@@ -2,6 +2,36 @@
 
 Updated: 2026-12-22
 
+## State as of 2026-12-22: Phase 1 signer separation and short-lived node certs
+
+- Dependency and CI fix: Go floor raised to 1.26.12, `golang.org/x/net` to
+  v0.65.0 (plus x/crypto, x/sys, x/time), and the Docker build image to
+  `golang:1.26.12-alpine`. Local `govulncheck ./...` now reports no issues.
+- Separated signer (ADR 0005): `certgen` supports an offline root with a
+  path-length-0 intermediate CA, trust-bundle extraction and certificate
+  chains in leaf files. New CLI: `viaduct ca root`, `viaduct ca intermediate`,
+  `viaduct ca leaf`. Existing single-CA files load unchanged.
+- Short-lived node certificates: `enroll.cert_validity_days` (default 30,
+  max 3650) caps enrolled leaf lifetime. `POST /node-renew` on the relay
+  health/wizard listener returns a fresh certificate bundle only after a
+  constant-time per-node token check. Events `enroll.cert_renewed` and
+  `enroll.renew_denied` are audited without tokens.
+- Agent auto-renewal: the agent checks twice a day, renews when less than one
+  third of certificate lifetime remains, retries every 15 minutes, writes
+  files atomically, and reloads the client certificate on later handshakes.
+- Plain-HTTP dashboard hardening: a non-loopback dashboard listener without
+  TLS now fails config validation unless `dashboard_allow_plain_http: true`
+  is set. Loopback listeners still work without TLS.
+- Tests added for the intermediate chain, renewal authorization and audit,
+  the relay renewal handler, agent renewal/reload, config validation and
+  cert validity bounds. Verified locally: gofmt, vet, build and full
+  `go test ./... -count=1` (results recorded in the commit message). Remote
+  CI results were not checked yet.
+- The live phone/PC deployment was not changed. Its dashboard listens on
+  `0.0.0.0:48451` without TLS, so the next redeploy needs
+  `dashboard_allow_plain_http: true` or dashboard TLS. Existing long-lived
+  node certificates keep working; new enrollments get 30-day certificates.
+
 ## State as of 2026-12-22: Phase 1 security slice
 
 - Per-node end-to-end keys (ADR 0004): the enrollment service derives each

@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,13 +129,23 @@ func TestLoadRelayDashboardValidation(t *testing.T) {
 			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
 			`"agent_token":"` + testToken(1) + `","client_token":"` + testToken(2) + `"` + extra + `}`
 	}
-	path := writeConfig(t, dir, "dash.json", base(`,"dashboard_listen":"0.0.0.0:48451","dashboard_token":"abcdefghijklmnopqrstuvwxyz123456"`))
+	path := writeConfig(t, dir, "dash.json", base(`,"dashboard_listen":"0.0.0.0:48451","dashboard_token":"abcdefghijklmnopqrstuvwxyz123456","dashboard_allow_plain_http":true`))
 	c, err := LoadRelay(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.DashboardListen != "0.0.0.0:48451" || c.DashboardToken == "" {
-		t.Fatalf("dashboard settings = %q / present=%v", c.DashboardListen, c.DashboardToken != "")
+	if c.DashboardListen != "0.0.0.0:48451" || c.DashboardToken == "" || !c.DashboardAllowPlainHTTP {
+		t.Fatalf("dashboard settings = %q / present=%v / plain=%v", c.DashboardListen, c.DashboardToken != "", c.DashboardAllowPlainHTTP)
+	}
+	// Plain HTTP on a loopback address needs no opt-in; a non-loopback
+	// address without TLS requires the explicit risk acceptance.
+	loop := writeConfig(t, dir, "loop.json", base(`,"dashboard_listen":"127.0.0.1:48451","dashboard_token":"abcdefghijklmnopqrstuvwxyz123456"`))
+	if _, err := LoadRelay(loop); err != nil {
+		t.Fatalf("loopback plain dashboard rejected: %v", err)
+	}
+	wide := writeConfig(t, dir, "wide.json", base(`,"dashboard_listen":"0.0.0.0:48451","dashboard_token":"abcdefghijklmnopqrstuvwxyz123456"`))
+	if _, err := LoadRelay(wide); err == nil || !strings.Contains(err.Error(), "dashboard_allow_plain_http") {
+		t.Fatalf("non-loopback plain dashboard error = %v", err)
 	}
 	cases := []struct {
 		name, extra, wantErr string
@@ -408,6 +419,34 @@ func TestLoadRelayNodeHealth(t *testing.T) {
 	path = writeConfig(t, dir, "negative.json", relayBody(`,"node_health":{"egress_timeout_seconds":-1}`))
 	if _, err := LoadRelay(path); err == nil || !strings.Contains(err.Error(), "egress_timeout_seconds") {
 		t.Fatalf("negative timeout error = %v", err)
+	}
+}
+
+func TestLoadEnrollCertValidityDays(t *testing.T) {
+	dir := t.TempDir()
+	enrollBase := `"base_url":"https://wiz.example.test","relay_addr":"127.0.0.1:7443","server_name":"localhost",` +
+		`"ca_cert":"ca.pem","ca_key":"ca.pem","e2e_key":"` + testE2EKey(3) + `","state_file":"tokens.json"`
+	path := writeConfig(t, dir, "default.json", relayBody(`,"enroll":{`+enrollBase+`}`))
+	c, err := LoadRelay(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Enroll.CertValidityDays != 30 {
+		t.Fatalf("default cert_validity_days = %d, want 30", c.Enroll.CertValidityDays)
+	}
+	path = writeConfig(t, dir, "short.json", relayBody(`,"enroll":{`+enrollBase+`,"cert_validity_days":7}`))
+	c, err = LoadRelay(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Enroll.CertValidityDays != 7 {
+		t.Fatalf("cert_validity_days = %d, want 7", c.Enroll.CertValidityDays)
+	}
+	for _, bad := range []int{-1, 3651} {
+		path = writeConfig(t, dir, fmt.Sprintf("bad%d.json", bad), relayBody(fmt.Sprintf(`,"enroll":{%s,"cert_validity_days":%d}`, enrollBase, bad)))
+		if _, err := LoadRelay(path); err == nil || !strings.Contains(err.Error(), "cert_validity_days") {
+			t.Fatalf("cert_validity_days=%d error = %v", bad, err)
+		}
 	}
 }
 

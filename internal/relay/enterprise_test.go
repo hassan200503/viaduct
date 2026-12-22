@@ -18,6 +18,7 @@ import (
 	"github.com/hassan200503/viaduct/internal/audit"
 	"github.com/hassan200503/viaduct/internal/certgen"
 	"github.com/hassan200503/viaduct/internal/config"
+	"github.com/hassan200503/viaduct/internal/enroll"
 	"github.com/hassan200503/viaduct/internal/link"
 	"github.com/hassan200503/viaduct/internal/proto"
 )
@@ -229,5 +230,109 @@ func TestDashboardAuditDoesNotLeakToken(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "super-secret") {
 		t.Fatal("audit log leaked the dashboard token")
+	}
+}
+
+func TestNodeRenewHandler(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := certgen.NewCA("viaduct-renew-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert := filepath.Join(dir, "ca.pem")
+	caKey := filepath.Join(dir, "ca-key.pem")
+	if err := os.WriteFile(caCert, ca.CertPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caKey, ca.KeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	al, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	defer al.Close()
+	svc, err := enroll.New(enroll.EnrollOptions{
+		BaseURL:      "https://wiz.example.test",
+		RelayAddr:    "127.0.0.1:7443",
+		ServerName:   "localhost",
+		CACertPath:   caCert,
+		CAKeyPath:    caKey,
+		E2EKey:       "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		StateFile:    filepath.Join(dir, "tokens.json"),
+		MaxNodes:     2,
+		Audit:        al,
+		CertValidity: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("enroll.New: %v", err)
+	}
+	tokens, err := svc.Mint(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := svc.Enroll(tokens[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{
+		cfg:    &config.RelayConfig{Enroll: &config.EnrollConfig{BinDir: t.TempDir()}},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		enroll: svc,
+		audit:  al,
+	}
+	h := s.healthHandler()
+	do := func(method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/node-renew", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := do(http.MethodGet, "")
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /node-renew = %d, want 405", rec.Code)
+	}
+	good := `{"node_id":"` + cfg.NodeID + `","token":"` + cfg.Token + `"}`
+	rec = do(http.MethodPost, good)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /node-renew = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	var bundle enroll.CertBundle
+	if err := json.Unmarshal(rec.Body.Bytes(), &bundle); err != nil {
+		t.Fatalf("decode bundle: %v", err)
+	}
+	if bundle.Cert == "" || bundle.Key == "" || bundle.CA == "" || bundle.NotAfter.IsZero() {
+		t.Fatalf("incomplete bundle: %+v", bundle)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("renewal response missing Cache-Control: no-store")
+	}
+	if rec := do(http.MethodPost, `{"node_id":"`+cfg.NodeID+`","token":"wrong"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("bad token status = %d, want 403", rec.Code)
+	}
+	if rec := do(http.MethodPost, `{"node_id":"`+cfg.NodeID+`"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing token status = %d, want 400", rec.Code)
+	}
+	_ = al.Close()
+	events := readAuditEvents(t, auditPath)
+	renewed, denied := 0, 0
+	for _, ev := range events {
+		switch ev.Event {
+		case "enroll.cert_renewed":
+			renewed++
+		case "enroll.renew_denied":
+			denied++
+		}
+	}
+	if renewed != 1 || denied < 1 {
+		t.Fatalf("renewal audit events: renewed=%d denied=%d", renewed, denied)
+	}
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), cfg.Token) || strings.Contains(string(raw), tokens[0]) {
+		t.Fatal("audit log leaked a node or wizard token")
 	}
 }

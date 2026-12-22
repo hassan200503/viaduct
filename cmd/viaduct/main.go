@@ -36,7 +36,7 @@ func main() {
 // knownCommands is the set of first tokens run() dispatches on.
 var knownCommands = map[string]bool{
 	"relay": true, "agent": true, "client": true, "tun": true, "init": true,
-	"node-init": true, "enroll": true, "version": true, "argv": true,
+	"node-init": true, "enroll": true, "ca": true, "version": true, "argv": true,
 	"dns": true, "help": true, "-version": true, "--version": true,
 	"-h": true, "--help": true,
 }
@@ -79,6 +79,8 @@ func run(args []string) int {
 		return runNodeInit(args[1:])
 	case "enroll":
 		return runEnroll(args[1:])
+	case "ca":
+		return runCA(args[1:])
 	case "version", "-version", "--version":
 		return runVersion(args[1:])
 	case "argv":
@@ -106,6 +108,7 @@ Usage:
   viaduct init     --relay-host HOST [--relay-ip IP ...] [--out DIR]
   viaduct node-init -config node.json -dir DIR   (install scripts; writes agent config)
   viaduct enroll   -config relay.json [-n 3] [-list] [-revoke ID]
+  viaduct ca       root | intermediate | leaf   (offline root and relay CA)
   viaduct version  [-json]
   viaduct dns      [-json] HOST...
 

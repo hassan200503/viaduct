@@ -3,6 +3,8 @@ package enroll
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -456,5 +458,98 @@ func TestEnrolledNodesGetDerivedKeys(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("node %s key is not the expected derived key", c.NodeID)
 		}
+	}
+}
+
+func TestEnrollShortLivedCertAndRenew(t *testing.T) {
+	svc := testService(t)
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	al, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	defer al.Close()
+	svc.cfg.Audit = al
+	svc.cfg.CertValidity = 48 * time.Hour
+
+	tokens, err := svc.Mint(1)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	cfg, err := svc.Enroll(tokens[0])
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	first, err := tls.X509KeyPair([]byte(cfg.Cert), []byte(cfg.Key))
+	if err != nil {
+		t.Fatalf("enrolled cert is not a valid key pair: %v", err)
+	}
+	firstCert, err := x509.ParseCertificate(first.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left := time.Until(firstCert.NotAfter); left > 49*time.Hour || left < 47*time.Hour {
+		t.Fatalf("enrolled cert remaining validity = %v, want about 48h", left)
+	}
+
+	svc.cfg.CertValidity = 24 * time.Hour
+	bundle, err := svc.Renew(cfg.NodeID, cfg.Token)
+	if err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+	second, err := tls.X509KeyPair([]byte(bundle.Cert), []byte(bundle.Key))
+	if err != nil {
+		t.Fatalf("renewed cert is not a valid key pair: %v", err)
+	}
+	secondCert, err := x509.ParseCertificate(second.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondCert.SerialNumber.Cmp(firstCert.SerialNumber) == 0 {
+		t.Fatal("renewal returned the same certificate serial")
+	}
+	if left := time.Until(secondCert.NotAfter); left > 25*time.Hour || left < 23*time.Hour {
+		t.Fatalf("renewed cert remaining validity = %v, want about 24h", left)
+	}
+	if bundle.CA == "" || bundle.NotAfter.IsZero() {
+		t.Fatalf("renewal bundle missing CA or not_after: %+v", bundle)
+	}
+	if _, err := svc.Renew(cfg.NodeID, "wrong-token"); !errors.Is(err, ErrUnknownToken) {
+		t.Fatalf("renew with wrong token error = %v", err)
+	}
+	if _, err := svc.Renew("node-99", cfg.Token); !errors.Is(err, ErrUnknownToken) {
+		t.Fatalf("renew unknown node error = %v", err)
+	}
+	if ok, err := svc.Revoke(cfg.NodeID); err != nil || !ok {
+		t.Fatalf("Revoke = %v, %v", ok, err)
+	}
+	if _, err := svc.Renew(cfg.NodeID, cfg.Token); !errors.Is(err, ErrUnknownToken) {
+		t.Fatalf("renew revoked node error = %v", err)
+	}
+
+	_ = al.Close()
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if strings.Contains(string(raw), tokens[0]) || strings.Contains(string(raw), cfg.Token) {
+		t.Fatal("audit log leaked a wizard or node token")
+	}
+	var renewed, denied int
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		var ev audit.Event
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			t.Fatalf("bad audit line %q: %v", sc.Text(), err)
+		}
+		switch ev.Event {
+		case "enroll.cert_renewed":
+			renewed++
+		case "enroll.renew_denied":
+			denied++
+		}
+	}
+	if renewed != 1 || denied < 3 {
+		t.Fatalf("renewal audit events: renewed=%d denied=%d, want 1 and >=3", renewed, denied)
 	}
 }

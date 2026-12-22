@@ -210,3 +210,78 @@ var errTimeout = &timeoutError{}
 type timeoutError struct{}
 
 func (*timeoutError) Error() string { return "timeout waiting for TLS handshake" }
+
+func TestIntermediateCAChain(t *testing.T) {
+	root, err := NewCA("Viaduct Root CA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Intermediate() {
+		t.Fatal("root CA reported as intermediate")
+	}
+	inter, err := NewIntermediate(root, "Viaduct Relay CA")
+	if err != nil {
+		t.Fatalf("NewIntermediate: %v", err)
+	}
+	if !inter.Intermediate() {
+		t.Fatal("intermediate CA not marked as intermediate")
+	}
+	if string(inter.TrustBundlePEM()) != string(root.CertPEM) {
+		t.Fatal("intermediate trust bundle is not the root certificate")
+	}
+	leaf, err := inter.NewLeaf(LeafOptions{CommonName: "agent", Validity: 24 * time.Hour})
+	if err != nil {
+		t.Fatalf("NewLeaf: %v", err)
+	}
+	kp, err := tls.X509KeyPair(leaf.CertPEM, leaf.KeyPEM)
+	if err != nil {
+		t.Fatalf("leaf chain is not a valid key pair: %v", err)
+	}
+	if len(kp.Certificate) != 2 {
+		t.Fatalf("leaf chain has %d certificates, want 2 (leaf + intermediate)", len(kp.Certificate))
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root.Cert)
+	inters := x509.NewCertPool()
+	inters.AddCert(inter.Cert)
+	if _, err := leaf.Cert.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: inters,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		t.Fatalf("leaf does not chain to root via intermediate: %v", err)
+	}
+	if left := time.Until(leaf.Cert.NotAfter); left > 26*time.Hour || left < 22*time.Hour {
+		t.Fatalf("leaf validity = %v, want about 24h", left)
+	}
+	if _, err := NewIntermediate(inter, "Nested CA"); err == nil {
+		t.Fatal("intermediate CA with path length 0 signed another CA")
+	}
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "intermediate.pem")
+	keyPath := filepath.Join(dir, "intermediate-key.pem")
+	chainPEM := append(append([]byte(nil), inter.CertPEM...), inter.ChainPEM...)
+	if err := WriteFile(certPath, chainPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(keyPath, inter.KeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadCA(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("LoadCA intermediate chain: %v", err)
+	}
+	if !loaded.Intermediate() {
+		t.Fatal("loaded intermediate lost its parent chain")
+	}
+	leaf2, err := loaded.NewLeaf(LeafOptions{CommonName: "agent", Validity: time.Hour})
+	if err != nil {
+		t.Fatalf("NewLeaf from loaded intermediate: %v", err)
+	}
+	if _, err := leaf2.Cert.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: inters,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		t.Fatalf("reloaded intermediate leaf does not verify: %v", err)
+	}
+}

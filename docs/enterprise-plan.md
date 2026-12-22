@@ -1,10 +1,12 @@
 # Viaduct Enterprise Plan (Final)
 
 Date: 2026-12-22
-Status: Approved direction. Phase 0, per-node E2E key derivation, enrollment
-and admin audit events, HTTP listener hardening and optional dashboard TLS are
-implemented. Remaining Phase 1 items: signer separation, short-lived node
-certificates, key rotation, and removal of the plain-HTTP default. Nothing in
+Status: Approved direction. Phase 0 is done. Phase 1 is nearly complete:
+per-node E2E keys (ADR 0004), enrollment/renewal audit events, HTTP listener
+hardening, optional dashboard TLS, explicit plain-HTTP dashboard opt-in,
+separated offline-root/intermediate signer and short-lived renewable node
+certificates (ADR 0005) are implemented. Remaining Phase 1 item: automated E2E
+key rotation with overlap. Phase 2 identity and policy is next. Nothing in
 this document is a certification claim.
 
 ## 1. Honest baseline
@@ -138,22 +140,21 @@ Planned technical changes:
 - Exit criteria: docs match code; `go test ./...` passes; CI includes
   `govulncheck` and CodeQL; no unverified enterprise claims remain.
 
-### Phase 1: Security foundations (in progress)
+### Phase 1: Security foundations (almost complete)
 
-- Per-device E2E keys with key IDs: done (ADR 0004). Per-session keys and
-  rotation overlap: open.
-- Enrollment mint/use/revoke and admin actions are audited; audit events for
-  node connect/queue already exist.
+- Per-device E2E keys with key IDs: done (ADR 0004). Automated key rotation
+  with overlap: open.
+- Enrollment mint/use/revoke, certificate renewal and admin actions are
+  audited; audit events for node connect/queue already exist.
 - HTTP listeners have header limits, method guards and security headers;
-  dashboard TLS is opt-in. Plain-HTTP default removal: open.
-- Move CA signing off the relay host; short-lived node certificates: open.
-- Remove all plain-HTTP control surfaces by default (dashboard TLS or
-  loopback-only), and remove the third-party geolocation code or keep it
-  strictly opt-in behind HTTPS.
-- Add audit events for enrollment mint/use/revoke and admin actions.
-- Add security headers and request size limits on all HTTP listeners.
+  dashboard TLS is opt-in. Plain HTTP is allowed only on loopback or with the
+  explicit `dashboard_allow_plain_http: true` risk acceptance.
+- Offline root CA and intermediate relay CA; short-lived node certificates
+  (default 30 days) with token-authenticated renewal: done (ADR 0005).
+- Geolocation remains strictly opt-in and off by default.
 - Exit criteria: key compromise of one node does not expose another node's
   traffic; replay and downgrade tests pass; threat model updated and tested.
+  The remaining key-rotation item keeps this phase open.
 
 ### Phase 2: Identity and policy MVP
 
