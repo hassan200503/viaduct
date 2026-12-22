@@ -25,8 +25,10 @@ Updated: 2026-12-22
 - Tests added for the intermediate chain, renewal authorization and audit,
   the relay renewal handler, agent renewal/reload, config validation and
   cert validity bounds. Verified locally: gofmt, vet, build and full
-  `go test ./... -count=1` (results recorded in the commit message). Remote
-  CI results were not checked yet.
+  `go test ./... -count=1`. Remote CI on commit 4549fa9 passed all jobs
+  (gofmt, vet, build, race tests, govulncheck, cross-compiles, CodeQL and
+  Docker clean + impaired e2e). The Docker impaired-netem 24-channel check
+  failed once as a timing flake and passed on rerun.
 - The live phone/PC deployment was not changed. Its dashboard listens on
   `0.0.0.0:48451` without TLS, so the next redeploy needs
   `dashboard_allow_plain_http: true` or dashboard TLS. Existing long-lived
