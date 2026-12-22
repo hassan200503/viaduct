@@ -6,9 +6,28 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hassan200503/viaduct/internal/auth"
 )
+
+func TestRelayAuthLimitDefaultsAndDisable(t *testing.T) {
+	c := &RelayConfig{}
+	max, window := c.AuthLimit()
+	if max != DefaultRelayAuthMaxFailures || window != DefaultAuthFailureWindow {
+		t.Fatalf("defaults = (%d, %v), want (%d, %v)", max, window, DefaultRelayAuthMaxFailures, DefaultAuthFailureWindow)
+	}
+	c = &RelayConfig{AuthMaxFailures: -1, AuthFailureWindowSeconds: 60}
+	max, window = c.AuthLimit()
+	if max != 0 || window != time.Minute {
+		t.Fatalf("disabled = (%d, %v), want (0, 1m)", max, window)
+	}
+	c = &RelayConfig{AuthMaxFailures: 3, AuthFailureWindowSeconds: 30}
+	max, window = c.AuthLimit()
+	if max != 3 || window != 30*time.Second {
+		t.Fatalf("custom = (%d, %v), want (3, 30s)", max, window)
+	}
+}
 
 func testToken(fill byte) string {
 	return auth.Encode(bytes.Repeat([]byte{fill}, auth.TokenLen))

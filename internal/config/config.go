@@ -42,13 +42,28 @@ type RelayConfig struct {
 	DashboardListen string `json:"dashboard_listen,omitempty"`
 	// DashboardToken is the bearer token browsers enter once on the relay
 	// dashboard. Never log or commit it.
-	DashboardToken string            `json:"dashboard_token,omitempty"`
-	TLS            TLSFiles          `json:"tls"`
-	AgentToken     string            `json:"agent_token"`
-	ClientToken    string            `json:"client_token"`
-	LogLevel       string            `json:"log_level"`
-	Enroll         *EnrollConfig     `json:"enroll,omitempty"`
-	NodeHealth     *NodeHealthConfig `json:"node_health,omitempty"`
+	DashboardToken string `json:"dashboard_token,omitempty"`
+	// AuditLog is an optional path for the append-only JSON Lines security
+	// audit log. Relative paths resolve against the config file directory.
+	// When empty, auditing is off.
+	AuditLog string `json:"audit_log,omitempty"`
+	// GeoLookup enables the optional third-party city/country lookup for
+	// node public IPs. It is off by default because it sends each node's
+	// public IP to an external service over plain HTTP.
+	GeoLookup bool `json:"geo_lookup,omitempty"`
+	// AuthMaxFailures is the number of failed mTLS token proofs allowed per
+	// remote IP before further attempts are refused. Zero uses the default
+	// of 10; a negative value disables the limit.
+	AuthMaxFailures int `json:"auth_max_failures,omitempty"`
+	// AuthFailureWindowSeconds is how long a failure count is kept. Zero
+	// uses the default of 300 seconds. Must be positive.
+	AuthFailureWindowSeconds int               `json:"auth_failure_window_seconds,omitempty"`
+	TLS                      TLSFiles          `json:"tls"`
+	AgentToken               string            `json:"agent_token"`
+	ClientToken              string            `json:"client_token"`
+	LogLevel                 string            `json:"log_level"`
+	Enroll                   *EnrollConfig     `json:"enroll,omitempty"`
+	NodeHealth               *NodeHealthConfig `json:"node_health,omitempty"`
 }
 
 // NodeHealthConfig controls relay-side node health supervision. The relay
@@ -321,6 +336,30 @@ func allDigits(s string) bool {
 	return s != ""
 }
 
+// DefaultRelayAuthMaxFailures is the default failed-proof limit per remote
+// IP for a relay.
+const DefaultRelayAuthMaxFailures = 10
+
+// DefaultAuthFailureWindow is the default failure counting window.
+const DefaultAuthFailureWindow = 300 * time.Second
+
+// AuthLimit returns the effective per-IP failed authentication limit and its
+// window. A limit of 0 means the limit is disabled.
+func (c *RelayConfig) AuthLimit() (int, time.Duration) {
+	max := c.AuthMaxFailures
+	switch {
+	case max == 0:
+		max = DefaultRelayAuthMaxFailures
+	case max < 0:
+		max = 0
+	}
+	window := time.Duration(c.AuthFailureWindowSeconds) * time.Second
+	if window <= 0 {
+		window = DefaultAuthFailureWindow
+	}
+	return max, window
+}
+
 // LoadRelay reads, validates and resolves a relay configuration.
 func LoadRelay(path string) (*RelayConfig, error) {
 	var c RelayConfig
@@ -351,6 +390,19 @@ func LoadRelay(path string) (*RelayConfig, error) {
 		}
 	} else if c.DashboardToken != "" {
 		return nil, errors.New("config: dashboard_token requires dashboard_listen")
+	}
+	if c.AuthMaxFailures < -1 {
+		return nil, errors.New("config: auth_max_failures must be >= -1 (-1 disables the limit)")
+	}
+	if c.AuthFailureWindowSeconds < 0 {
+		return nil, errors.New("config: auth_failure_window_seconds must be >= 0")
+	}
+	if c.AuditLog != "" {
+		p := filepath.Clean(c.AuditLog)
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(filepath.Dir(path), p)
+		}
+		c.AuditLog = p
 	}
 	if err := resolveTLS(path, &c.TLS, true); err != nil {
 		return nil, err

@@ -1,6 +1,33 @@
 # Status
 
-Updated: 2026-12-21
+Updated: 2026-12-22
+
+## State as of 2026-12-22: enterprise foundation
+
+- Added `internal/audit`: append-only JSON Lines audit log (0600, rotates at
+  8 MiB, sanitizes control characters, omits empty fields). Relay config
+  option `audit_log`; empty disables auditing. Events: `auth.success`,
+  `auth.failed`, `auth.rate_limited`, `peer.replaced`, `dashboard.auth_failed`,
+  `dashboard.rate_limited`, `node.promoted`, `node.failover`, `node.switch`,
+  `node.revoked`. Tests assert no token appears in the log.
+- Added per-IP failure limiting for relay authentication and relay dashboard
+  tokens (default 10 failures / 300 s). Dashboard API returns HTTP 429 with
+  `Retry-After` while blocked. Config: `auth_max_failures` (negative disables)
+  and `auth_failure_window_seconds`. Successful auth resets the counter.
+- Geolocation lookup is now opt-in (`geo_lookup`, default false), so no node
+  public IP is sent to `ip-api.com` unless the operator enables it.
+- Added governance docs: `docs/enterprise-plan.md` (final researched plan),
+  `docs/threat-model.md`, `SECURITY.md`, `CONTRIBUTING.md`,
+  `.github/CODEOWNERS` and ADRs 0001-0003 under `docs/adr/`.
+- Added CI security checks: `govulncheck` job, CodeQL workflow and Dependabot.
+  Version bumped to `0.2.0-dev`.
+- The live phone-hosted deployment was not changed. Its existing config does
+  not set `audit_log` or `geo_lookup`, so after a future redeploy the
+  dashboard location labels will be blank until the operator opts in.
+- Verified locally: see the branch commit message and CI results for gofmt,
+  vet, build, tests and govulncheck.
+
+## State as of 2026-12-21: phone-hosted relay + Viaduct hotspot
 
 ## State as of 2026-12-21: phone-hosted relay + Viaduct hotspot
 

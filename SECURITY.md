@@ -1,0 +1,79 @@
+# Security Policy
+
+## Project status
+
+Viaduct is pre-1.0 software. It has not had an independent security audit,
+penetration test or certification. Do not describe it as "enterprise-ready",
+ISO 27001 certified or SOC 2 compliant. The phased plan to close that gap is
+in [`docs/enterprise-plan.md`](docs/enterprise-plan.md). The threat model is in
+[`docs/threat-model.md`](docs/threat-model.md).
+
+## Report a vulnerability
+
+Do not open a public issue for a security problem.
+
+- Use GitHub private vulnerability reporting on this repository
+  (**Security -> Report a vulnerability**).
+- Include: affected version or commit, role (relay, agent, client, tun,
+  enrollment), steps to reproduce, impact, and any suggested fix.
+- Do not attach private keys, tokens, real IP addresses or captured traffic.
+- We aim to acknowledge within 3 business days and agree a disclosure date
+  within 14 days. Please give us at least 90 days before public disclosure.
+
+## Supported versions
+
+| Version | Status |
+| --- | --- |
+| `main` (0.2.x) | Active; security fixes accepted |
+| 0.1.x and older | Not supported |
+
+## Security properties we claim today
+
+- Mutual TLS with a private CA and role-bound certificates (common name must
+  match the claimed role).
+- HMAC-SHA256 challenge-response over a fresh relay challenge and peer nonce.
+- End-to-end AES-256-GCM between client and agent with per-session keys and
+  strict sequence numbers. The relay forwards ciphertext only.
+- Per-node enrollment credentials; revoking a shared wizard link revokes its
+  nodes.
+- Relay auth and dashboard token failures are limited per remote IP (default:
+  10 failures per 5 minutes) and written to the audit log when `audit_log` is
+  set.
+- The optional relay geolocation lookup is off by default.
+
+## Security properties we do not claim yet
+
+- Per-device or per-session end-to-end keys derived from independent device
+  keys (current build uses one shared `e2e_key` per enrollment group).
+- User identity, SSO/OIDC, MFA, RBAC or per-user policy.
+- Encrypted dashboard transport or authenticated admin write actions.
+- Automatic certificate or key rotation.
+- High availability, multi-relay failover or backup/restore tooling.
+- Traffic analysis resistance.
+- Protection against a compromised endpoint.
+
+## Hardening checklist for operators
+
+1. Keep private keys and `secrets/` off version control. Never paste tokens
+   into issues, chat or logs.
+2. Keep the CA private key off the relay and phone host. The current build can
+   hold it for enrollment; the roadmap moves signing to an offline or separate
+   signer role.
+3. Set `audit_log` in `relay.json`, ship the JSON Lines file to your SIEM or
+   log store, and review `auth.failed`, `auth.rate_limited`,
+   `dashboard.auth_failed` and `node.*` events.
+4. Leave `geo_lookup` off unless you accept that node public IPs are sent to a
+   third-party service over plain HTTP.
+5. Keep the relay dashboard on a trusted network. It uses plain HTTP on the
+   phone hotspot and a bearer token; do not expose it to the internet.
+6. Keep SOCKS5, HTTP proxy and client dashboard listeners on loopback.
+7. Set `auth_max_failures` lower than the default for internet-facing relays
+   if your clients retry slowly, and monitor `auth.rate_limited`.
+8. Rotate tokens and the E2E key after any suspected compromise by
+   re-running `viaduct init` into a new output directory and redeploying.
+
+## Out of scope for this repository
+
+- Legal or acceptable-use approval for any network. Get permission from the
+  network operator before deploying a node.
+- Third-party services, hosts or accounts described in deployment history.

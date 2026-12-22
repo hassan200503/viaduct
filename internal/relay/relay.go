@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/audit"
 	"github.com/hassan200503/viaduct/internal/auth"
 	"github.com/hassan200503/viaduct/internal/certgen"
 	"github.com/hassan200503/viaduct/internal/config"
@@ -67,6 +68,11 @@ type Server struct {
 	clientTok  []byte
 	start      time.Time
 	enroll     *enroll.Service
+	audit      *audit.Logger
+	// authLimiter throttles failed mTLS token proofs per remote IP;
+	// dashLimiter does the same for failed relay dashboard tokens.
+	authLimiter *failureLimiter
+	dashLimiter *failureLimiter
 
 	mu          sync.Mutex
 	authMu      sync.Mutex
@@ -222,6 +228,7 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxFail, failWindow := cfg.AuthLimit()
 	s := &Server{
 		cfg:         cfg,
 		log:         logger,
@@ -229,6 +236,8 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		agentToken:  agentToken,
 		clientTok:   clientToken,
 		start:       time.Now(),
+		authLimiter: newFailureLimiter(maxFail, failWindow),
+		dashLimiter: newFailureLimiter(maxFail, failWindow),
 		conns:       make(map[net.Conn]struct{}),
 		lastSeen:    make(map[string]time.Time),
 		nodeMeta:    make(map[string]*proto.NodeInfo),
@@ -236,6 +245,13 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		lastAttempt: make(map[string]attemptRec),
 		statusKick:  make(chan struct{}, 1),
 		persistKick: make(chan struct{}, 1),
+	}
+	if cfg.AuditLog != "" {
+		auditLog, err := audit.Open(cfg.AuditLog)
+		if err != nil {
+			return nil, fmt.Errorf("relay: audit log: %w", err)
+		}
+		s.audit = auditLog
 	}
 	if cfg.Enroll != nil {
 		// Keep per-node diagnostics next to the enrollment state so a
@@ -402,6 +418,8 @@ acceptLoop:
 	// final drop, so the last-seen timestamps of a relay shutdown survive.
 	close(presenceStop)
 	<-presenceDone
+	// Every peer handler has stopped; the audit log is safe to close.
+	_ = s.audit.Close()
 	if acceptErr != nil {
 		return fmt.Errorf("relay: accept: %w", acceptErr)
 	}
@@ -548,6 +566,7 @@ func (s *Server) autoFailover(now time.Time) {
 		reason = "stats stale"
 	}
 	s.log.Warn("automatic node failover", "from", active.nodeID, "to", chosen.nodeID, "reason", reason)
+	s.audit.Log(audit.Event{Event: "node.failover", Outcome: "ok", Node: chosen.nodeID, Detail: "from=" + active.nodeID + " reason=" + reason})
 	s.kickStatus()
 	s.kickPresence()
 	// Closing the old node makes its supervisor reconnect it into the
@@ -608,6 +627,7 @@ func (s *Server) evictRevoked() {
 	s.mu.Unlock()
 	for _, p := range victims {
 		s.log.Warn("closing revoked node", "node", p.nodeID, "remote", p.remote)
+		s.audit.Log(audit.Event{Event: "node.revoked", Outcome: "ok", Node: p.nodeID, Remote: remoteIP(p.remote)})
 		p.close()
 	}
 }
@@ -649,8 +669,57 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}
 }
 
+func remoteIP(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		return remote
+	}
+	return host
+}
+
+// queueDetail describes where an authenticated agent landed for the audit
+// log (active slot or standby queue position).
+func queueDetail(active bool, p *peer, s *Server) string {
+	if p.role != "agent" || p.nodeID == "" {
+		return ""
+	}
+	if active {
+		return "active"
+	}
+	s.mu.Lock()
+	pos := 0
+	for i, sp := range s.standbys {
+		if sp == p {
+			pos = i + 1
+			break
+		}
+	}
+	n := len(s.standbys)
+	s.mu.Unlock()
+	if pos > 0 {
+		return "standby position=" + strconv.Itoa(pos) + " queue=" + strconv.Itoa(n)
+	}
+	return "standby"
+}
+
+// authReject sends an authentication error, counts the failure against the
+// remote IP, and writes an audit event. It always returns errRejected.
+func (s *Server) authReject(tc *tls.Conn, remote, role, code, message string) (*peer, error) {
+	ip := remoteIP(remote)
+	s.authLimiter.Fail(ip)
+	s.audit.Log(audit.Event{Event: "auth.failed", Outcome: "denied", Role: role, Remote: ip, Detail: code + ": " + message})
+	s.sendAuthError(tc, code, message)
+	return nil, errRejected
+}
+
 func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	remote := tc.RemoteAddr().String()
+	ip := remoteIP(remote)
+	if wait := s.authLimiter.RetryAfter(ip); wait > 0 {
+		s.audit.Log(audit.Event{Event: "auth.rate_limited", Outcome: "denied", Remote: ip, Detail: "retry after " + wait.Round(time.Second).String()})
+		s.sendAuthError(tc, "rate_limited", "too many failed attempts; retry later")
+		return nil, errRejected
+	}
 	if err := tc.SetReadDeadline(time.Now().Add(authTimeout)); err != nil {
 		return nil, err
 	}
@@ -660,36 +729,29 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		return nil, err
 	}
 	if f.Type != proto.THello || f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxControlLen {
-		s.sendAuthError(tc, "bad_hello", "expected HELLO")
-		return nil, errRejected
+		return s.authReject(tc, remote, "", "bad_hello", "expected HELLO")
 	}
 	var hello proto.Hello
 	if err := proto.Unmarshal(f.Payload, &hello); err != nil {
-		s.sendAuthError(tc, "bad_hello", "malformed HELLO")
-		return nil, errRejected
+		return s.authReject(tc, remote, "", "bad_hello", "malformed HELLO")
 	}
 	if hello.Version != int(proto.Version) {
-		s.sendAuthError(tc, "bad_version", "unsupported protocol version")
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "bad_version", "unsupported protocol version")
 	}
 	if hello.Role != "agent" && hello.Role != "client" {
-		s.sendAuthError(tc, "bad_role", "role must be agent or client")
-		return nil, errRejected
+		return s.authReject(tc, remote, "", "bad_role", "role must be agent or client")
 	}
 	nonce, err := auth.DecodeEnvelope(hello.Nonce, auth.NonceLen)
 	if err != nil {
-		s.sendAuthError(tc, "bad_hello", "malformed HELLO nonce")
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "bad_hello", "malformed HELLO nonce")
 	}
 	state := tc.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
-		s.sendAuthError(tc, "bad_certificate", "client certificate required")
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "bad_certificate", "client certificate required")
 	}
 	if cn := state.PeerCertificates[0].Subject.CommonName; cn != hello.Role {
-		s.sendAuthError(tc, "cert_role_mismatch", "certificate role does not match")
 		s.log.Warn("certificate role mismatch", "remote", remote, "claim", hello.Role, "cn", cn)
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "cert_role_mismatch", "certificate role does not match")
 	}
 	challenge, err := auth.NewChallenge()
 	if err != nil {
@@ -713,18 +775,15 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		return nil, err
 	}
 	if f.Type != proto.TAuthResponse || len(f.Payload) > proto.MaxControlLen {
-		s.sendAuthError(tc, "auth_failed", "expected AUTH_RESPONSE")
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "auth_failed", "expected AUTH_RESPONSE")
 	}
 	var resp proto.AuthResponse
 	if err := proto.Unmarshal(f.Payload, &resp); err != nil {
-		s.sendAuthError(tc, "auth_failed", "malformed AUTH_RESPONSE")
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "auth_failed", "malformed AUTH_RESPONSE")
 	}
 	proof, err := auth.DecodeProof(resp.Proof)
 	if err != nil {
-		s.sendAuthError(tc, "auth_failed", "malformed proof")
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "auth_failed", "malformed proof")
 	}
 	// Authentication resolves along two paths:
 	//  - enrolled node (agent + NodeID): the relay finds WHICH per-node token
@@ -734,14 +793,12 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	verified := false
 	if hello.Role == "client" {
 		if hello.NodeID != "" {
-			s.sendAuthError(tc, "bad_hello", "clients do not carry a node id")
-			return nil, errRejected
+			return s.authReject(tc, remote, hello.Role, "bad_hello", "clients do not carry a node id")
 		}
 		verified = auth.Verify(s.clientTok, hello.Role, challenge, nonce, proof)
 	} else if hello.NodeID != "" {
 		if s.enroll == nil {
-			s.sendAuthError(tc, "auth_failed", "node enrollment not enabled")
-			return nil, errRejected
+			return s.authReject(tc, remote, hello.Role, "auth_failed", "node enrollment not enabled")
 		}
 		for _, nt := range s.enroll.NodeTokens() {
 			if auth.Verify(nt.Token, "agent", challenge, nonce, proof) {
@@ -756,10 +813,10 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		verified = true
 	}
 	if !verified {
-		s.sendAuthError(tc, "auth_failed", "invalid token proof")
 		s.log.Warn("authentication failed", "role", hello.Role, "remote", remote)
-		return nil, errRejected
+		return s.authReject(tc, remote, hello.Role, "auth_failed", "invalid token proof")
 	}
+	s.authLimiter.Reset(ip)
 
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
@@ -774,8 +831,10 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		// socket instead of waiting for the relay's read timeout.
 		s.log.Warn("replacing previous peer", "role", p.role, "node", p.nodeID,
 			"old_remote", replaced.remote, "new_remote", remote)
+		s.audit.Log(audit.Event{Event: "peer.replaced", Outcome: "ok", Role: p.role, Node: p.nodeID, Remote: ip, Detail: "old_remote=" + replaced.remote})
 		replaced.close()
 	}
+	s.audit.Log(audit.Event{Event: "auth.success", Outcome: "ok", Role: p.role, Node: p.nodeID, Remote: ip, Detail: queueDetail(active, p, s)})
 	okMsg := proto.AuthOK{Version: int(proto.Version), HeartbeatSeconds: heartbeat}
 	if p.role == "agent" && p.nodeID != "" {
 		s.mu.Lock()
@@ -833,7 +892,7 @@ func (s *Server) register(p *peer) (other *peer, replaced *peer, active bool) {
 			s.nodeMeta = make(map[string]*proto.NodeInfo)
 		}
 		s.nodeMeta[p.nodeID] = p.info
-		if ip := p.info.PublicIP; ip != "" {
+		if ip := p.info.PublicIP; s.cfg.GeoLookup && ip != "" {
 			if _, cached := s.geoCache[ip]; !cached {
 				s.geoMu.Lock()
 				inflight := s.geoPending != nil && s.geoPending[ip]
@@ -915,6 +974,7 @@ func (s *Server) drop(p *peer) {
 				s.agentStats = nil
 				s.log.Info("node promoted to active", "node", next.nodeID,
 					"queue_len", len(s.standbys))
+				s.audit.Log(audit.Event{Event: "node.promoted", Outcome: "ok", Node: next.nodeID, Detail: "previous=" + p.nodeID})
 			}
 		} else {
 			for i, sp := range s.standbys {
@@ -1053,6 +1113,7 @@ func (s *Server) forceSwitch(target string) (newActive, code, message string) {
 	s.kickPresence()
 	s.log.Info("node switch requested", "from", nodeIDOf(old), "to", chosen.nodeID,
 		"queue_len", len(s.standbys))
+	s.audit.Log(audit.Event{Event: "node.switch", Outcome: "ok", Node: chosen.nodeID, Detail: "from=" + nodeIDOf(old)})
 	if old != nil {
 		old.close()
 	}

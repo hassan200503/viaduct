@@ -5,9 +5,11 @@ import (
 	_ "embed"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/audit"
 	"github.com/hassan200503/viaduct/internal/status"
 )
 
@@ -56,16 +58,32 @@ func (s *Server) dashboardHandler() http.Handler {
 			return
 		}
 		const prefix = "Bearer "
+		ip := remoteIP(r.RemoteAddr)
+		if wait := s.dashLimiter.RetryAfter(ip); wait > 0 {
+			secs := int(wait.Seconds() + 0.999)
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			s.audit.Log(audit.Event{Event: "dashboard.rate_limited", Outcome: "denied", Remote: ip, Detail: "retry after " + wait.Round(time.Second).String()})
+			http.Error(w, `{"error":"too many failed attempts"}`, http.StatusTooManyRequests)
+			return
+		}
 		authz := r.Header.Get("Authorization")
 		if !strings.HasPrefix(authz, prefix) {
+			s.dashLimiter.Fail(ip)
+			s.audit.Log(audit.Event{Event: "dashboard.auth_failed", Outcome: "denied", Remote: ip, Detail: "missing token"})
 			http.Error(w, `{"error":"token required"}`, http.StatusUnauthorized)
 			return
 		}
 		got := []byte(strings.TrimPrefix(authz, prefix))
 		if subtle.ConstantTimeCompare(got, token) != 1 {
+			s.dashLimiter.Fail(ip)
+			s.audit.Log(audit.Event{Event: "dashboard.auth_failed", Outcome: "denied", Remote: ip, Detail: "invalid token"})
 			http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
 			return
 		}
+		s.dashLimiter.Reset(ip)
 		st := s.snapshot()
 		// Sample on request as well as in the relay loop, so a test or a
 		// short-lived dashboard always gets a current point.

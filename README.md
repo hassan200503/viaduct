@@ -1,5 +1,12 @@
 # Viaduct
 
+> **Project status (2026-12-22): pre-1.0, not yet enterprise-ready.**
+> The data plane is well tested. Identity, policy, per-device keys, TLS admin
+> and an external security audit are still planned. Do not describe this
+> project as enterprise-ready, ISO 27001 or SOC 2 certified. See
+> [`docs/enterprise-plan.md`](docs/enterprise-plan.md),
+> [`docs/threat-model.md`](docs/threat-model.md) and [`SECURITY.md`](SECURITY.md).
+
 **A private, end-to-end encrypted tunnel that carries your home computer's
 internet traffic through a device sitting on a campus network — joined by
 friends with one click, and validated without owning a single piece of
@@ -160,6 +167,8 @@ README overclaims.
   platform, addresses and queue positions, and one-click switching.
 - JSON status endpoints on every role for scripted monitoring.
 - Structured logging with in-memory ring buffers.
+- Optional relay audit log (JSON Lines) and per-IP throttling of failed
+  authentication and dashboard tokens; see [Security model](#security-model).
 
 ---
 
@@ -170,6 +179,20 @@ README overclaims.
 - **Challenge tokens.** After TLS, each peer proves knowledge of a per-role
   token with an HMAC over a fresh 32-byte challenge; challenges are
   single-use, blocking replay.
+- **Failure throttling.** Failed token proofs on the data port and failed
+  relay-dashboard tokens are limited per remote IP (default 10 failures per
+  300 seconds). Successful auth clears the counter. Set `auth_max_failures`
+  or `auth_failure_window_seconds` in `relay.json` to tune it; a negative
+  `auth_max_failures` disables the limit.
+- **Audit log.** Set `audit_log` in `relay.json` to write an append-only JSON
+  Lines security event stream (0600 file, rotated at 8 MiB). Events cover
+  auth success/failure/rate limits, peer replacement, node promotion,
+  failover, operator switch and revocation, and dashboard token failures.
+  Tokens, keys and payloads are never written. When `audit_log` is empty,
+  auditing is off.
+- **No third-party lookup by default.** The optional node city/country label
+  is off unless `geo_lookup: true` is set. When on, it sends node public IPs
+  to `ip-api.com` over plain HTTP; leave it off for private deployments.
 - **End-to-end confidentiality.** Client and agent derive a session key from
   a pre-shared E2E key plus a random session id and wrap every request and
   data frame in AES-256-GCM with strict sequence numbers. The relay can
@@ -182,7 +205,9 @@ README overclaims.
 - **Local-first secrets.** `viaduct init` generates the CA, leaf
   certificates, tokens and the E2E key locally, writes them with restrictive
   permissions, and they are excluded from version control. Enrollment tokens
-  are bearer secrets — treat wizard links like passwords.
+  are bearer secrets — treat wizard links like passwords. The current build
+  uses one shared `e2e_key` per enrollment group; per-device keys are the next
+  security phase (see [`docs/enterprise-plan.md`](docs/enterprise-plan.md)).
 - **Loopback defaults.** SOCKS5, the optional HTTP proxy and the PC client
 dashboard bind to `127.0.0.1` by default. Keep them there; they have no
   authentication layer of their own. The relay dashboard on the phone hotspot

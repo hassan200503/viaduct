@@ -215,11 +215,21 @@ end-to-end TUN validation still requires an elevated run.
   endpoint. This system does not defend against a compromised endpoint.
 - **No traffic obfuscation:** TLS is visible as TLS. This is not a censorship
   circumvention or DPI-evasion product.
+- **Operational controls (0.2.0):** failed token proofs and failed relay
+  dashboard tokens are limited per remote IP (default 10 per 300 seconds),
+  and an optional append-only JSON Lines audit log records auth, pairing,
+  node failover/switch/promotion/revocation and dashboard failures. The audit
+  log never contains tokens, keys or payloads. Third-party node geolocation
+  is off unless `geo_lookup` is enabled. See `docs/adr/0002-relay-audit-log.md`
+  and `docs/adr/0003-auth-rate-limiting.md`.
 
 ## 5. Non-goals (v1)
 
 - Not a general-purpose VPN or a replacement for WireGuard/Tailscale.
-- Not multi-user or multi-tenant: exactly one Relay, one Agent, one Client.
+- Not multi-user or multi-tenant yet: the current build has one Relay role
+  with one client slot and a queue of enrolled nodes, one shared E2E key per
+  enrollment group and shared role tokens. Per-user identity, policy and
+  per-device keys are planned in [`docs/enterprise-plan.md`](enterprise-plan.md).
 - SOCKS5 `CONNECT` and `UDP ASSOCIATE` are supported; `BIND` is rejected.
 - The bundled TUN front end is Windows-only, IPv4-only and split: UDP goes
   through the node, TCP goes direct. It needs administrator rights and is not
