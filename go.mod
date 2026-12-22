@@ -1,11 +1,11 @@
 module github.com/hassan200503/viaduct
 
-go 1.24.0
+go 1.26.0
 
 require (
 	github.com/xjasonlyu/tun2socks/v2 v2.6.0
 	golang.org/x/net v0.48.0
-	golang.org/x/sys v0.39.0
+	golang.org/x/sys v0.51.0
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
 	golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb
 )
