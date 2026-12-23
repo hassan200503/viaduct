@@ -140,3 +140,132 @@ func TestOpenRejectsEmptyPath(t *testing.T) {
 		t.Fatal("Open with empty path succeeded, want error")
 	}
 }
+
+func TestLogHashChainAndVerify(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		l.Log(Event{Event: "auth.success", Outcome: "ok", Node: "node-1"})
+	}
+	_ = l.Close()
+	rep, err := Verify(path)
+	if err != nil {
+		t.Fatalf("Verify fresh chain: %v", err)
+	}
+	if rep.Entries != 3 || rep.Legacy != 0 || rep.Head == "" {
+		t.Fatalf("report = %+v", rep)
+	}
+	events := readLines(t, path)
+	for i, ev := range events {
+		if ev.Seq != uint64(i+1) {
+			t.Fatalf("event %d seq = %d, want %d", i, ev.Seq, i+1)
+		}
+		if ev.Hash == "" || ev.PrevHash == "" {
+			t.Fatalf("event %d has no chain fields: %+v", i, ev)
+		}
+		if i == 0 && ev.PrevHash != GenesisHash {
+			t.Fatalf("event 0 prev hash = %q", ev.PrevHash)
+		}
+		if i > 0 && ev.PrevHash != events[i-1].Hash {
+			t.Fatalf("event %d does not link to the previous event", i)
+		}
+	}
+	// Reopening continues the chain instead of starting again.
+	l2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2.Log(Event{Event: "policy.decision", Outcome: "allow", Actor: "user:alice"})
+	l2.Log(Event{Event: "policy.decision", Outcome: "deny", Actor: "user:bob"})
+	_ = l2.Close()
+	rep, err = Verify(path)
+	if err != nil {
+		t.Fatalf("Verify continued chain: %v", err)
+	}
+	if rep.Entries != 5 {
+		t.Fatalf("entries after reopen = %d, want 5", rep.Entries)
+	}
+}
+
+func TestVerifyDetectsTampering(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Log(Event{Event: "auth.success", Outcome: "ok", Node: "node-1"})
+	l.Log(Event{Event: "auth.failed", Outcome: "denied", Node: "node-1", Detail: "bad proof"})
+	l.Log(Event{Event: "policy.decision", Outcome: "deny", Actor: "user:mallory"})
+	_ = l.Close()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines", len(lines))
+	}
+	cases := map[string][]string{
+		"edited":   {lines[0], strings.Replace(lines[1], "auth.failed", "auth.success", 1), lines[2]},
+		"deleted":  {lines[0], lines[2]},
+		"swapped":  {lines[1], lines[0], lines[2]},
+		"inserted": {lines[0], lines[1], lines[1], lines[2]},
+	}
+	for name, content := range cases {
+		p := filepath.Join(dir, name+".jsonl")
+		if err := os.WriteFile(p, []byte(strings.Join(content, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Verify(p); err == nil {
+			t.Errorf("%s: tampered log verified", name)
+		}
+	}
+}
+
+func TestVerifyLegacyPrefixThenChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	at := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	legacy := []Event{
+		{Time: at, Event: "auth.success", Outcome: "ok"},
+		{Time: at.Add(time.Second), Event: "auth.failed", Outcome: "denied", Detail: "bad proof"},
+	}
+	var sb strings.Builder
+	for _, ev := range legacy {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open existing legacy log: %v", err)
+	}
+	l.Log(Event{Event: "policy.decision", Outcome: "allow", Actor: "user:alice"})
+	l.Log(Event{Event: "policy.decision", Outcome: "deny", Actor: "user:bob"})
+	_ = l.Close()
+	rep, err := Verify(path)
+	if err != nil {
+		t.Fatalf("Verify legacy+chain: %v", err)
+	}
+	if rep.Legacy != 2 || rep.Entries != 4 {
+		t.Fatalf("report = %+v, want 2 legacy and 4 entries", rep)
+	}
+	raw, _ := os.ReadFile(path)
+	tampered := strings.Replace(string(raw), "user:bob", "user:eve", 1)
+	p := filepath.Join(t.TempDir(), "tampered.jsonl")
+	if err := os.WriteFile(p, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(p); err == nil {
+		t.Fatal("tampered chained suffix verified")
+	}
+}

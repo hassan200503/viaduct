@@ -50,7 +50,8 @@ This is a working engineering document, not a certification artifact.
 | T7 | Malicious node adds itself via leaked wizard link | Unauthorized egress | Single-use or capped shared links, per-node tokens, revocation | Link is a bearer secret; no user auth yet |
 | T8 | Dashboard token theft or brute force | Read-only info disclosure | Constant-time compare, per-IP failure limit, strict CSP, read-only API, no secrets in payload, optional TLS (`dashboard_tls_cert` / `dashboard_tls_key`) with HSTS; plain HTTP is allowed only on loopback or with explicit `dashboard_allow_plain_http: true` | Operators who opt in to plain HTTP on another address accept token exposure to that network; use dashboard TLS when possible |
 | T9 | Node public IP sent to third party | Privacy leak | `geo_lookup` is off by default (changed in 0.2.0) | If enabled, lookup uses plain HTTP to ip-api.com |
-| T10 | Log injection or secret leakage in logs | Integrity/confidentiality | Audit sanitizer strips control chars and bounds field length; no tokens/payloads logged; test asserts token never appears | Audit file local; no tamper-evident hash chain yet |
+| T10 | Log injection or secret leakage in logs | Integrity/confidentiality | Audit sanitizer strips control chars and bounds field length; no tokens/payloads logged; every line is SHA-256 hash-chained and checked by `viaduct audit verify`; test asserts token never appears | Hash chain detects edits after verification but not whole-file truncation; signed checkpoints and external anchoring are planned |
+| T19 | Unrestricted egress from the active node | Data exfiltration / policy breach | Deny-by-default policy engine with explicit deny precedence and audit of every decision (`internal/policy`) | Engine is not enforced in the data path yet; Phase 3 wires authenticated subject and resolved destination at the enforcement point |
 | T11 | Local unprivileged user reads config or keys | Credential theft | 0600 files created by `init`; secrets directory gitignored | Depends on host permissions; no OS keychain yet |
 | T12 | Malicious local process on client uses loopback proxy | Traffic through tunnel | Loopback-only bindings | No auth on loopback SOCKS/HTTP/dashboard; OS-level isolation expected |
 | T13 | Relay host outage | Availability loss | Service supervision (systemd/Docker restart), failover to standby nodes, direct fallback | Relay host is a single point of failure; no HA relay yet |
@@ -78,6 +79,10 @@ This is a working engineering document, not a certification artifact.
 - Auth and dashboard throttling plus audit content: `internal/relay/enterprise_test.go`.
 - Audit formatting, rotation, sanitization, permissions: `internal/audit/audit_test.go`.
 - No-secret-in-audit check: `TestDashboardAuditDoesNotLeakToken`.
+- Policy engine: `internal/policy` tests (default deny, explicit deny, CIDR,
+  ports, validation, audit of every decision).
+- Hash-chained audit and offline verify: `internal/audit` tests and
+  `viaduct audit verify`.
 - Intermediate CA chain, trust bundle and short validity: `TestIntermediateCAChain`.
 - Renewal authorization and audit: `TestEnrollShortLivedCertAndRenew`,
   `TestNodeRenewHandler`.

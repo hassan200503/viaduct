@@ -220,9 +220,12 @@ events: `enroll.cert_renewed`, `enroll.renew_denied`.
 
 ### 7.4 Audit and monitoring
 
-- Audit log: JSON Lines at `audit_log`; rotate or ship it with your normal
-  log pipeline. Search for `auth.failed`, `dashboard.auth_failed`,
-  `node.failover`, `node.revoked`, `enroll.*`.
+- Audit log: hash-chained JSON Lines at `audit_log`. Search for
+  `auth.failed`, `dashboard.auth_failed`, `node.failover`, `node.revoked`,
+  `enroll.*`, `policy.decision`. Verify a log offline with
+  `viaduct audit verify /var/lib/viaduct/audit.jsonl` (`-json` for scripts).
+  The command names the first modified, missing or reordered line. Rotation
+  starts a new self-contained chain, so verify the active file and `.1`.
 - Status endpoints: `/healthz` on the relay health listener, local client
   dashboard `/api/status`, client TUN status as configured.
 - Readiness: `GET /healthz` returns 200 when the relay is running.

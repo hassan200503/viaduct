@@ -6,7 +6,9 @@ Status: Approved direction. Phase 0 and Phase 1 are done: per-node E2E keys
 dashboard TLS, explicit plain-HTTP dashboard opt-in, separated
 offline-root/intermediate signer and short-lived renewable node certificates
 (ADR 0005), and automated per-node key rotation with one-epoch overlap
-(ADR 0006). Phase 2 identity and policy is next. Nothing in this document is a
+(ADR 0006). Phase 2 identity and policy is in progress (deny-by-default policy engine and
+hash-chained audit are done; OIDC/RBAC/admin API next). The product direction
+is recorded in `docs/product-strategy.md`. Nothing in this document is a
 certification claim.
 
 ## 1. Honest baseline

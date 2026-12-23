@@ -9,6 +9,15 @@ Build Viaduct into a genuinely strong, high-value, self-hosted zero-trust
 access and egress platform that can serve thousands of users. It must be
 production-ready and enterprise-grade in fact, not in marketing:
 real security properties, real tests, real operations, and honest claims.
+Product thesis (2026-12-22, five-round research loop): Viaduct is the
+self-hosted zero-trust egress platform for people, workloads and AI agents.
+It turns networks and devices the customer already owns into policy-controlled
+exit points with verifiable proof: one binary, no client VPN driver, no public
+inbound ports, relay sees ciphertext only, deny-by-default policy, and a
+tamper-evident audit trail. Read `docs/product-strategy.md` before proposing
+new features. Do not build a mesh VPN, a prompt/DLP firewall, or an L7 TLS
+interception proxy. Keep the free core complete.
+
 The step-by-step plan is in `docs/enterprise-plan.md`.
 
 ## Hard rules
@@ -60,7 +69,10 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
   key rotation, enrollment audit events.
 - `internal/certgen` — CA, intermediate CA, leaf certificates, TLS configs.
 - `internal/nodewizard` — public enrollment pages, install scripts, binaries.
-- `internal/audit` — append-only JSONL audit log with rotation.
+- `internal/policy` — deny-by-default policy engine, subjects/destinations,
+  audit of every allow/deny decision.
+- `internal/audit` — append-only hash-chained JSONL audit log with rotation
+  and offline `viaduct audit verify`.
 - `internal/config` — strict config parsing and validation for all roles.
 - `cmd/viaduct` — single binary: relay, agent, client, tun, init,
   node-init, enroll, ca, version, dns.
@@ -81,6 +93,10 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
    `dashboard_allow_plain_http: true` (explicit risk acceptance).
 6. All HTTP listeners set header size limits, timeouts and security headers.
 7. Auth and dashboard failures are rate limited per IP.
+8. Egress policy is deny-by-default, explicit deny wins, and every policy
+   decision is audited (ADR 0007).
+9. Audit lines form a SHA-256 hash chain that `viaduct audit verify` checks
+   offline (ADR 0008).
 
 ## Current roadmap state
 
@@ -93,8 +109,14 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
     (ADR 0005): done;
   - plain HTTP dashboard opt-in: done;
   - automated E2E key rotation with one-epoch overlap (ADR 0006): done.
-- Phase 2 (identity and policy): next. OIDC login, RBAC, admin API/console,
-  policy engine with deny-by-default allowlists and audit on every decision.
+- Phase 2 (identity and policy): in progress.
+  - deny-by-default policy engine with audit of every decision (ADR 0007): done;
+  - hash-chained audit log and offline verify (ADR 0008): done;
+  - next: OIDC login, RBAC, admin API/console with TLS, sessions, CSRF and
+    audit of every admin action; then data-plane policy enforcement.
+- Phase 3: enforce policy at the client/agent with authenticated subject and
+  resolved destination; workload identity (CI OIDC/mTLS); signed audit
+  checkpoints and decision receipts; static egress verification.
 - Phase 3: data-plane v2 policy enforcement, multi-relay failover, backup and
   restore.
 - Phase 4: service installers, signed auto-update, guided onboarding.
@@ -104,8 +126,9 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
 ## Decisions still owned by the maintainer
 
 Goal (portfolio vs commercial), budget for external pentest/compliance,
-a second reviewer/maintainer, and the protocol migration window for future
-key-format changes.
+a second reviewer/maintainer, the protocol migration window for future
+key-format changes, and the naming conflict with the unrelated Airbnb
+Viaduct GraphQL project (see `docs/product-strategy.md`).
 
 ## Deployment rules
 

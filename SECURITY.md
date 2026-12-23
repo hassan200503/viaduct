@@ -47,6 +47,9 @@ Do not open a public issue for a security problem.
 
 ## Security properties we do not claim yet
 
+- Tamper-proof completeness of the audit log. Lines are hash-chained and
+  offline-verifiable (`viaduct audit verify`), but signed checkpoints and
+  external anchoring that also detect truncation are still planned.
 - Automated rotation of the shared master key. Per-node derived keys rotate
   with a one-epoch overlap (`viaduct enroll -rotate-node`, ADR 0006); legacy
   nodes keep the shared-key fallback until re-enrolled. Changing the master

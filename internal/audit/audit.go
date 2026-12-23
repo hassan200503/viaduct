@@ -1,10 +1,15 @@
-// Package audit writes a tamper-evident-by-history, append-only JSON Lines
-// record of security-relevant relay events. Each line is one event. The log
-// never contains tokens, keys, certificates or proxied payloads.
+// Package audit writes an append-only, hash-chained JSON Lines record of
+// security-relevant events. Each line links to the previous line's SHA-256;
+// Verify checks the chain offline. The log never contains tokens, keys,
+// certificates or proxied payloads.
 package audit
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,21 +22,29 @@ import (
 // One previous file is kept; a second rotation replaces it.
 const DefaultMaxBytes = 8 << 20
 
+// GenesisHash is the prev_hash value of the first entry in a fresh chain.
+const GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
 // Event is one audited action. Empty fields are omitted from the JSON line.
+// Seq, PrevHash and Hash form a SHA-256 hash chain over the sanitized events:
+// changing, inserting, removing or reordering a chained line breaks Verify.
 type Event struct {
-	Time    time.Time `json:"time"`
-	Event   string    `json:"event"`
-	Outcome string    `json:"outcome,omitempty"`
-	Actor   string    `json:"actor,omitempty"`
-	Role    string    `json:"role,omitempty"`
-	Node    string    `json:"node,omitempty"`
-	Remote  string    `json:"remote,omitempty"`
-	Detail  string    `json:"detail,omitempty"`
+	Time     time.Time `json:"time"`
+	Seq      uint64    `json:"seq,omitempty"`
+	PrevHash string    `json:"prev_hash,omitempty"`
+	Hash     string    `json:"hash,omitempty"`
+	Event    string    `json:"event"`
+	Outcome  string    `json:"outcome,omitempty"`
+	Actor    string    `json:"actor,omitempty"`
+	Role     string    `json:"role,omitempty"`
+	Node     string    `json:"node,omitempty"`
+	Remote   string    `json:"remote,omitempty"`
+	Detail   string    `json:"detail,omitempty"`
 }
 
 // Logger appends events to a file. A nil Logger discards events, so callers
 // do not need to branch on whether auditing is configured. All methods are
-// safe for concurrent use.
+// safe for concurrent use. Each rotation starts a new self-contained chain.
 type Logger struct {
 	mu       sync.Mutex
 	path     string
@@ -39,6 +52,8 @@ type Logger struct {
 	file     *os.File
 	size     int64
 	now      func() time.Time
+	seq      uint64
+	head     string
 }
 
 // Open creates or appends to the audit log at path. The parent directory is
@@ -61,7 +76,90 @@ func Open(path string) (*Logger, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("audit: stat %s: %w", path, err)
 	}
-	return &Logger{path: path, maxBytes: DefaultMaxBytes, file: f, size: info.Size(), now: time.Now}, nil
+	seq, head, err := readChainState(path)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &Logger{path: path, maxBytes: DefaultMaxBytes, file: f, size: info.Size(), now: time.Now, seq: seq, head: head}, nil
+}
+
+// hashEvent returns the hex SHA-256 of the sanitized event with Hash cleared.
+// encoding/json uses the fixed struct field order, so this is stable across
+// writes and verification.
+func hashEvent(ev Event) string {
+	ev.Hash = ""
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func hashRawLine(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// readChainState scans an existing log so a restarted process can continue
+// the chain. A leading block of legacy (unchained) lines is accepted: the
+// first chained event links to the raw SHA-256 of the last legacy line.
+func readChainState(path string) (seq uint64, head string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, GenesisHash, nil
+		}
+		return 0, "", fmt.Errorf("audit: read %s: %w", path, err)
+	}
+	defer f.Close()
+	head = GenesisHash
+	var legacy bool
+	var chained bool
+	var lineNo uint64
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for sc.Scan() {
+		lineNo++
+		raw := sc.Bytes()
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			continue
+		}
+		var ev Event
+		if jerr := json.Unmarshal(raw, &ev); jerr != nil {
+			return 0, "", fmt.Errorf("audit: %s line %d is not valid JSON; archive or repair the log", path, lineNo)
+		}
+		if ev.Hash == "" {
+			if chained {
+				return 0, "", fmt.Errorf("audit: %s line %d is unchained after chained entries; archive or repair the log", path, lineNo)
+			}
+			legacy = true
+			head = hashRawLine(raw)
+			seq = lineNo
+			continue
+		}
+		if ev.Seq != lineNo {
+			return 0, "", fmt.Errorf("audit: %s line %d has seq %d; archive or repair the log", path, lineNo, ev.Seq)
+		}
+		if ev.Seq == 1 && !legacy {
+			if ev.PrevHash != GenesisHash {
+				return 0, "", fmt.Errorf("audit: %s line %d has an invalid genesis hash", path, lineNo)
+			}
+		} else if ev.PrevHash != head {
+			return 0, "", fmt.Errorf("audit: %s line %d does not link to the previous hash", path, lineNo)
+		}
+		if hashEvent(ev) != ev.Hash {
+			return 0, "", fmt.Errorf("audit: %s line %d hash mismatch; the log was changed", path, lineNo)
+		}
+		chained = true
+		head = ev.Hash
+		seq = ev.Seq
+	}
+	if err := sc.Err(); err != nil {
+		return 0, "", fmt.Errorf("audit: scan %s: %w", path, err)
+	}
+	return seq, head, nil
 }
 
 func openAppend(path string) (*os.File, error) {
@@ -86,11 +184,6 @@ func (l *Logger) Log(ev Event) {
 		ev.Time = ev.Time.UTC()
 	}
 	ev = sanitize(ev)
-	line, err := json.Marshal(ev)
-	if err != nil {
-		return
-	}
-	line = append(line, '\n')
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -104,9 +197,14 @@ func (l *Logger) Log(ev Event) {
 		if info, err := f.Stat(); err == nil {
 			l.size = info.Size()
 		}
+		if seq, head, err := readChainState(l.path); err == nil {
+			l.seq, l.head = seq, head
+		}
 	}
+	line := l.encode(&ev)
 	if l.maxBytes > 0 && l.size+int64(len(line)) > l.maxBytes {
 		l.rotate()
+		line = l.encode(&ev)
 	}
 	if l.file == nil {
 		return
@@ -118,6 +216,24 @@ func (l *Logger) Log(ev Event) {
 		return
 	}
 	l.size += int64(n)
+	l.seq = ev.Seq
+	l.head = ev.Hash
+}
+
+// encode assigns the next chain position and returns one JSON line. It is
+// called with l.mu held and a usable chain state.
+func (l *Logger) encode(ev *Event) []byte {
+	if l.head == "" {
+		l.head = GenesisHash
+	}
+	ev.Seq = l.seq + 1
+	ev.PrevHash = l.head
+	ev.Hash = hashEvent(*ev)
+	line, err := json.Marshal(*ev)
+	if err != nil {
+		return nil
+	}
+	return append(line, '\n')
 }
 
 // rotate renames the active file to "<path>.1" and starts a fresh one. It is
@@ -136,6 +252,8 @@ func (l *Logger) rotate() {
 	}
 	l.file = f
 	l.size = 0
+	l.seq = 0
+	l.head = GenesisHash
 }
 
 // Close flushes and closes the log file.
@@ -152,6 +270,82 @@ func (l *Logger) Close() error {
 	err := l.file.Close()
 	l.file = nil
 	return err
+}
+
+// VerifyReport summarizes a verified audit file.
+type VerifyReport struct {
+	Entries int
+	Legacy  int
+	Head    string
+}
+
+// Verify checks the hash chain of an audit file. Leading legacy lines without
+// chain fields are allowed and counted, but the first chained entry must link
+// to the raw hash of the last legacy line. Any edit, insertion, deletion or
+// reorder in the chained part returns an error naming the first bad line.
+func Verify(path string) (VerifyReport, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return VerifyReport{}, fmt.Errorf("audit: open %s: %w", path, err)
+	}
+	defer f.Close()
+	var rep VerifyReport
+	head := GenesisHash
+	var legacy, chained bool
+	var lineNo int
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		lineNo++
+		raw := sc.Bytes()
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			continue
+		}
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return rep, fmt.Errorf("audit: line %d is not valid JSON", lineNo)
+		}
+		if ev.Hash == "" {
+			if ev.Seq != 0 || ev.PrevHash != "" {
+				return rep, fmt.Errorf("audit: line %d has partial chain fields", lineNo)
+			}
+			if chained {
+				return rep, fmt.Errorf("audit: line %d is unchained after chained entries", lineNo)
+			}
+			legacy = true
+			rep.Legacy++
+			rep.Entries++
+			head = hashRawLine(raw)
+			continue
+		}
+		if ev.Seq == 0 {
+			return rep, fmt.Errorf("audit: line %d has no sequence number", lineNo)
+		}
+		if ev.Seq != uint64(lineNo) {
+			return rep, fmt.Errorf("audit: line %d has seq %d, want %d", lineNo, ev.Seq, lineNo)
+		}
+		if ev.Seq == 1 && !legacy {
+			if ev.PrevHash != GenesisHash {
+				return rep, fmt.Errorf("audit: line %d has an invalid genesis hash", lineNo)
+			}
+		} else if ev.PrevHash != head {
+			return rep, fmt.Errorf("audit: line %d does not link to the previous hash", lineNo)
+		}
+		if hashEvent(ev) != ev.Hash {
+			return rep, fmt.Errorf("audit: line %d hash mismatch", lineNo)
+		}
+		chained = true
+		rep.Entries++
+		head = ev.Hash
+	}
+	if err := sc.Err(); err != nil {
+		return rep, fmt.Errorf("audit: scan %s: %w", path, err)
+	}
+	if rep.Entries == 0 {
+		return rep, errors.New("audit: file has no entries")
+	}
+	rep.Head = head
+	return rep, nil
 }
 
 // sanitize strips control characters from free-form fields so a hostile peer

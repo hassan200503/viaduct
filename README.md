@@ -7,7 +7,7 @@
 > [`docs/enterprise-plan.md`](docs/enterprise-plan.md),
 > [`docs/threat-model.md`](docs/threat-model.md) and [`SECURITY.md`](SECURITY.md).
 
-Viaduct is a self-hosted, end-to-end encrypted access and egress tunnel. One
+Viaduct is a self-hosted zero-trust egress and access platform. One
 *client* connects to one *active egress node* through a *relay*. The relay
 pairs peers, keeps a pool of standby nodes warm, and forwards **ciphertext
 only**. The client exposes a SOCKS5 proxy, an optional HTTP proxy, and a local
@@ -16,7 +16,8 @@ dashboard.
 Use it to reach or egress through networks you are authorized to use: a lab,
 an office, a partner site, a cloud VPC, or a spare device on another network.
 One Go binary provides every role, and any machine can join the node pool with
-one enrollment link.
+one enrollment link. Product direction and research are in
+[`docs/product-strategy.md`](docs/product-strategy.md).
 
 ```text
 apps / browser / curl
@@ -56,6 +57,10 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
   node path cannot open a stream, the client dials the target directly, so a
   node-side outage does not take the client offline. `tunnel` and `direct`
   force one path.
+- **Deny-by-default policy engine** (`internal/policy`): rules bind subjects
+  (users, groups, workloads, agents) to hosts, wildcard domains, CIDRs, ports
+  and protocols. Explicit deny wins. Every allow and deny is audited
+  (ADR 0007). Data-plane enforcement is the next Phase 3 step.
 - **Windows TUN front end** (`viaduct tun`, elevated): sends UDP (WebRTC,
   QUIC, games) through the tunnel while TCP takes the physical adapter
   directly. It is Windows-only, IPv4-only and split, not a full VPN.
@@ -94,8 +99,10 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
 - **Key rotation with overlap:** `viaduct enroll -rotate-node <id>` advances
   the node's key epoch; the old epoch stays accepted until the next rotation.
   Agents fetch the new key from `POST /node-key` and reconnect (ADR 0006).
-- Append-only JSONL audit log (0600, 8 MiB rotation) for auth, enrollment,
-  renewal, rotation, failover and dashboard failures (ADR 0002).
+- **Tamper-evident audit log:** append-only JSONL (0600, 8 MiB rotation) for
+  auth, enrollment, renewal, rotation, failover, dashboard failures and every
+  policy decision. Lines form a SHA-256 hash chain that
+  `viaduct audit verify FILE` checks offline (ADR 0002, ADR 0008).
 - Per-IP failure limiting for auth and dashboard tokens (ADR 0003).
 - Relay dashboard with bearer token, strict CSP and optional TLS; plain HTTP on
   a non-loopback address needs explicit `dashboard_allow_plain_http: true`.
@@ -177,6 +184,19 @@ downloadable node binaries in `bin_dir`. See the
 
 ---
 
+## Audit verification
+
+```sh
+./viaduct audit verify /var/lib/viaduct/audit.jsonl
+./viaduct audit verify -json /var/lib/viaduct/audit.jsonl
+```
+
+It reports the first edited, missing, inserted or reordered line. A hash
+chain proves the chained history is intact; signed checkpoints that also
+prove completeness are planned for Phase 3.
+
+---
+
 ## Key rotation
 
 Each enrolled node has a key epoch. Rotation changes the node's key without
@@ -247,6 +267,7 @@ internal/agent/        egress node: relay loop, tunnel, stats, renewal, key sync
 internal/client/       SOCKS5/HTTP proxy, dashboard, system proxy, fallback
 internal/relay/        pairing, node queue, failover, enrollment server
 internal/enroll/       wizard links, node credentials, renewal, rotation
+internal/policy/       deny-by-default policy engine and decision audit
 internal/nodewizard/   one-click wizard page and installers
 internal/link/         mTLS link and challenge-response auth
 internal/proto/        channel framing (fuzzed)
@@ -273,8 +294,8 @@ docs/                  architecture, threat model, ADRs, enterprise plan,
 ## Limitations (stated plainly)
 
 - **Not yet multi-user.** There is one client slot, one shared client token
-  and one client config per relay pairing. Identity, RBAC and policy
-  enforcement are Phase 2 work.
+  and one client config per relay pairing. OIDC login, RBAC, admin API and
+  data-plane policy enforcement are still in progress.
 - **Single relay, one active node.** Standby nodes provide availability, not
   bandwidth aggregation. The relay host is a single point of failure.
 - **No resumable streams.** A relay or agent restart drops in-flight streams;
