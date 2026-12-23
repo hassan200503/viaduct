@@ -166,9 +166,10 @@ traffic or metadata."*
 
 ## Capability roadmap
 
-- **Phase 2 (now):** policy engine (done), hash-chained audit and offline
-  verify (done), OIDC login, RBAC, admin API and console. Every admin action
-  audited.
+- **Phase 2 (in progress):** policy engine (done), hash-chained audit and
+  offline verify (done), OIDC login, RBAC, admin API and console (done; every
+  admin action audited). Remaining: data-plane enforcement and the open admin
+  gaps (local break-glass, durable sessions, audit read API).
 - **Phase 3:** data-plane policy enforcement per session and per identity,
   workload identity tokens (CI OIDC/mTLS), subject-to-destination audit at
   the enforcement point, signed checkpoints/receipts, static egress

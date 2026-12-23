@@ -235,14 +235,16 @@ end-to-end TUN validation still requires an elevated run.
 - Not a general-purpose VPN or a replacement for WireGuard/Tailscale.
 - Not multi-user or multi-tenant yet: the current build has one Relay role
   with one client slot and a queue of enrolled nodes, one shared E2E key per
-  enrollment group and shared role tokens. Per-user identity, policy and
-  per-device keys are planned in [`docs/enterprise-plan.md`](enterprise-plan.md).
+  enrollment group and shared role tokens. OIDC login and RBAC exist for the
+  optional admin plane (ADR 0009); per-user identity and policy on client
+  traffic remain planned in [`docs/enterprise-plan.md`](enterprise-plan.md).
 - SOCKS5 `CONNECT` and `UDP ASSOCIATE` are supported; `BIND` is rejected.
 - The bundled TUN front end is Windows-only, IPv4-only and split: UDP goes
   through the node, TCP goes direct. It needs administrator rights and is not
   a full-device VPN.
 - No resumable streams across reconnects; no transparent IP forwarding.
-- No web admin for the Relay; no remote dashboard exposure by default.
+- The optional admin console (ADR 0009) runs on its own listener and needs an
+  OIDC provider; the read-only dashboard has no remote exposure by default.
 - No Windows service installer in v1 (documented start/stop scripts instead).
 - Node certificates renew automatically for enrolled nodes; certificates from
   `viaduct init` must be rotated manually.

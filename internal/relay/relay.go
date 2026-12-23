@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -24,12 +25,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/admin"
 	"github.com/hassan200503/viaduct/internal/audit"
 	"github.com/hassan200503/viaduct/internal/auth"
 	"github.com/hassan200503/viaduct/internal/certgen"
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/enroll"
 	"github.com/hassan200503/viaduct/internal/nodewizard"
+	"github.com/hassan200503/viaduct/internal/policy"
 	"github.com/hassan200503/viaduct/internal/proto"
 	"github.com/hassan200503/viaduct/internal/status"
 	"github.com/hassan200503/viaduct/internal/version"
@@ -69,6 +72,7 @@ type Server struct {
 	start      time.Time
 	enroll     *enroll.Service
 	audit      *audit.Logger
+	admin      *admin.Server
 	// authLimiter throttles failed mTLS token proofs per remote IP;
 	// dashLimiter does the same for failed relay dashboard tokens.
 	authLimiter *failureLimiter
@@ -257,6 +261,20 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		}
 		s.audit = auditLog
 	}
+	if cfg.Admin != nil {
+		if s.audit == nil {
+			return nil, errors.New("relay: admin requires audit_log")
+		}
+		engine, err := loadOrInitPolicy(cfg.Admin.PolicyFile, s.audit)
+		if err != nil {
+			return nil, fmt.Errorf("relay: admin policy: %w", err)
+		}
+		adminSrv, err := admin.New(cfg.Admin, engine, s.audit, logger)
+		if err != nil {
+			return nil, fmt.Errorf("relay: admin: %w", err)
+		}
+		s.admin = adminSrv
+	}
 	if cfg.Enroll != nil {
 		// Keep per-node diagnostics next to the enrollment state so a
 		// redeploy or restart never forgets a device that has connected
@@ -322,6 +340,32 @@ func (s *Server) Run(ctx context.Context) error {
 			})
 		}
 	}
+	var adminLn net.Listener
+	if s.cfg.Admin != nil && s.admin != nil {
+		adminLn, err = net.Listen("tcp", s.cfg.Admin.Listen)
+		if err != nil {
+			if dashLn != nil {
+				dashLn.Close()
+			}
+			healthLn.Close()
+			return fmt.Errorf("relay: admin listen %s: %w", s.cfg.Admin.Listen, err)
+		}
+		if s.cfg.Admin.TLSCert != "" {
+			cert, err := tls.LoadX509KeyPair(s.cfg.Admin.TLSCert, s.cfg.Admin.TLSKey)
+			if err != nil {
+				adminLn.Close()
+				if dashLn != nil {
+					dashLn.Close()
+				}
+				healthLn.Close()
+				return fmt.Errorf("relay: admin TLS: %w", err)
+			}
+			adminLn = tls.NewListener(adminLn, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			})
+		}
+	}
 	healthSrv := &http.Server{
 		Handler:           s.healthHandler(),
 		MaxHeaderBytes:    16 << 10,
@@ -356,9 +400,29 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		}()
 	}
+	var adminSrv *http.Server
+	if adminLn != nil {
+		adminSrv = &http.Server{
+			Handler:           s.admin,
+			MaxHeaderBytes:    16 << 10,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.log.Error("admin server stopped", "err", err)
+			}
+		}()
+	}
+	adminAddr := ""
+	if s.cfg.Admin != nil {
+		adminAddr = s.cfg.Admin.Listen
+	}
 	s.log.Info("relay listening",
 		"addr", s.cfg.Listen, "health", s.cfg.HealthListen,
-		"dashboard", s.cfg.DashboardListen, "version", version.Version)
+		"dashboard", s.cfg.DashboardListen, "admin", adminAddr, "version", version.Version)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -380,6 +444,9 @@ func (s *Server) Run(ctx context.Context) error {
 			s.closeAll()
 			if dashSrv != nil {
 				_ = dashSrv.Close()
+			}
+			if adminSrv != nil {
+				_ = adminSrv.Close()
 			}
 			shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -445,6 +512,25 @@ acceptLoop:
 	}
 	s.log.Info("relay stopped")
 	return nil
+}
+
+// loadOrInitPolicy loads the admin-managed policy file. A missing file is
+// created as an empty deny-by-default policy so a fresh deployment starts
+// closed. An existing but invalid file fails startup instead of silently
+// resetting policy.
+func loadOrInitPolicy(path string, auditLog *audit.Logger) (*policy.Engine, error) {
+	engine, err := policy.LoadFile(path, auditLog)
+	if err == nil {
+		return engine, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	empty := &policy.Set{Version: policy.Version, Rules: []policy.Rule{}}
+	if err := policy.SaveFile(path, empty); err != nil {
+		return nil, err
+	}
+	return policy.LoadFile(path, auditLog)
 }
 
 func (s *Server) statusLoop(ctx context.Context, done chan<- struct{}) {

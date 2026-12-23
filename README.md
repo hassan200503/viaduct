@@ -1,9 +1,10 @@
 # Viaduct
 
-> **Project status (2026-12-22): pre-1.0, not yet enterprise-ready.**
-> The data plane and key lifecycle are well tested. Identity, policy, an admin
-> API and an external security audit are still planned. Do not describe this
-> project as enterprise-ready, ISO 27001 or SOC 2 certified. See
+> **Project status (2026-12-23): pre-1.0, not yet enterprise-ready.**
+> The data plane and key lifecycle are well tested. An optional admin plane
+> with OIDC login, RBAC and a policy API exists, but policy is not enforced in
+> the data plane yet, and no external security audit exists. Do not describe
+> this project as enterprise-ready, ISO 27001 or SOC 2 certified. See
 > [`docs/enterprise-plan.md`](docs/enterprise-plan.md),
 > [`docs/threat-model.md`](docs/threat-model.md) and [`SECURITY.md`](SECURITY.md).
 
@@ -61,6 +62,12 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
   (users, groups, workloads, agents) to hosts, wildcard domains, CIDRs, ports
   and protocols. Explicit deny wins. Every allow and deny is audited
   (ADR 0007). Data-plane enforcement is the next Phase 3 step.
+- **Optional admin plane** (`internal/admin`): OIDC login (authorization code
+  + PKCE, RS256 ID token verification), RBAC roles (viewer, auditor,
+  operator, admin, owner), server-side sessions, CSRF and Origin checks, a
+  policy GET/PUT API and a small static console. Non-loopback listeners need
+  TLS, the admin block requires `audit_log`, and admin actions are audited
+  (ADR 0009). It is off unless configured in `relay.json`.
 - **Windows TUN front end** (`viaduct tun`, elevated): sends UDP (WebRTC,
   QUIC, games) through the tunnel while TCP takes the physical adapter
   directly. It is Windows-only, IPv4-only and split, not a full VPN.
@@ -268,6 +275,8 @@ internal/client/       SOCKS5/HTTP proxy, dashboard, system proxy, fallback
 internal/relay/        pairing, node queue, failover, enrollment server
 internal/enroll/       wizard links, node credentials, renewal, rotation
 internal/policy/       deny-by-default policy engine and decision audit
+internal/rbac/         fixed admin roles and permissions
+internal/admin/        OIDC login, sessions, CSRF, policy API and console
 internal/nodewizard/   one-click wizard page and installers
 internal/link/         mTLS link and challenge-response auth
 internal/proto/        channel framing (fuzzed)
@@ -293,9 +302,11 @@ docs/                  architecture, threat model, ADRs, enterprise plan,
 
 ## Limitations (stated plainly)
 
-- **Not yet multi-user.** There is one client slot, one shared client token
-  and one client config per relay pairing. OIDC login, RBAC, admin API and
-  data-plane policy enforcement are still in progress.
+- **Admin plane, not data-plane multi-user.** OIDC login and RBAC protect the
+  optional admin console and policy API. Client traffic still uses one client
+  slot, one shared client token and one client config per relay pairing, and
+  policy is not enforced on traffic yet (Phase 3). Admin sessions live in
+  memory and end on restart; there is no local break-glass login.
 - **Single relay, one active node.** Standby nodes provide availability, not
   bandwidth aggregation. The relay host is a single point of failure.
 - **No resumable streams.** A relay or agent restart drops in-flight streams;

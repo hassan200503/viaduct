@@ -165,6 +165,99 @@ func TestLoadRelayDashboardValidation(t *testing.T) {
 	}
 }
 
+func TestLoadRelayAdminValidation(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"admin.pem", "admin-key.pem"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := func(adminJSON string, withAudit bool) string {
+		audit := `"audit_log":"audit.jsonl",`
+		if !withAudit {
+			audit = ""
+		}
+		return `{"role":"relay","listen":"0.0.0.0:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"agent_token":"` + testToken(1) + `","client_token":"` + testToken(2) + `",` + audit +
+			`"admin":` + adminJSON + `}`
+	}
+	valid := `{"listen":"127.0.0.1:48500","policy_file":"policy.json","oidc":{` +
+		`"issuer":"https://idp.example.com/realms/viaduct/","client_id":"viaduct","client_secret":"s3cret",` +
+		`"redirect_url":"https://relay.example.com/admin/callback",` +
+		`"role_map":{"ops":"admin"},"default_role":"viewer"}}`
+	write := func(name, adminJSON string, withAudit bool) string {
+		return writeConfig(t, dir, name+".json", base(adminJSON, withAudit))
+	}
+
+	c, err := LoadRelay(write("loopback", valid, true))
+	if err != nil {
+		t.Fatalf("valid admin config rejected: %v", err)
+	}
+	a := c.Admin
+	if a == nil {
+		t.Fatal("admin config is nil")
+	}
+	if a.SessionTTLSeconds != DefaultAdminSessionTTLSeconds || a.OIDC.GroupsClaim != "groups" {
+		t.Fatalf("admin defaults = ttl %d claim %q", a.SessionTTLSeconds, a.OIDC.GroupsClaim)
+	}
+	if len(a.OIDC.Scopes) != 3 || a.OIDC.Scopes[0] != "openid" {
+		t.Fatalf("default scopes = %v", a.OIDC.Scopes)
+	}
+	if !filepath.IsAbs(a.PolicyFile) || strings.HasSuffix(a.OIDC.Issuer, "/") {
+		t.Fatalf("policy path %q / issuer %q", a.PolicyFile, a.OIDC.Issuer)
+	}
+
+	// A non-loopback listener works with TLS, and TLS paths are resolved.
+	tlsAdmin := strings.Replace(valid, `"listen":"127.0.0.1:48500"`, `"listen":"0.0.0.0:48500","tls_cert":"admin.pem","tls_key":"admin-key.pem"`, 1)
+	c, err = LoadRelay(write("tls", tlsAdmin, true))
+	if err != nil {
+		t.Fatalf("valid admin TLS rejected: %v", err)
+	}
+	if !filepath.IsAbs(c.Admin.TLSCert) || !filepath.IsAbs(c.Admin.TLSKey) {
+		t.Fatalf("admin TLS paths not resolved: %q %q", c.Admin.TLSCert, c.Admin.TLSKey)
+	}
+
+	// Plain HTTP is accepted for an issuer on loopback only.
+	loopIssuer := strings.Replace(valid, "https://idp.example.com/realms/viaduct/", "http://127.0.0.1:9000", 1)
+	if _, err := LoadRelay(write("loopissuer", loopIssuer, true)); err != nil {
+		t.Fatalf("loopback issuer rejected: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		admin   string
+		noAudit bool
+		wantErr string
+	}{
+		{"no audit log", valid, true, "audit_log"},
+		{"non-loopback without TLS", strings.Replace(valid, `"127.0.0.1:48500"`, `"0.0.0.0:48500"`, 1), false, "admin.tls_cert"},
+		{"cert without key", strings.Replace(valid, `"policy_file"`, `"tls_cert":"admin.pem","policy_file"`, 1), false, "together"},
+		{"missing cert file", strings.Replace(valid, `"policy_file"`, `"tls_cert":"nope.pem","tls_key":"nope-key.pem","policy_file"`, 1), false, "admin.tls_cert"},
+		{"missing policy file", strings.Replace(valid, `"policy_file":"policy.json",`, "", 1), false, "policy_file"},
+		{"bad listen", strings.Replace(valid, `"127.0.0.1:48500"`, `"bad"`, 1), false, "admin.listen"},
+		{"session TTL too low", strings.Replace(valid, `"policy_file"`, `"session_ttl_seconds":30,"policy_file"`, 1), false, "session_ttl_seconds"},
+		{"session TTL too high", strings.Replace(valid, `"policy_file"`, `"session_ttl_seconds":700000,"policy_file"`, 1), false, "session_ttl_seconds"},
+		{"http issuer", strings.Replace(valid, "https://idp.example.com/realms/viaduct/", "http://idp.example.com", 1), false, "https"},
+		{"missing issuer", strings.Replace(valid, "https://idp.example.com/realms/viaduct/", "", 1), false, "issuer"},
+		{"missing client id", strings.Replace(valid, `"client_id":"viaduct"`, `"client_id":""`, 1), false, "client_id"},
+		{"http redirect", strings.Replace(valid, "https://relay.example.com/admin/callback", "http://relay.example.com/admin/callback", 1), false, "redirect_url"},
+		{"scopes without openid", strings.Replace(valid, `"oidc":{`, `"oidc":{"scopes":["profile"],`, 1), false, "openid"},
+		{"unknown role in map", strings.Replace(valid, `"ops":"admin"`, `"ops":"superuser"`, 1), false, "unknown role"},
+		{"no role map or default", strings.Replace(valid, `"role_map":{"ops":"admin"},"default_role":"viewer"`, `"role_map":{}`, 1), false, "role_map"},
+		{"unknown default role", strings.Replace(valid, `"default_role":"viewer"`, `"default_role":"root"`, 1), false, "default_role"},
+		{"bad groups claim", strings.Replace(valid, `"oidc":{`, `"oidc":{"groups_claim":"bad claim",`, 1), false, "groups_claim"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := write(strings.ReplaceAll(tc.name, " ", "_"), tc.admin, !tc.noAudit)
+			if _, err := LoadRelay(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoadAgentDerivesServerName(t *testing.T) {
 	dir := t.TempDir()
 	path := writeConfig(t, dir, "agent.json", `{

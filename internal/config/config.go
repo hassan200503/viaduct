@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hassan200503/viaduct/internal/auth"
+	"github.com/hassan200503/viaduct/internal/rbac"
 	"github.com/hassan200503/viaduct/internal/secure"
 )
 
@@ -75,6 +76,46 @@ type RelayConfig struct {
 	LogLevel                 string            `json:"log_level"`
 	Enroll                   *EnrollConfig     `json:"enroll,omitempty"`
 	NodeHealth               *NodeHealthConfig `json:"node_health,omitempty"`
+	// Admin enables the OIDC-protected admin API and console. It requires
+	// audit_log so every admin action is recorded.
+	Admin *AdminConfig `json:"admin,omitempty"`
+}
+
+// DefaultAdminSessionTTLSeconds is the default admin session lifetime (8h).
+const DefaultAdminSessionTTLSeconds = 8 * 60 * 60
+
+// AdminConfig configures the optional admin listener. It serves an OIDC login
+// flow, the RBAC-protected admin API, and a small policy console.
+type AdminConfig struct {
+	// Listen is the admin listener address. A non-loopback address requires
+	// TLSCert and TLSKey.
+	Listen  string `json:"listen"`
+	TLSCert string `json:"tls_cert,omitempty"`
+	TLSKey  string `json:"tls_key,omitempty"`
+	// PolicyFile is the JSON policy store managed by the admin API. It is
+	// created empty on first start when missing.
+	PolicyFile string `json:"policy_file"`
+	// SessionTTLSeconds bounds an admin session. Default 8h, max 7 days.
+	SessionTTLSeconds int        `json:"session_ttl_seconds,omitempty"`
+	OIDC              OIDCConfig `json:"oidc"`
+}
+
+// OIDCConfig configures the OpenID Connect provider used for admin login.
+type OIDCConfig struct {
+	Issuer       string `json:"issuer"`
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	RedirectURL  string `json:"redirect_url"`
+	// Scopes default to openid profile email. "openid" is required.
+	Scopes []string `json:"scopes,omitempty"`
+	// GroupsClaim is the ID token claim that lists IdP groups (default "groups").
+	GroupsClaim string `json:"groups_claim,omitempty"`
+	// RoleMap maps claim values (usually group names) to Viaduct roles:
+	// viewer, auditor, operator, admin or owner.
+	RoleMap map[string]string `json:"role_map,omitempty"`
+	// DefaultRole is assigned when no claim maps to a role. Empty means
+	// deny access to authenticated users with no mapped role.
+	DefaultRole string `json:"default_role,omitempty"`
 }
 
 // NodeHealthConfig controls relay-side node health supervision. The relay
@@ -471,7 +512,132 @@ func LoadRelay(path string) (*RelayConfig, error) {
 			return nil, err
 		}
 	}
+	if c.Admin != nil {
+		if err := validateAdmin(path, &c); err != nil {
+			return nil, err
+		}
+	}
 	return &c, nil
+}
+
+func validateAdmin(configPath string, rc *RelayConfig) error {
+	a := rc.Admin
+	if strings.TrimSpace(rc.AuditLog) == "" {
+		return errors.New("config: admin requires audit_log so admin actions are recorded")
+	}
+	if err := validateListen("admin.listen", a.Listen); err != nil {
+		return err
+	}
+	if (a.TLSCert == "") != (a.TLSKey == "") {
+		return errors.New("config: admin.tls_cert and admin.tls_key must be set together")
+	}
+	resolve := func(p string) string {
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p)
+		}
+		return filepath.Join(filepath.Dir(configPath), filepath.Clean(p))
+	}
+	if a.TLSCert != "" {
+		a.TLSCert = resolve(a.TLSCert)
+		a.TLSKey = resolve(a.TLSKey)
+		for name, p := range map[string]string{"admin.tls_cert": a.TLSCert, "admin.tls_key": a.TLSKey} {
+			if _, err := os.Stat(p); err != nil {
+				return fmt.Errorf("config: %s: %w", name, err)
+			}
+		}
+	} else if err := requireLoopback("admin.listen", a.Listen); err != nil {
+		return errors.New("config: admin.listen needs admin.tls_cert and admin.tls_key for a non-loopback address")
+	}
+	if strings.TrimSpace(a.PolicyFile) == "" {
+		return errors.New("config: admin.policy_file is required")
+	}
+	a.PolicyFile = resolve(a.PolicyFile)
+	if a.SessionTTLSeconds == 0 {
+		a.SessionTTLSeconds = DefaultAdminSessionTTLSeconds
+	} else if a.SessionTTLSeconds < 60 || a.SessionTTLSeconds > 7*24*60*60 {
+		return errors.New("config: admin.session_ttl_seconds must be between 60 and 604800")
+	}
+	o := &a.OIDC
+	if err := validateProviderURL("admin.oidc.issuer", o.Issuer, true); err != nil {
+		return err
+	}
+	o.Issuer = strings.TrimRight(o.Issuer, "/")
+	if strings.TrimSpace(o.ClientID) == "" || len(o.ClientID) > 256 || strings.ContainsAny(o.ClientID, " \t\r\n") {
+		return errors.New("config: admin.oidc.client_id is required")
+	}
+	if len(o.ClientSecret) > 4096 {
+		return errors.New("config: admin.oidc.client_secret is too long")
+	}
+	if err := validateProviderURL("admin.oidc.redirect_url", o.RedirectURL, true); err != nil {
+		return err
+	}
+	if len(o.Scopes) == 0 {
+		o.Scopes = []string{"openid", "profile", "email"}
+	}
+	seenOpenID := false
+	for _, s := range o.Scopes {
+		if s == "" || strings.ContainsAny(s, " \t\r\n") {
+			return errors.New("config: admin.oidc.scopes contains an invalid scope")
+		}
+		if s == "openid" {
+			seenOpenID = true
+		}
+	}
+	if !seenOpenID {
+		return errors.New("config: admin.oidc.scopes must include openid")
+	}
+	if o.GroupsClaim == "" {
+		o.GroupsClaim = "groups"
+	}
+	if len(o.GroupsClaim) > 128 || strings.ContainsAny(o.GroupsClaim, " \t\r\n") {
+		return errors.New("config: admin.oidc.groups_claim is invalid")
+	}
+	if len(o.RoleMap) == 0 && o.DefaultRole == "" {
+		return errors.New("config: admin.oidc.role_map or default_role is required")
+	}
+	for group, role := range o.RoleMap {
+		if strings.TrimSpace(group) == "" || len(group) > 256 || strings.ContainsAny(group, "\x00\r\n") {
+			return errors.New("config: admin.oidc.role_map contains an invalid group name")
+		}
+		if !rbac.ValidRole(role) {
+			return fmt.Errorf("config: admin.oidc.role_map[%q] has unknown role %q", group, role)
+		}
+	}
+	if o.DefaultRole != "" && !rbac.ValidRole(o.DefaultRole) {
+		return fmt.Errorf("config: admin.oidc.default_role has unknown role %q", o.DefaultRole)
+	}
+	return nil
+}
+
+// validateProviderURL accepts HTTPS URLs, or plain HTTP only on a loopback
+// host (used by local providers and tests).
+func validateProviderURL(field, raw string, pathAllowed bool) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("config: %s is required", field)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" {
+		return fmt.Errorf("config: %s must be an absolute URL", field)
+	}
+	if u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("config: %s must not contain user info or a fragment", field)
+	}
+	if !pathAllowed && (u.Path != "" && u.Path != "/") {
+		return fmt.Errorf("config: %s must not contain a path", field)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		host := u.Hostname()
+		ip := net.ParseIP(host)
+		if strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
+			return nil
+		}
+		return fmt.Errorf("config: %s must use https (http is allowed only on loopback)", field)
+	default:
+		return fmt.Errorf("config: %s must use https", field)
+	}
 }
 
 func validateNodeHealth(n *NodeHealthConfig) error {

@@ -6,8 +6,9 @@ Status: Approved direction. Phase 0 and Phase 1 are done: per-node E2E keys
 dashboard TLS, explicit plain-HTTP dashboard opt-in, separated
 offline-root/intermediate signer and short-lived renewable node certificates
 (ADR 0005), and automated per-node key rotation with one-epoch overlap
-(ADR 0006). Phase 2 identity and policy is in progress (deny-by-default policy engine and
-hash-chained audit are done; OIDC/RBAC/admin API next). The product direction
+(ADR 0006). Phase 2 identity and policy is in progress: the deny-by-default
+policy engine, hash-chained audit, and OIDC/RBAC admin API and console
+(ADR 0007, ADR 0008, ADR 0009) are done. Data-plane policy enforcement is next. The product direction
 is recorded in `docs/product-strategy.md`. Nothing in this document is a
 certification claim.
 
@@ -159,14 +160,20 @@ Planned technical changes:
 
 ### Phase 2: Identity and policy MVP
 
-- OIDC login (Google Workspace, Microsoft Entra, Okta or generic), local
-  break-glass admin, MFA delegated to the identity provider.
-- RBAC and per-group target allowlists; deny by default when policy is on.
-- Admin API and console with TLS, session cookies, CSRF protection and
-  audit on every write.
-- Policy engine package with table-driven tests and a dry-run mode.
-- Exit criteria: a team of 5 users with 2 roles and 3 target groups can be
-  managed without editing JSON by hand; every allow/deny is audited.
+- OIDC login (Google Workspace, Microsoft Entra, Okta or generic): done
+  (ADR 0009). Local break-glass admin: not done. MFA is delegated to the IdP.
+- RBAC: done (`internal/rbac`). Per-group target allowlists are expressed as
+  policy rules; the console edits policy JSON, not per-rule forms yet.
+- Admin API and console with TLS, session cookies, CSRF/Origin checks and
+  audit on every write: done. Sessions are in memory; no durable session
+  store or multi-replica sharing yet.
+- Policy engine package with table-driven tests: done (ADR 0007). Dry-run
+  mode and an audit read/node/role API: not done.
+- Exit criteria (not fully met): a team of 5 users with 2 roles and 3 target
+  groups can sign in with OIDC and save policy rules through the admin API.
+  Policy editing is still JSON text, data-plane enforcement is Phase 3, and
+  every allow/deny audit exists in the engine library but fires only when a
+  future enforcement point calls it.
 
 ### Phase 3: Data plane v2 and resilience
 
@@ -231,9 +238,11 @@ Implemented now:
 Review gates for this branch: `gofmt`, `go vet`, `go build`, full
 `go test ./...`, targeted race tests, `govulncheck`, and a diff review.
 
-Next phase: identity and policy (OIDC, RBAC, admin API, deny-by-default policy
-engine, and audit on every allow/deny). Key rotation with overlap completed
-Phase 1.
+Next phase: data-plane policy enforcement per session and authenticated
+subject, then remaining admin items (local break-glass, durable sessions,
+audit read API). Identity and policy: OIDC, RBAC, admin API, deny-by-default
+policy engine and audit on every allow/deny decision are in place in the
+control plane. Key rotation with overlap completed Phase 1.
 
 ## 6. Risks and decisions that need the owner
 

@@ -71,6 +71,9 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
 - `internal/nodewizard` — public enrollment pages, install scripts, binaries.
 - `internal/policy` — deny-by-default policy engine, subjects/destinations,
   audit of every allow/deny decision.
+- `internal/rbac` — fixed admin roles and permissions.
+- `internal/admin` — optional admin listener: OIDC login with PKCE, sessions,
+  CSRF/Origin checks, policy API, static console, admin audit events.
 - `internal/audit` — append-only hash-chained JSONL audit log with rotation
   and offline `viaduct audit verify`.
 - `internal/config` — strict config parsing and validation for all roles.
@@ -97,6 +100,10 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
    decision is audited (ADR 0007).
 9. Audit lines form a SHA-256 hash chain that `viaduct audit verify` checks
    offline (ADR 0008).
+10. The admin listener requires `audit_log`, OIDC login (PKCE, state, nonce,
+    RS256 ID token checks), roles from `role_map`/`default_role`, session
+    cookies with CSRF and Origin checks on writes, and TLS for any
+    non-loopback address (ADR 0009). Admin writes are audited.
 
 ## Current roadmap state
 
@@ -112,8 +119,10 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
 - Phase 2 (identity and policy): in progress.
   - deny-by-default policy engine with audit of every decision (ADR 0007): done;
   - hash-chained audit log and offline verify (ADR 0008): done;
-  - next: OIDC login, RBAC, admin API/console with TLS, sessions, CSRF and
-    audit of every admin action; then data-plane policy enforcement.
+  - OIDC login, RBAC, admin API/console with TLS, sessions, CSRF and audit
+    of admin actions (ADR 0009): done;
+  - next: data-plane policy enforcement; remaining admin gaps are local
+    break-glass, durable sessions and an audit read API.
 - Phase 3: enforce policy at the client/agent with authenticated subject and
   resolved destination; workload identity (CI OIDC/mTLS); signed audit
   checkpoints and decision receipts; static egress verification.
@@ -135,6 +144,11 @@ Viaduct GraphQL project (see `docs/product-strategy.md`).
 - `relay.json` dashboard on a non-loopback address needs TLS
   (`dashboard_tls_cert`, `dashboard_tls_key`) or explicit
   `dashboard_allow_plain_http: true` on a trusted network.
+- `relay.json` admin block requires `audit_log`, `policy_file` and OIDC
+  settings; a non-loopback `admin.listen` requires `admin.tls_cert` and
+  `admin.tls_key`. Configure `redirect_url` to the public
+  `https://<admin-host>/admin/callback` and `role_map` group names to roles
+  (`viewer`, `auditor`, `operator`, `admin`, `owner`).
 - Upgrade the relay and clients before rotating nodes to a new key epoch.
   Agents need `ping_url` to pick up rotations.
 - Keep deployment-specific files out of git. `secrets/` and `run/` are local

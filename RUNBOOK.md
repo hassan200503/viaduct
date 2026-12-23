@@ -103,6 +103,51 @@ config directory, bounded capabilities and `Restart=always`. Open only the
 tunnel port in the host firewall; keep the health and dashboard ports on
 loopback or behind TLS.
 
+### 3.1 Admin console and policy API (optional)
+
+The admin plane is off unless `admin` is set in `relay.json`. It needs an
+OIDC provider (for example Google Workspace, Microsoft Entra, Okta or
+Keycloak) and `audit_log`. Register a confidential OIDC client with the
+provider and set its redirect URI to
+`https://<admin-host>/admin/callback`.
+
+```json
+"admin": {
+  "listen": "127.0.0.1:48500",
+  "policy_file": "/var/lib/viaduct/policy.json",
+  "session_ttl_seconds": 28800,
+  "oidc": {
+    "issuer": "https://idp.example.com/realms/viaduct",
+    "client_id": "viaduct-admin",
+    "client_secret": "<client secret>",
+    "redirect_url": "https://admin.example.com/admin/callback",
+    "groups_claim": "groups",
+    "role_map": {"viaduct-admins": "admin", "viaduct-auditors": "auditor"},
+    "default_role": "viewer"
+  }
+}
+```
+
+- A non-loopback `admin.listen` needs `admin.tls_cert` and `admin.tls_key`.
+  A loopback listener may sit behind a TLS reverse proxy; forward the original
+  `Host` header and keep the proxy path as `/admin/...`.
+- `role_map` maps IdP group names to `viewer`, `auditor`, `operator`, `admin`
+  or `owner`. If no group maps and `default_role` is empty, login is denied.
+  MFA is controlled by the identity provider.
+- `policy_file` is created as an empty deny-by-default policy on first start.
+  An existing invalid file stops relay startup; fix the file before restart.
+- Open `https://<admin-host>/admin/`, sign in, edit the policy JSON and press
+  Save. `PUT /admin/api/policies` validates, saves atomically and then swaps
+  the live policy. Every write needs the session cookie, `X-CSRF-Token` from
+  `/admin/api/me`, and a same-host `Origin`.
+- Admin actions are audited as `admin.login`, `admin.logout`,
+  `admin.policy_updated`, `admin.access_denied`, `admin.csrf_failed` and
+  `admin.origin_denied`. Verify the log with `viaduct audit verify`.
+- Limits: policy is saved but not enforced on traffic yet (Phase 3); sessions
+  are in memory and end on restart; there is no local break-glass login and
+  no per-IP login rate limit on the admin listener. Restrict the listener by
+  network or reverse-proxy policy.
+
 ## 4. Egress node (agent)
 
 Add an agent with a one-time enrollment payload (`viaduct node-init`), or add

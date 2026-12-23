@@ -43,6 +43,18 @@ Do not open a public issue for a security problem.
 - Relay auth and dashboard token failures are limited per remote IP (default:
   10 failures per 5 minutes) and written to the audit log when `audit_log` is
   set.
+- The optional admin plane (ADR 0009) uses OIDC authorization code + PKCE
+  with state, nonce and a one-time state cookie. It accepts only RS256 ID
+  tokens checked against the provider JWKS (`iss`, `aud`, `exp`, `iat`,
+  `nonce`, `sub`), never follows redirects on back-channel calls, maps IdP
+  claims to fixed roles, and denies login when no role maps and no default
+  role is set.
+- Admin sessions use random 256-bit IDs in `HttpOnly`, `SameSite=Lax`,
+  `Path=/admin` cookies (`Secure` with TLS) with a bounded TTL. Writes require
+  a per-session CSRF token in `X-CSRF-Token`, a same-host `Origin` when that
+  header is present, and `application/json`. Non-loopback admin listeners
+  require TLS; the admin block requires `audit_log`. Admin actions are audited
+  without logging tokens, secrets or codes.
 - The optional relay geolocation lookup is off by default.
 
 ## Security properties we do not claim yet
@@ -54,8 +66,12 @@ Do not open a public issue for a security problem.
   with a one-epoch overlap (`viaduct enroll -rotate-node`, ADR 0006); legacy
   nodes keep the shared-key fallback until re-enrolled. Changing the master
   key still requires re-enrolling nodes.
-- User identity, SSO/OIDC, MFA, RBAC or per-user policy.
-- Authenticated admin write actions or OIDC/RBAC policy.
+- Per-user identity and policy on client traffic. OIDC, RBAC and per-person
+  audit apply to the optional admin plane only; data-plane policy enforcement
+  is Phase 3 work.
+- Local break-glass admin access, durable or multi-replica admin sessions,
+  SCIM/group sync, or an audit read/node/role admin API. Admin sessions are in
+  memory and end on relay restart; MFA is delegated to the identity provider.
 - Dashboard TLS is optional through `dashboard_tls_cert` / `dashboard_tls_key`.
   Plain HTTP is allowed only on loopback or with an explicit
   `dashboard_allow_plain_http: true` setting.
@@ -74,8 +90,10 @@ Do not open a public issue for a security problem.
    from the intermediate with `viaduct ca leaf --server`.
 3. Set `audit_log` in `relay.json`, ship the JSON Lines file to your SIEM or
    log store, and review `auth.failed`, `auth.rate_limited`,
-   `dashboard.auth_failed`, `enroll.cert_renewed`, `enroll.renew_denied` and
-   `node.*` events.
+   `dashboard.auth_failed`, `enroll.cert_renewed`, `enroll.renew_denied`,
+   `node.*`, `admin.login`, `admin.logout`, `admin.policy_updated`,
+   `admin.access_denied`, `admin.csrf_failed` and `admin.origin_denied`
+   events.
 4. Leave `geo_lookup` off unless you accept that node public IPs are sent to a
    third-party service over plain HTTP.
 5. Enable dashboard TLS (`dashboard_tls_cert` / `dashboard_tls_key`) on any
