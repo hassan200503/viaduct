@@ -46,7 +46,7 @@ or hold the end-to-end key.
   (`client_update_required`). These rejections are audited as `auth.failed`
   and are not counted as credential failures.
 - After `AUTH_OK`, the relay streams the policy snapshot to each agent as
-  `POLICY` chunks (`seq`, `final`, `digest`, `data`). The agent verifies chunk
+  `POLICY` chunks (`seq`, `last`, `digest`, `data`). The agent verifies chunk
   order, size and SHA-256 digest, parses strictly, and swaps its live engine
   only after the complete snapshot is valid. An invalid snapshot leaves the
   previous engine in place.

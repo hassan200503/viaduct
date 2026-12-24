@@ -168,12 +168,15 @@ traffic or metadata."*
 
 - **Phase 2 (in progress):** policy engine (done), hash-chained audit and
   offline verify (done), OIDC login, RBAC, admin API and console (done; every
-  admin action audited). Remaining: data-plane enforcement and the open admin
-  gaps (local break-glass, durable sessions, audit read API).
-- **Phase 3:** data-plane policy enforcement per session and per identity,
-  workload identity tokens (CI OIDC/mTLS), subject-to-destination audit at
-  the enforcement point, signed checkpoints/receipts, static egress
-  verification from the client.
+  admin action audited), data-plane egress policy enforcement with
+  authenticated bearer-token subjects, relay-pushed snapshots and audited
+  decisions (done, ADR 0010). Remaining: per-user/per-device data-plane
+  credentials and the open admin gaps (local break-glass, durable sessions,
+  audit read API).
+- **Phase 3:** workload identity tokens (CI OIDC/mTLS), per-user or
+  per-device data-plane credentials, subject-to-destination receipts, signed
+  checkpoints, static egress verification from the client, and multi-relay
+  resilience.
 - **Phase 4:** simple installers, guided onboarding, policy simulation
   ("would this be allowed?"), one-command self-host setup, OpenTelemetry and
   SIEM export.

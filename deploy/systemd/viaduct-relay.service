@@ -12,6 +12,13 @@ WorkingDirectory=/var/lib/viaduct
 ExecStart=/usr/local/bin/viaduct relay -config /etc/viaduct/relay.json
 Restart=always
 RestartSec=5
+UMask=0027
+
+# StateDirectory creates /var/lib/viaduct and keeps it writable under
+# ProtectSystem=strict for the audit log, policy store and enrollment state.
+StateDirectory=viaduct
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/viaduct
 
 NoNewPrivileges=true
 PrivateTmp=true

@@ -14,6 +14,14 @@ WorkingDirectory=/var/lib/viaduct
 ExecStart=/usr/local/bin/viaduct agent -config /etc/viaduct/agent.json
 Restart=always
 RestartSec=5
+UMask=0027
+
+# Certificate renewal rewrites agent.pem and agent-key.pem in place. Keep the
+# config directory owned by viaduct (mode 0750) and leave only that directory
+# writable; the rest of /etc stays read-only under ProtectSystem=strict.
+StateDirectory=viaduct
+StateDirectoryMode=0750
+ReadWritePaths=/etc/viaduct
 
 # Hardening: the agent needs only outgoing network and its config.
 NoNewPrivileges=true
@@ -23,7 +31,6 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-ReadOnlyPaths=/etc/viaduct
 CapabilityBoundingSet=
 AmbientCapabilities=
 LimitNOFILE=65536

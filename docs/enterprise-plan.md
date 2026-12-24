@@ -1,6 +1,6 @@
 # Viaduct Enterprise Plan (Final)
 
-Date: 2026-12-22
+Date: 2026-12-22 (status updated 2026-12-24)
 Status: Approved direction. Phase 0 and Phase 1 are done: per-node E2E keys
 (ADR 0004), enrollment/renewal audit events, HTTP listener hardening, optional
 dashboard TLS, explicit plain-HTTP dashboard opt-in, separated
@@ -9,9 +9,10 @@ offline-root/intermediate signer and short-lived renewable node certificates
 (ADR 0006). Phase 2 identity and policy is in progress: the deny-by-default
 policy engine, hash-chained audit, and OIDC/RBAC admin API and console
 (ADR 0007, ADR 0008, ADR 0009) are done. Data-plane egress policy enforcement
-is done (ADR 0010). The product direction is recorded in
-`docs/product-strategy.md`. Nothing in this document is a certification
-claim.
+is done (ADR 0010). Remaining Phase 2 gaps are per-user/per-device
+data-plane credentials and local break-glass, durable sessions and an audit
+read API. The product direction is recorded in `docs/product-strategy.md`.
+Nothing in this document is a certification claim.
 
 ## 1. Honest baseline
 

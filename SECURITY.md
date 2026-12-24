@@ -53,8 +53,17 @@ Do not open a public issue for a security problem.
   `Path=/admin` cookies (`Secure` with TLS) with a bounded TTL. Writes require
   a per-session CSRF token in `X-CSRF-Token`, a same-host `Origin` when that
   header is present, and `application/json`. Non-loopback admin listeners
-  require TLS; the admin block requires `audit_log`. Admin actions are audited
-  without logging tokens, secrets or codes.
+  require TLS; the admin block requires `audit_log`, and any configured
+  data-plane policy requires `audit_log`. Admin actions are audited without
+  logging tokens, secrets or codes.
+- Data-plane egress policy (ADR 0010) is deny-by-default and enforced per open
+  by the active agent. The relay maps client tokens to authenticated subjects,
+  pushes digest-checked policy snapshots to agents, and rejects agents and
+  clients that do not advertise `policy-v1` while enforcement is on. The agent
+  resolves the target once, evaluates every candidate IP, audits each
+  decision, and returns `policy_denied` for blocked traffic. Denied traffic
+  never falls back direct, and the client suppresses direct fallback while
+  fresh relay status says enforcement is on. The relay stays ciphertext-only.
 - The optional relay geolocation lookup is off by default.
 
 ## Security properties we do not claim yet
@@ -66,12 +75,15 @@ Do not open a public issue for a security problem.
   with a one-epoch overlap (`viaduct enroll -rotate-node`, ADR 0006); legacy
   nodes keep the shared-key fallback until re-enrolled. Changing the master
   key still requires re-enrolling nodes.
-- Per-user identity and policy on client traffic. OIDC, RBAC and per-person
-  audit apply to the optional admin plane only; data-plane policy enforcement
-  is Phase 3 work.
+- End-user IdP login or device attestation on client traffic. OIDC, RBAC and
+  per-person admin audit apply to the optional admin plane only. Data-plane
+  policy subjects come from client bearer tokens (`client_subject` and
+  `client_identities`), not from a per-user login. Enforcement happens at the
+  active agent, so a compromised agent can bypass policy or lie in its report.
 - Local break-glass admin access, durable or multi-replica admin sessions,
   SCIM/group sync, or an audit read/node/role admin API. Admin sessions are in
   memory and end on relay restart; MFA is delegated to the identity provider.
+  There is no per-IP rate limit on `/admin/login` or `/admin/callback` yet.
 - Dashboard TLS is optional through `dashboard_tls_cert` / `dashboard_tls_key`.
   Plain HTTP is allowed only on loopback or with an explicit
   `dashboard_allow_plain_http: true` setting.
@@ -92,19 +104,29 @@ Do not open a public issue for a security problem.
    log store, and review `auth.failed`, `auth.rate_limited`,
    `dashboard.auth_failed`, `enroll.cert_renewed`, `enroll.renew_denied`,
    `node.*`, `admin.login`, `admin.logout`, `admin.policy_updated`,
-   `admin.access_denied`, `admin.csrf_failed` and `admin.origin_denied`
-   events.
-4. Leave `geo_lookup` off unless you accept that node public IPs are sent to a
+   `admin.access_denied`, `admin.csrf_failed`, `admin.origin_denied` and
+   `policy.decision` events. Policy events cover evaluated opens; a target
+   DNS failure or a not-yet-synced agent can fail before a decision event.
+4. Back up `/var/lib/viaduct` (including `policy.json`, `audit.jsonl`,
+   `tokens.json`, `presence.json`) and `/etc/viaduct`. Keep `policy.json`
+   deny-by-default: a missing file is recreated empty on startup.
+5. Keep the systemd unit state path writable. Under `ProtectSystem=strict`,
+   the relay needs `StateDirectory=viaduct` / `ReadWritePaths=/var/lib/viaduct`
+   and the agent needs a writable certificate directory for renewal.
+6. Leave `geo_lookup` off unless you accept that node public IPs are sent to a
    third-party service over plain HTTP.
-5. Enable dashboard TLS (`dashboard_tls_cert` / `dashboard_tls_key`) on any
+7. Enable dashboard TLS (`dashboard_tls_cert` / `dashboard_tls_key`) on any
    untrusted network. Plain HTTP on a non-loopback address now fails config
    validation unless `dashboard_allow_plain_http: true` is set. Do not expose
    the dashboard to the internet.
-6. Keep SOCKS5, HTTP proxy and client dashboard listeners on loopback.
-7. Set `auth_max_failures` lower than the default for internet-facing relays
+8. Keep SOCKS5, HTTP proxy and client dashboard listeners on loopback.
+9. Set `auth_max_failures` lower than the default for internet-facing relays
    if your clients retry slowly, and monitor `auth.rate_limited`.
-8. Rotate tokens and the E2E key after any suspected compromise by
-   re-running `viaduct init` into a new output directory and redeploying.
+10. Rotate tokens and the E2E key after any suspected compromise by
+    re-running `viaduct init` into a new output directory and redeploying.
+11. Set `policy.enforced: true` only after all clients and agents are on a
+    `policy-v1` build. Enforcing relays reject older peers (`client_update_required`,
+    `agent_update_required`). See [`RUNBOOK.md`](RUNBOOK.md) for the rollout order.
 
 ## Out of scope for this repository
 

@@ -5,7 +5,7 @@ FROM golang:1.26.12-alpine AS build
 WORKDIR /src
 COPY go.mod ./
 COPY . .
-ARG VERSION=0.1.0
+ARG VERSION=0.2.0-dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w \

@@ -65,12 +65,12 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
   and protocols. Explicit deny wins (ADR 0007).
 - **Data-plane policy enforcement** (ADR 0010): the relay maps client tokens
   to authenticated subjects (`client_subject` and `client_identities`), pushes
-  digest-checked policy snapshots to agents, and audits one
-  `policy.decision` event per connection. The active agent resolves the
-  target, evaluates every candidate address, dials the allowed resolved IP and
-  returns `policy_denied` for blocked traffic. SOCKS5 replies `0x02` and the
-  HTTP proxy replies `403`. An enforcing relay rejects outdated agents and
-  clients that do not advertise `policy-v1`.
+  digest-checked policy snapshots to agents, and audits one `policy.decision`
+  event per evaluated connection open. The active agent resolves the target,
+  evaluates every candidate address, dials the allowed resolved IP and returns
+  `policy_denied` for blocked traffic. SOCKS5 replies `0x02` and the HTTP
+  proxy replies `403`. An enforcing relay rejects outdated agents and clients
+  that do not advertise `policy-v1`.
 - **Optional admin plane** (`internal/admin`): OIDC login (authorization code
   + PKCE, RS256 ID token verification), RBAC roles (viewer, auditor,
   operator, admin, owner), server-side sessions, CSRF and Origin checks, a
@@ -155,7 +155,8 @@ Full threat register and failure modes:
 
 ## Quick start
 
-Requirements: Go `1.26.12` or later (see `go.mod`), or Docker.
+Requirements: Go `1.26.12` or later (see `go.mod`). The `docker/Dockerfile`
+builds a test and demo image; there is no published production image.
 
 ```sh
 git clone https://github.com/hassan200503/viaduct.git
@@ -181,8 +182,12 @@ Open `http://127.0.0.1:8787` for the client dashboard and use SOCKS5
 `.gitignore`.
 
 For production, put the root key offline and use an intermediate CA on the
-relay. The full procedure, systemd units, key rotation, backup and
-troubleshooting are in the [RUNBOOK](RUNBOOK.md).
+relay. A minimal egress policy is deny-by-default: create `policy.json` with
+an explicit allow rule before enabling enforcement, or all data-plane opens
+are denied. Add `policy` and client identity entries to `relay.json`; the
+relay and agents must both support `policy-v1`. The full procedure, systemd
+units, policy rollout, key rotation, backup and troubleshooting are in the
+[RUNBOOK](RUNBOOK.md).
 
 ### Enrolling nodes with one link
 
@@ -271,6 +276,12 @@ go test ./internal/client -run '^$' -fuzz '^FuzzSocksRequest$' -fuzztime 10s
   writes a CSV and summary.
 - **Security CI:** govulncheck, CodeQL, Dependabot, cross-compilation of four
   targets, and Docker end-to-end runs.
+
+Local verification on 2026-12-24 (at commit `fad33c5`): `gofmt`, `go vet`,
+`go build`, full `go test -race -count=1 ./...`, `govulncheck` and
+cross-compilation for linux/amd64, linux/arm64, android/arm64 and
+windows/amd64 passed. Docker end-to-end tests are part of CI and were not
+rerun during this local check.
 
 What is proven and what is not is listed in [`STATUS.md`](STATUS.md).
 

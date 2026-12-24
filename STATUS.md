@@ -27,8 +27,8 @@ audited or certified. This page lists what exists and what is still missing.
   Denied connections and tunnels while relay status says enforcement is on
   never fall back to a direct connection. Outdated agents and clients are
   rejected by an enforcing relay. The relay writes one `policy.decision`
-  audit record per connection with the authenticated actor. Relay and client
-  dashboards show policy status.
+  audit record per evaluated connection open with the authenticated actor.
+  Relay and client dashboards show policy status.
 - Append-only hash-chained JSONL audit log with offline verification
   (`viaduct audit verify`) and legacy-prefix support (ADR 0008).
 - Optional admin plane (ADR 0009): OIDC authorization code + PKCE login,
