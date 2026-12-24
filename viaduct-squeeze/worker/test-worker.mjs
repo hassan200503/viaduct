@@ -10,7 +10,7 @@ function check(name, cond, detail = '') {
 
 // parseTarget
 check('parses encoded target',
-  parseTarget('https://w.workers.dev/?u=' + encodeURIComponent('https://tmu.ac.ke/library'))?.href === 'https://tmu.ac.ke/library');
+  parseTarget('https://w.workers.dev/?u=' + encodeURIComponent('https://example.edu/library'))?.href === 'https://example.edu/library');
 check('rejects missing u', parseTarget('https://w.workers.dev/') === null);
 check('rejects garbage u', parseTarget('https://w.workers.dev/?u=%00zz') === null);
 check('rejects javascript scheme', parseTarget('https://w.workers.dev/?u=javascript:alert(1)') === null);
@@ -23,13 +23,13 @@ check('json not squeezable', squeezable('application/json') === false);
 check('missing type not squeezable', squeezable(null) === false);
 
 // injectBase
-const target = new URL('https://tmu.ac.ke/library/index.html');
+const target = new URL('https://example.edu/library/index.html');
 const doc = '<html><head><title>T</title></head><body><p>x</p></body></html>';
 const withBase = injectBase(doc, target);
-check('base injected after <head>', withBase.startsWith('<html><head><base href="https://tmu.ac.ke/library/">'));
+check('base injected after <head>', withBase.startsWith('<html><head><base href="https://example.edu/library/">'));
 check('document otherwise intact', withBase.endsWith('<title>T</title></head><body><p>x</p></body></html>'));
 check('existing base respected', injectBase('<html><head><base href="/x"></head></html>', target).includes('<base href="/x">'));
-check('headless fragment prepended', injectBase('<p>frag</p>', target).startsWith('<base href="https://tmu.ac.ke/library/">'));
+check('headless fragment prepended', injectBase('<p>frag</p>', target).startsWith('<base href="https://example.edu/library/">'));
 
 console.log(failures === 0 ? '\nALL WORKER HELPER CHECKS PASS' : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

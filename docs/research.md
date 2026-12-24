@@ -45,8 +45,8 @@ a permanently free, capable ARM VM. The relay is a small, always-on TCP
 forwarder, so 1 OCPU / 6 GB (or 2/12) is ample. Known risks: capacity
 shortages at provisioning time, the 7-day idle-reclaim policy, and a 2026
 allowance cut — the runbook keeps resource usage visible and small.
-Estimated Johannesburg latency from Nairobi is ~40–90 ms; the owner measures
-the real value in `RUNBOOK.md` rather than trusting this estimate.
+Latency from East Africa to Johannesburg is roughly 40–90 ms; measure the
+real value for the chosen region before trusting this estimate.
 
 ## 3. Transport security
 

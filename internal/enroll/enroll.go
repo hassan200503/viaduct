@@ -29,9 +29,9 @@ import (
 const DefaultCertValidity = 30 * 24 * time.Hour
 
 // RetryWindow is how long a used token keeps returning the SAME node config.
-// It makes the one-click install resilient: if the friend's phone loses
-// connectivity mid-install, re-tapping the link within the window re-issues
-// the identical credentials instead of failing. Var so tests can shrink it.
+// It makes the one-click install resilient: if the device loses connectivity
+// mid-install, re-opening the link within the window re-issues the identical
+// credentials instead of failing. Var so tests can shrink it.
 var RetryWindow = 10 * time.Minute
 
 // ErrUnknownToken is returned for tokens that do not exist (or were revoked).
@@ -113,8 +113,8 @@ type NodeConfig struct {
 	PingURL string `json:"ping_url,omitempty"`
 	// RelayCandidates are alternate relay addresses the agent tries when the
 	// primary (zrok access) leg fails. The relay fills these with its private
-	// LAN addresses at enrollment time, so a phone node on the same Wi-Fi can
-	// keep the home PC online even when the public path is down.
+	// LAN addresses at enrollment time, so a node on the same network can
+	// keep the client online even when the public path is down.
 	RelayCandidates []string `json:"relay_candidates,omitempty"`
 	CA              string   `json:"ca"`
 	Cert            string   `json:"cert"`

@@ -214,9 +214,9 @@ func Run(opts Options) error {
 	}
 
 	fmt.Printf("Viaduct setup written to %s\n\n", out)
-	fmt.Println("Relay (VPS): copy relay.json, ca.pem, relay.pem, relay-key.pem")
-	fmt.Println("Agent (Pi):  copy agent.json, ca.pem, agent.pem, agent-key.pem")
-	fmt.Println("Client:      copy client.json, ca.pem, client.pem, client-key.pem")
+	fmt.Println("Relay:  copy relay.json, ca.pem, relay.pem, relay-key.pem")
+	fmt.Println("Agent:  copy agent.json, ca.pem, agent.pem, agent-key.pem")
+	fmt.Println("Client: copy client.json, ca.pem, client.pem, client-key.pem")
 	fmt.Println()
 	fmt.Printf("Agent/Client connect to %s (TLS name %s)\n", opts.RelayAddr, strings.Join(append(dnsNames, ipStrings(ipList)...), ", "))
 	fmt.Printf("Dashboard:   http://%s after starting the client\n", opts.DashboardListen)
@@ -285,9 +285,9 @@ end-to-end key. Never commit it to git and never place it in a public bucket.
 Private key files are written with mode 0600 on Unix.
 
 DISTRIBUTION (copy only the listed files to each machine):
-  Relay (VPS):  relay.json  ca.pem  relay.pem  relay-key.pem
-  Agent (Pi):   agent.json  ca.pem  agent.pem  agent-key.pem
-  Client:       client.json ca.pem  client.pem client-key.pem
+  Relay:  relay.json  ca.pem  relay.pem  relay-key.pem
+  Agent:  agent.json  ca.pem  agent.pem  agent-key.pem
+  Client: client.json ca.pem  client.pem client-key.pem
 
 The relay MUST NOT receive the agent/client configuration files or the E2E key.
 The relay config intentionally contains no e2e_key.

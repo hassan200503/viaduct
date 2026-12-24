@@ -189,6 +189,19 @@ relay and agents must both support `policy-v1`. The full procedure, systemd
 units, policy rollout, key rotation, backup and troubleshooting are in the
 [RUNBOOK](RUNBOOK.md).
 
+### Dashboards
+
+The client dashboard shows the live path, throughput, paired egress node and
+recent events. Captured from a local loopback relay/agent/client topology with
+host-identifying fields masked:
+
+<img src="docs/screenshots/client-dashboard.png" alt="Client dashboard showing relay authenticated, egress agent paired, throughput chart, SOCKS5 endpoint and recent events" width="760">
+
+The relay dashboard adds node inventory and link health (it requires its
+bearer token):
+
+<img src="docs/screenshots/relay-dashboard.png" alt="Relay dashboard showing relay online, active egress node and client connected, throughput chart and node inventory" width="760">
+
 ### Enrolling nodes with one link
 
 On the machine that holds the relay state:
@@ -277,11 +290,13 @@ go test ./internal/client -run '^$' -fuzz '^FuzzSocksRequest$' -fuzztime 10s
 - **Security CI:** govulncheck, CodeQL, Dependabot, cross-compilation of four
   targets, and Docker end-to-end runs.
 
-Local verification on 2026-12-24 (at commit `fad33c5`): `gofmt`, `go vet`,
-`go build`, full `go test -race -count=1 ./...`, `govulncheck` and
-cross-compilation for linux/amd64, linux/arm64, android/arm64 and
-windows/amd64 passed. Docker end-to-end tests are part of CI and were not
-rerun during this local check.
+Local verification on 2026-12-24: `gofmt`, `go vet`, `go build` and full
+`go test ./... -count=1` passed on the current tree. GitHub Actions runs the
+race tests, `govulncheck`, cross-compilation for linux/amd64, linux/arm64,
+android/arm64 and windows/amd64, and the Docker clean and impaired end-to-end
+topologies; the latest `main` run passed. The 24-parallel-transfer check
+allows transient retries under 1% impaired-network loss but still fails if the
+path is unhealthy.
 
 What is proven and what is not is listed in [`STATUS.md`](STATUS.md).
 

@@ -24,7 +24,7 @@ Two runtimes, one engine:
 | WASM ABI executed (real bytes, Node) | `node tests\wasm-abi.mjs` | 14/14 PASS |
 | Worker helper units (Node) | `node worker\test-worker.mjs` | 13/13 PASS |
 | Full worker HTTP round-trip | `wrangler dev` (workerd, localhost) | PASS |
-| Real page, upstream live | tmu.ac.ke through the worker | 97,447→85,421 B, 12% saved, 0 scripts, 1.8 s |
+| Real page, upstream live | example.edu page through the worker | 97,447→85,421 B, 12% saved, 0 scripts, 1.8 s |
 | Blocklist through the worker | pagead2.googlesyndication.com | HTTP 403 |
 
 The ABI test in `tests/wasm-abi.mjs` executes the exact `.wasm` bytes a

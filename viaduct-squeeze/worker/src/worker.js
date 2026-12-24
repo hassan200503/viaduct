@@ -6,7 +6,7 @@
 // returns the lighter document. Everything fails open: any error returns the
 // raw upstream body.
 //
-// Usage:  GET|POST  /?u=https%3A%2F%2Ftmu.ac.ke%2Flibrary
+// Usage:  GET|POST  /?u=https%3A%2F%2Fexample.edu%2Flibrary
 // Deploy: see README.md (cargo build wasm -> copy -> npx wrangler deploy)
 
 import squeezeWasm from '../wasm/viaduct_squeeze.wasm';
@@ -66,7 +66,7 @@ export default {
     const target = parseTarget(request.url);
     if (!target) {
       return new Response(
-        'viaduct-squeeze proxy\n\nGET /?u=https%3A%2F%2Ftmu.ac.ke%2Flibrary\n',
+        'viaduct-squeeze proxy\n\nGET /?u=https%3A%2F%2Fexample.edu%2Flibrary\n',
         { status: 400, headers: { 'content-type': 'text/plain; charset=utf-8' } },
       );
     }

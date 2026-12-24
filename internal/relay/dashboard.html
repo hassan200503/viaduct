@@ -478,7 +478,7 @@
       </div>
       <div class="eyebrow">Private span observability</div>
       <h1 id="loginTitle">VIADUCT <span>RELAY</span></h1>
-      <p>Always-on telemetry for the relay, the phone egress node and the PC client. This page works even when the PC client is stopped.</p>
+      <p>Always-on telemetry for the relay, the active egress node and the client. This page works even when the client is stopped.</p>
       <form id="loginForm" novalidate>
         <label class="field-label" for="tokenInput">Dashboard password</label>
         <div class="field-wrap">
@@ -529,7 +529,7 @@
       <span id="errorText"></span>
     </div>
 
-    <!-- Relay, phone and client status -->
+    <!-- Relay, egress node and client status -->
     <section class="grid status-grid" aria-label="Link status">
       <article class="card status-card" id="relayCard">
         <div class="label"><span>Relay</span><span class="tag" id="relayTag">mTLS</span></div>
@@ -538,16 +538,16 @@
         <div class="card-foot"><span>Relay uptime</span><span class="mono" id="relayUptime">—</span></div>
       </article>
       <article class="card status-card" id="agentCard">
-        <div class="label"><span>Phone egress node</span><span class="tag" id="agentTag">NODE</span></div>
+        <div class="label"><span>Active egress node</span><span class="tag" id="agentTag">NODE</span></div>
         <div class="state-row">
           <span class="dot" id="agentDot"></span><span id="agentState">waiting</span>
           <span class="mini-wrap"><span class="bars mini" id="agentMiniBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
         </div>
-        <div class="meta" id="agentMeta">No phone telemetry yet.</div>
+        <div class="meta" id="agentMeta">No egress-node telemetry yet.</div>
         <div class="card-foot"><span id="agentChannels">0 channels</span><span class="mono" id="agentSeen">—</span></div>
       </article>
       <article class="card status-card" id="clientCard">
-        <div class="label"><span>PC client</span><span class="tag" id="clientTag">HOME</span></div>
+        <div class="label"><span>Client</span><span class="tag" id="clientTag">LOCAL</span></div>
         <div class="state-row">
           <span class="dot" id="clientDot"></span><span id="clientState">waiting</span>
           <span class="mini-wrap"><span class="bars mini" id="clientMiniBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
@@ -572,18 +572,18 @@
             <div class="card-title">Live throughput <span>last 90 seconds</span></div>
           </div>
           <div class="legend" aria-label="Chart legend">
-            <span><i class="swatch down"></i>Phone &rarr; PC <b id="downRate">0 B/s</b></span>
-            <span><i class="swatch up"></i>PC &rarr; phone <b id="upRate">0 B/s</b></span>
+            <span><i class="swatch down"></i>Egress &rarr; client <b id="downRate">0 B/s</b></span>
+            <span><i class="swatch up"></i>Client &rarr; egress <b id="upRate">0 B/s</b></span>
           </div>
         </div>
         <div class="rate-readout">
           <div class="rate-item down">
-            <span class="rate-k">Phone to PC now</span>
+            <span class="rate-k">Egress to client now</span>
             <span class="rate-v" id="rateDown">0 B/s</span>
           </div>
           <div class="rate-divider" aria-hidden="true"></div>
           <div class="rate-item up">
-            <span class="rate-k">PC to phone now</span>
+            <span class="rate-k">Client to egress now</span>
             <span class="rate-v" id="rateUp">0 B/s</span>
           </div>
           <div class="chart-meta">
@@ -646,14 +646,14 @@
         </div>
         <div class="signal-list">
           <div class="signal-row" id="sigPhoneRow">
-            <div class="signal-top"><span class="sig-name">Phone link</span><span class="sig-value" id="sigPhoneValue">—</span></div>
+            <div class="signal-top"><span class="sig-name">Egress link</span><span class="sig-value" id="sigPhoneValue">—</span></div>
             <div class="signal-mid"><span class="bars" id="sigPhoneBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="sig-grade" id="sigPhoneGrade">waiting</span></div>
-            <div class="sig-detail" id="sigPhoneDetail">Waiting for phone telemetry.</div>
+            <div class="sig-detail" id="sigPhoneDetail">Waiting for egress-node telemetry.</div>
           </div>
           <div class="signal-row" id="sigClientRow">
-            <div class="signal-top"><span class="sig-name">PC link</span><span class="sig-value" id="sigClientValue">—</span></div>
+            <div class="signal-top"><span class="sig-name">Client link</span><span class="sig-value" id="sigClientValue">—</span></div>
             <div class="signal-mid"><span class="bars" id="sigClientBars" data-on="0" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="sig-grade" id="sigClientGrade">waiting</span></div>
-            <div class="sig-detail" id="sigClientDetail">Waiting for the PC client state.</div>
+            <div class="sig-detail" id="sigClientDetail">Waiting for the client state.</div>
           </div>
           <div class="signal-row" id="sigRelayRow">
             <div class="signal-top"><span class="sig-name">This browser to relay</span><span class="sig-value" id="sigRelayValue">—</span></div>
@@ -668,12 +668,12 @@
     <!-- Totals -->
     <section class="grid metric-grid" aria-label="Relay totals">
       <article class="card metric-card accent-down">
-        <div class="label">Phone to PC total</div>
+        <div class="label">Egress to client total</div>
         <div class="metric-value" id="totalDown">0 B</div>
         <div class="metric-foot">Forwarded frame bytes since relay start</div>
       </article>
       <article class="card metric-card accent-up">
-        <div class="label">PC to phone total</div>
+        <div class="label">Client to egress total</div>
         <div class="metric-value" id="totalUp">0 B</div>
         <div class="metric-foot">Forwarded frame bytes since relay start</div>
       </article>
@@ -683,9 +683,9 @@
         <div class="metric-foot" id="channelsFoot">No open streams</div>
       </article>
       <article class="card metric-card">
-        <div class="label">Phone agent uptime</div>
+        <div class="label">Egress agent uptime</div>
         <div class="metric-value" id="agentUptime">—</div>
-        <div class="metric-foot" id="agentUptimeFoot">Phone node is offline</div>
+        <div class="metric-foot" id="agentUptimeFoot">Egress node is offline</div>
       </article>
     </section>
 
@@ -695,7 +695,7 @@
         <div class="card-head">
           <div>
             <div class="label">Egress nodes</div>
-            <div class="card-title">Node inventory <span>enrolled devices and the active phone agent</span></div>
+            <div class="card-title">Node inventory <span>enrolled devices and the active egress agent</span></div>
           </div>
           <span class="chip" id="nodeSummary">checking</span>
         </div>
@@ -710,7 +710,7 @@
       <article class="card telemetry-card">
         <div class="card-head">
           <div>
-            <div class="label">Phone telemetry</div>
+            <div class="label">Egress telemetry</div>
             <div class="card-title">Agent health and counters</div>
           </div>
           <span class="chip" id="telStateChip">OFFLINE</span>
@@ -752,7 +752,7 @@
           <div class="kv-row"><span>Sampling</span><span id="rdSampling">1 s · 90 s window</span></div>
           <div class="kv-row"><span>Access</span><span>Read-only · bearer token</span></div>
         </div>
-        <div class="detail-note">The relay forwards encrypted frames and never sees the inner payload. Throughput is measured from the frames it forwards. Counters reset when the relay restarts. The PC client does not need to run for this page to stay online.</div>
+        <div class="detail-note">The relay forwards encrypted frames and never sees the inner payload. Throughput is measured from the frames it forwards. Counters reset when the relay restarts. The client does not need to run for this page to stay online.</div>
       </article>
     </section>
 
@@ -760,7 +760,7 @@
       <div class="foot-left">
         <span>Read-only view</span><span class="sep">·</span>
         <span>Status refreshes every 2 seconds</span><span class="sep">·</span>
-        <span>Phone, relay and PC link health in one place</span>
+        <span>Egress, relay and client link health in one place</span>
       </div>
       <div class="build">VIADUCT <span id="version">—</span></div>
     </footer>
@@ -878,7 +878,7 @@
   /* ---------- link quality, derived only from observed relay data ---------- */
   function phoneSignal(relay) {
     if (!relay.agent_connected) {
-      return { score: 0, grade: "Offline", state: "bad", detail: "Phone agent is not connected to the relay." };
+      return { score: 0, grade: "Offline", state: "bad", detail: "Egress agent is not connected to the relay." };
     }
     var a = relay.agent || {};
     var stamp = a.at || relay.agent_since;
@@ -907,16 +907,16 @@
 
   function clientSignal(relay) {
     if (!relay.client_connected) {
-      return { score: 0, grade: "Not running", state: "bad", detail: "PC client is not connected. This page stays online on the relay." };
+      return { score: 0, grade: "Not running", state: "bad", detail: "Client is not connected. This page stays online on the relay." };
     }
     var a = relay.agent || {};
     var score = 50, grade = "Waiting", state = "warn";
-    var detail = "Relay link open · waiting for the phone node.";
+    var detail = "Relay link open · waiting for an egress node.";
     if (relay.paired) {
       score = 78; grade = "Paired"; state = "ok";
-      detail = "Paired with the phone node · session negotiating.";
-      if (a.session_active) { score = 100; grade = "Session active"; detail = "Paired with the phone node · end-to-end session active."; }
-      if (a.egress_ok === false) { score = Math.min(score, 45); grade = "Degraded"; state = "warn"; detail = "Paired, but the phone internet probe is failing."; }
+      detail = "Paired with the egress node · session negotiating.";
+      if (a.session_active) { score = 100; grade = "Session active"; detail = "Paired with the egress node · end-to-end session active."; }
+      if (a.egress_ok === false) { score = Math.min(score, 45); grade = "Degraded"; state = "warn"; detail = "Paired, but the egress internet probe is failing."; }
     }
     return { score: score, grade: grade, state: state, detail: detail };
   }
@@ -1096,7 +1096,7 @@
     }
     setText("chartState", "live · " + n + " samples · " + (traffic.window_seconds || 90) + " s window");
     var svg = $("trafficChart");
-    if (svg) svg.setAttribute("aria-label", "Live traffic through the relay. Phone to PC " + formatRate(traffic.down_bps) + ", PC to phone " + formatRate(traffic.up_bps) + ".");
+    if (svg) svg.setAttribute("aria-label", "Live traffic through the relay. Egress to client " + formatRate(traffic.down_bps) + ", client to egress " + formatRate(traffic.up_bps) + ".");
     hideHover();
   }
   function updateHover(index) {
@@ -1112,8 +1112,8 @@
 
     var wrap = $("chartWrap"), tip = $("chartTip"), rect = wrap.getBoundingClientRect();
     tip.innerHTML = '<div class="tip-time">' + esc(formatTime(p.at)) + '</div>' +
-      '<div class="tip-row"><span><i class="tip-dot down"></i>Phone to PC</span><b>' + esc(formatRate(p.down)) + '</b></div>' +
-      '<div class="tip-row"><span><i class="tip-dot up"></i>PC to phone</span><b>' + esc(formatRate(p.up)) + '</b></div>';
+      '<div class="tip-row"><span><i class="tip-dot down"></i>Egress to client</span><b>' + esc(formatRate(p.down)) + '</b></div>' +
+      '<div class="tip-row"><span><i class="tip-dot up"></i>Client to egress</span><b>' + esc(formatRate(p.up)) + '</b></div>';
     tip.classList.add("show");
     var px = (x / chartW) * rect.width;
     var tw = tip.offsetWidth || 180;
@@ -1158,13 +1158,13 @@
     if (agentOnline) {
       var egress = typeof a.egress_ok === "boolean" ? a.egress_ok : null;
       setText("agentState", egress === false ? "no internet" : "connected");
-      setText("agentMeta", egress === false ? "Phone agent is connected, but its internet probe fails." : (egress === true ? "Phone agent is connected. Internet probe passes." : "Phone agent is connected. Egress probe not reported."));
+      setText("agentMeta", egress === false ? "Egress agent is connected, but its internet probe fails." : (egress === true ? "Egress agent is connected. Internet probe passes." : "Egress agent is connected. Egress probe not reported."));
       setText("agentTag", a.version ? "v" + a.version : "NODE");
       setText("agentChannels", num(a.active_channels) + " channel" + (num(a.active_channels) === 1 ? "" : "s"));
       setText("agentSeen", a.at ? ago(a.at) : "no telemetry");
     } else {
       setText("agentState", "offline");
-      setText("agentMeta", "Phone agent is not connected to the relay.");
+      setText("agentMeta", "Egress agent is not connected to the relay.");
       setText("agentTag", "NODE");
       setText("agentChannels", "0 channels");
       setText("agentSeen", "—");
@@ -1175,8 +1175,8 @@
     dotState($("clientDot"), clientOnline && relay.paired ? "ok" : "warn");
     setBars("clientMiniBars", cs.score, cs.state);
     setText("clientState", clientOnline ? "connected" : "not running");
-    setText("clientMeta", clientOnline ? (relay.paired ? "Paired with the phone node." : "Relay link open. Waiting for a phone node.") : "Dashboard stays online while the PC client is stopped.");
-    setText("clientTag", "HOME");
+    setText("clientMeta", clientOnline ? (relay.paired ? "Paired with the egress node." : "Relay link open. Waiting for an egress node.") : "Dashboard stays online while the client is stopped.");
+    setText("clientTag", "LOCAL");
     setText("clientPaired", clientOnline ? (relay.paired ? "paired" : "unpaired") : "offline");
     setText("clientSeen", relay.client_since ? "since " + ago(relay.client_since) : "—");
 
@@ -1252,7 +1252,7 @@
     setText("nodeSummary", nodes.length ? nodes.length + (nodes.length === 1 ? " node" : " nodes") + " · " + online + " online" : "none online");
     var wrap = $("nodesWrap");
     if (!nodes.length) {
-      wrap.innerHTML = '<div class="empty-state"><h3>No egress nodes online</h3><p>The phone agent is not connected to the relay. The relay and this dashboard stay online.</p></div>';
+      wrap.innerHTML = '<div class="empty-state"><h3>No egress nodes online</h3><p>The egress agent is not connected to the relay. The relay and this dashboard stay online.</p></div>';
       return;
     }
     var rows = nodes.map(function (n) {
@@ -1368,7 +1368,7 @@
     setText("activeChannels", String(channels));
     setText("channelsFoot", channels > 0 ? "Multiplexed TCP streams" : "No open streams");
     setText("agentUptime", online ? formatDuration(a.uptime_seconds) : "—");
-    setText("agentUptimeFoot", online ? "Phone agent process" : "Phone node is offline");
+    setText("agentUptimeFoot", online ? "Egress agent process" : "Egress node is offline");
   }
 
   function render(data) {

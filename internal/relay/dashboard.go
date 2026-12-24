@@ -18,7 +18,7 @@ var relayDashboardHTML []byte
 
 // dashboardStatus keeps every field of the relay status and adds measured
 // throughput history that only the authenticated dashboard needs. The status
-// frame sent to the PC client stays unchanged.
+// frame sent to the client stays unchanged.
 type dashboardStatus struct {
 	status.RelayStatus
 	Traffic TrafficView `json:"traffic"`
@@ -26,7 +26,7 @@ type dashboardStatus struct {
 
 // dashboardHandler serves the always-on, read-only relay dashboard. The page
 // itself exposes no data; /api/status requires the configured bearer token.
-// The PC client does not need to be running for this listener to work.
+// The client does not need to be running for this listener to work.
 func (s *Server) dashboardHandler() http.Handler {
 	token := []byte(s.cfg.DashboardToken)
 	mux := http.NewServeMux()

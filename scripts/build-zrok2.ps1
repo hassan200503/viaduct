@@ -21,7 +21,7 @@
 # Target formats matter on Android: the phone build MUST be GOOS=android
 # (PIE, e_type 3). A GOOS=linux static ET_EXEC is refused outright by
 # Android's exec rule ("unexpected e_type: 2") - this exact failure shipped
-# once and darkened every phone node. The output name keeps the -linux- form
+# once and darkened every Android node. The output name keeps the -linux- form
 # so installers, manifests and self-update paths stay unchanged.
 #
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-zrok2.ps1

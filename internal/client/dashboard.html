@@ -360,7 +360,7 @@
       </div>
       <div>
         <h1>VIADUCT</h1>
-        <p>A private span across the campus network</p>
+        <p>Private, policy-controlled access and egress</p>
       </div>
     </div>
     <div class="live" aria-live="polite"><span class="dot" id="liveDot"></span><span id="liveText">connecting</span></div>
@@ -376,7 +376,7 @@
       <div class="sub"><span id="relayAddr">—</span><span id="relayVersion"></span></div>
     </article>
     <article class="card status-card" id="agentCard">
-      <div class="label"><span>Campus agent</span><span id="agentTag">PI</span></div>
+      <div class="label"><span>Egress agent</span><span id="agentTag">NODE</span></div>
       <div class="state"><span class="dot" id="agentDot"></span><span id="agentState">waiting for relay</span></div>
       <div class="meta" id="agentMeta">No telemetry yet</div>
       <div class="sub"><span id="agentChannels">0 channels</span><span id="agentSeen"></span></div>
@@ -433,7 +433,7 @@
         <code id="socksAddr">127.0.0.1:1080</code>
         <button class="copy" id="copyBtn" type="button">Copy</button>
       </div>
-      <p class="socks-note">Point browser or apps at this proxy. <strong>TCP CONNECT only</strong>; UDP associate and bind are rejected. Hostnames resolve on the campus side.</p>
+      <p class="socks-note">Point browser or apps at this proxy. <strong>TCP and UDP</strong> are supported; bind commands are rejected. Hostnames resolve at the egress node.</p>
       <div class="kv">
         <div class="kv-row"><span>Dashboard</span><span id="dashAddr">127.0.0.1:8787</span></div>
         <div class="kv-row"><span>HTTP proxy</span><span id="httpProxyAddr">disabled</span></div>
@@ -454,12 +454,12 @@
     <article class="card metric">
       <div class="label"><span>Downloaded</span></div>
       <div class="value" id="totalDown">0 B</div>
-      <div class="foot">target to home</div>
+      <div class="foot">egress to client</div>
     </article>
     <article class="card metric">
       <div class="label"><span>Uploaded</span></div>
       <div class="value" id="totalUp">0 B</div>
-      <div class="foot">home to target</div>
+      <div class="foot">client to egress</div>
     </article>
     <article class="card metric">
       <div class="label"><span>Active channels</span></div>
@@ -515,7 +515,7 @@
   </section>
 
   <footer>
-    <p>Personal use only. Confirm that always-on relaying is permitted with Tom Mboya University ICT (<code>ict@tmu.ac.ke</code>) before deploying the agent. This dashboard binds to loopback by default and has no remote authentication.</p>
+    <p>Use only on networks and devices you are authorized to use. This dashboard binds to loopback by default and has no remote authentication.</p>
     <div class="build">viaduct <span id="version">—</span></div>
   </footer>
 </main>
@@ -602,7 +602,7 @@
     $("agentCard").className = "card status-card" + (state === "ok" ? "" : " " + state);
     if (agentOnline && paired) {
       setText("agentState", "paired");
-      setText("agentMeta", "outbound connection established from campus");
+      setText("agentMeta", "outbound connection established from the egress node");
     } else if (agentOnline) {
       setText("agentState", "connected");
       setText("agentMeta", "waiting for the client pairing");
@@ -629,7 +629,7 @@
     } else {
       setText("agentChannels", "0 channels");
       setText("agentSeen", "");
-      setText("agentTag", "PI");
+      setText("agentTag", "NODE");
       setText("agentVersion", "—");
       setText("agentIn", "—");
       setText("agentOut", "—");
@@ -722,8 +722,8 @@
     else if (pol.synced) setText("policyState", "enforced (" + (pol.rules || 0) + (pol.rules === 1 ? " rule)" : " rules)"));
     else setText("policyState", "enforced (awaiting agent sync)");
     var path = d.active_path || "idle";
-    if (path === "pc_direct") path = "PC direct" + (d.path_reason ? " (" + d.path_reason + ")" : "");
-    else if (path === "tunnel") path = "phone tunnel";
+    if (path === "pc_direct") path = "Direct fallback" + (d.path_reason ? " (" + d.path_reason + ")" : "");
+    else if (path === "tunnel") path = "Egress tunnel";
     setText("activePath", path);
     setText("directFallbacks", String(d.direct_fallbacks || 0) + (d.direct_active ? " (" + d.direct_active + " active)" : ""));
   }

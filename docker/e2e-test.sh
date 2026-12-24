@@ -45,7 +45,10 @@ rm -f "$tmp"
 if [ "$sum_in" = "$sum_out" ]; then pass "upload echo byte-exact"; else fail "upload echo mismatch"; fi
 
 echo "== 24 concurrent channels =="
-seq 1 24 | xargs -P 24 -I{} sh -c 'curl -fsS --max-time 120 --socks5-hostname '"${SOCKS#socks5h://}"' "'"$ORIGIN"'/bytes?n=262144" -o /dev/null' \
+# 24 simultaneous opens on a 1%-loss netem link can lose an individual
+# connection to a transient reset; retry those, but a broken path still fails
+# the whole batch.
+seq 1 24 | xargs -P 24 -I{} sh -c 'curl -fsS --max-time 120 --retry 2 --retry-delay 1 --retry-all-errors --socks5-hostname '"${SOCKS#socks5h://}"' "'"$ORIGIN"'/bytes?n=262144" -o /dev/null' \
     && pass "24 parallel transfers" || fail "parallel transfers failed"
 
 echo "== relay health/status =="

@@ -207,7 +207,7 @@ mod tests {
     fn blocked_hosts() {
         assert!(is_blocked("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"));
         assert!(is_blocked("https://www.google-analytics.com/analytics.js"));
-        assert!(!is_blocked("https://tmu.ac.ke/library"));
+        assert!(!is_blocked("https://example.edu/library"));
         assert!(!is_blocked("https://example.com/page?not_an_ad=1"));
     }
 }

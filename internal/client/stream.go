@@ -13,8 +13,8 @@ import (
 
 const (
 	// directDialTimeout bounds the fallback dial. The direct path exists to
-	// keep the PC online when the node path cannot open a stream, not to wait
-	// as long as the tunnel would.
+	// keep the client online when the node path cannot open a stream, not to
+	// wait as long as the tunnel would.
 	directDialTimeout = 10 * time.Second
 )
 
@@ -40,8 +40,8 @@ var (
 )
 
 var (
-	errNodeUnavailable      = errors.New("phone node is not connected")
-	errNodeNoInternet       = errors.New("phone node has no internet")
+	errNodeUnavailable      = errors.New("egress node is not connected")
+	errNodeNoInternet       = errors.New("egress node has no internet")
 	errTunnelCooldown       = errors.New("tunnel failed recently")
 	errEgressPolicyEnforced = errors.New("egress policy is enforced; direct fallback is disabled")
 )
@@ -59,8 +59,8 @@ type proxyStream struct {
 // openStream applies the client connect policy. Tunnel-first is the default:
 // it waits briefly for a reconnecting tunnel and only then falls back. A
 // tunnel open that fails (agent offline, target unreachable through the node)
-// also falls back, so a node-side outage cannot take the PC offline while its
-// own internet still works.
+// also falls back, so a node-side outage cannot take the client offline while
+// its own internet still works.
 func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream, error) {
 	var lastErr error = errNotReady
 	if c.cfg.TunnelEnabled() && c.shouldTryTunnel() {
@@ -141,9 +141,9 @@ func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream
 	return &proxyStream{direct: remote, c: c}, nil
 }
 
-// shouldTryTunnel applies the fast-path rules that keep the PC online when
-// the phone node is gone or has no internet. Strict mode (direct disabled)
-// never skips the tunnel.
+// shouldTryTunnel applies the fast-path rules that keep the client online
+// when the egress node is gone or has no internet. Strict mode (direct
+// disabled) never skips the tunnel.
 func (c *Client) shouldTryTunnel() bool {
 	if c.policyEnforcedNow() {
 		// No direct path is available while policy is enforced, so the
@@ -170,7 +170,7 @@ func (c *Client) tunnelCooldownActive() bool {
 }
 
 // relaySaysNoTunnel uses the relay's fresh status to skip the reconnect wait
-// when the active phone node is disconnected or not paired.
+// when the active egress node is disconnected or not paired.
 func (c *Client) relaySaysNoTunnel() bool {
 	st, at := c.relaySnapshotAt()
 	if st == nil || at.IsZero() || time.Since(at) > relayStatusFreshWindow {
@@ -179,9 +179,9 @@ func (c *Client) relaySaysNoTunnel() bool {
 	return !st.AgentConnected || !st.Paired
 }
 
-// activeNodeEgressDown reports a fresh relay status where the active phone
-// node says its own internet probes fail. The phone can still hold the relay
-// TCP connection while mobile data is depleted; without this check every new
+// activeNodeEgressDown reports a fresh relay status where the active egress
+// node says its own internet probes fail. The node can still hold the relay
+// TCP connection while its uplink is down; without this check every new
 // connection would wait for a dial timeout before falling back.
 func (c *Client) activeNodeEgressDown() bool {
 	st, at := c.relaySnapshotAt()
@@ -200,7 +200,7 @@ func (c *Client) activeNodeEgressDown() bool {
 }
 
 // policyEnforcedNow reports whether the relay's fresh status says egress
-// policy is enforced. While true the client must not use the PC direct path,
+// policy is enforced. While true the client must not use the direct path,
 // because that would bypass the agent's policy decision. A missing or stale
 // snapshot (relay unreachable) keeps the online-first direct fallback.
 func (c *Client) policyEnforcedNow() bool {
@@ -228,9 +228,9 @@ func policyDenied(err error) (string, bool) {
 func fallbackReason(err error) string {
 	switch {
 	case errors.Is(err, errNodeNoInternet):
-		return "phone node has no internet"
+		return "egress node has no internet"
 	case errors.Is(err, errNodeUnavailable):
-		return "phone node is not connected"
+		return "egress node is not connected"
 	case errors.Is(err, errTunnelCooldown):
 		return "tunnel failed recently"
 	case errors.Is(err, errNotReady):
@@ -247,7 +247,7 @@ func fallbackReason(err error) string {
 }
 
 // setTrafficPath records and announces user-visible path transitions so a
-// silent privacy change (phone tunnel to PC direct) is always visible in the
+// silent privacy change (egress tunnel to direct) is always visible in the
 // dashboard and event log.
 func (c *Client) setTrafficPath(path, reason string) {
 	c.pathMu.Lock()
@@ -262,11 +262,11 @@ func (c *Client) setTrafficPath(path, reason string) {
 		return
 	}
 	if path == "tunnel" {
-		c.events.Add("info", "Traffic path: phone node tunnel")
+		c.events.Add("info", "Traffic path: egress node tunnel")
 		c.log.Info("traffic path", "path", path, "from", old)
 		return
 	}
-	c.events.Add("warn", "Phone node unavailable (%s); using PC direct internet", reason)
+	c.events.Add("warn", "Egress node unavailable (%s); using direct internet", reason)
 	c.log.Warn("traffic path", "path", path, "reason", reason, "from", old)
 }
 

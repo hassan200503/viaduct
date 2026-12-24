@@ -48,7 +48,7 @@ powershell -File ..\..\scripts\deploy-worker.ps1
 Client use from home on a metered link: prefix any URL with the worker:
 
 ```text
-https://viaduct-squeeze.<account>.workers.dev/?u=https%3A%2F%2Fstudent.tmu.ac.ke%2Fportal
+https://viaduct-squeeze.<account>.workers.dev/?u=https%3A%2F%2Fexample.edu%2Fportal
 ```
 
 ## Honest limits

@@ -46,12 +46,12 @@ function isBlockedViaAbi(url) {
 
 // --- 1. scripts and iframes stripped, text kept -----------------------------
 const page = '<html><head><script src="/x.js"></script></head>' +
-  '<body><p>Homa Bay campus</p>' +
+  '<body><p>Example campus</p>' +
   '<iframe src="https://ads.example"></iframe></body></html>';
 const squeezed = squeezeViaAbi(page);
 check('script element dropped', squeezed !== null && !squeezed.includes('alert') && !squeezed.includes('<script'));
 check('iframe element dropped', squeezed !== null && !squeezed.includes('<iframe'));
-check('body text preserved', squeezed !== null && squeezed.includes('Homa Bay campus'));
+check('body text preserved', squeezed !== null && squeezed.includes('Example campus'));
 const saved = page.length - (squeezed?.length ?? 0);
 console.log(`      input ${page.length} B -> squeezed ${squeezed?.length} B (saved ${saved} B, ${page.length ? Math.round(100 * saved / page.length) : 0}%)`);
 
@@ -63,8 +63,8 @@ check('stylesheet link kept', sq2?.includes('s.css') === true);
 check('preload link dropped', sq2 !== null && !sq2.includes('f.wasm'));
 
 // --- 3. UTF-8 multibyte survives the round trip ------------------------------
-const uni = '<p>Homa Bay — 2 km ✓ 中文</p>';
-check('UTF-8 multibyte survives', squeezeViaAbi(uni)?.includes('Homa Bay — 2 km ✓ 中文') === true);
+const uni = '<p>Example — 2 km ✓ 中文</p>';
+check('UTF-8 multibyte survives', squeezeViaAbi(uni)?.includes('Example — 2 km ✓ 中文') === true);
 
 // --- 4. invalid UTF-8 fails open with the (0,0) signal -----------------------
 {
@@ -78,7 +78,7 @@ check('UTF-8 multibyte survives', squeezeViaAbi(uni)?.includes('Homa Bay — 2 k
 // --- 5. blocklist through the ABI --------------------------------------------
 check('ads host blocked', isBlockedViaAbi('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js'));
 check('analytics host blocked', isBlockedViaAbi('https://www.google-analytics.com/analytics.js'));
-check('university site allowed', !isBlockedViaAbi('https://tmu.ac.ke/library'));
+check('university site allowed', !isBlockedViaAbi('https://example.edu/library'));
 check('query-param false positive avoided', !isBlockedViaAbi('https://example.com/page?not_an_ad=1'));
 
 // --- 6. empty input ----------------------------------------------------------

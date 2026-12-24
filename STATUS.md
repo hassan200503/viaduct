@@ -44,11 +44,14 @@ audited or certified. This page lists what exists and what is still missing.
 
 ## Verified
 
-- Full local test suite passes (`go test ./... -count=1`) and race tests pass
-  in CI.
-- `govulncheck ./...` reports no known vulnerabilities on the pinned toolchain
-  and dependencies.
-- Docker end-to-end runs pass in CI on the normal and impaired topologies.
+- Local verification on 2026-12-24: `gofmt`, `go vet`, `go build` and the
+  full `go test ./... -count=1` suite pass on the current tree.
+- CI on `main` runs the race suite, `govulncheck` (no known vulnerabilities on
+  the pinned toolchain and dependencies), cross-compilation for four targets,
+  and Docker clean plus impaired end-to-end tests. The latest `main` run
+  passed all jobs.
+- Dashboards and screenshots were refreshed from a real local relay, agent and
+  client loopback topology with host-identifying fields masked.
 - The key rotation path is covered by unit and integration tests: epoch
   derivation, rotation overlap, `/node-key`, relay key-id checks, agent
   refresh, client derivation and PEER_READY advertisement.
