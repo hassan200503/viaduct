@@ -100,6 +100,7 @@ func (c *Client) handleSOCKS(conn net.Conn) {
 const (
 	socksRepSucceeded           byte = 0x00
 	socksRepGeneralFailure      byte = 0x01
+	socksRepNotAllowed          byte = 0x02
 	socksRepNetworkUnreach      byte = 0x03
 	socksRepHostUnreach         byte = 0x04
 	socksRepRefused             byte = 0x05
@@ -600,6 +601,9 @@ func writeFull(w io.Writer, b []byte) error {
 func socksFailureCode(err error) byte {
 	var oe *openError
 	if errors.As(err, &oe) {
+		if oe.code == "policy_denied" {
+			return socksRepNotAllowed
+		}
 		msg := strings.ToLower(oe.code + " " + oe.msg)
 		switch {
 		case strings.Contains(msg, "refused"):

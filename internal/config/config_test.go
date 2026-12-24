@@ -713,3 +713,65 @@ func TestLoadTunValidation(t *testing.T) {
 		t.Fatalf("split/timeout = %v %s", c.SplitTCPEnabled(), c.UDPTimeout())
 	}
 }
+
+func TestLoadRelayClientIdentitiesAndPolicy(t *testing.T) {
+	dir := t.TempDir()
+	base := func(extra string) string {
+		return `{"role":"relay","listen":"0.0.0.0:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"agent_token":"` + testToken(1) + `","client_token":"` + testToken(2) + `",` + extra + `}`
+	}
+	ident := `"client_identities":[{"subjects":["user:alice@example.com","group:eng","user:alice@example.com"],"token":"` + testToken(3) + `"}]`
+	c, err := LoadRelay(writeConfig(t, dir, "ok.json", base(`"audit_log":"audit.jsonl","policy":{"file":"policy.json"},`+ident)))
+	if err != nil {
+		t.Fatalf("valid policy config rejected: %v", err)
+	}
+	if c.ClientSubject != DefaultClientSubject {
+		t.Fatalf("client_subject = %q, want default", c.ClientSubject)
+	}
+	if len(c.ClientIdentities) != 1 || len(c.ClientIdentities[0].Subjects) != 2 || c.ClientIdentities[0].Subjects[1] != "group:eng" {
+		t.Fatalf("client identities = %+v", c.ClientIdentities)
+	}
+	if c.Policy == nil || !c.PolicyEnforced() || !filepath.IsAbs(c.Policy.File) || filepath.Base(c.Policy.File) != "policy.json" {
+		t.Fatalf("policy = %+v enforced=%v", c.Policy, c.PolicyEnforced())
+	}
+
+	// A policy section without enforcement still needs an audit log.
+	if _, err := LoadRelay(writeConfig(t, dir, "noaudit.json", base(`"policy":{"file":"policy.json","enforced":false}`))); err == nil || !strings.Contains(err.Error(), "audit_log") {
+		t.Fatalf("policy without audit_log error = %v", err)
+	}
+	// The admin policy store is enforced by default; no policy section needed.
+	admin := `"admin":{"listen":"127.0.0.1:48600","policy_file":"policy.json","oidc":{"issuer":"https://idp.example.com","client_id":"viaduct","redirect_url":"https://relay.example.com/admin/callback","default_role":"viewer"}}`
+	c, err = LoadRelay(writeConfig(t, dir, "admin.json", base(`"audit_log":"audit.jsonl",`+admin)))
+	if err != nil {
+		t.Fatalf("admin-only policy config rejected: %v", err)
+	}
+	if c.Policy == nil || !c.PolicyEnforced() || c.Policy.File != c.Admin.PolicyFile {
+		t.Fatalf("admin policy = %+v admin=%q", c.Policy, c.Admin.PolicyFile)
+	}
+	// A different policy.file and admin.policy_file are rejected.
+	if _, err := LoadRelay(writeConfig(t, dir, "mismatch.json", base(`"audit_log":"audit.jsonl","policy":{"file":"other.json"},`+admin))); err == nil || !strings.Contains(err.Error(), "same file") {
+		t.Fatalf("mismatched policy paths error = %v", err)
+	}
+	// policy needs a file when no admin store exists.
+	if _, err := LoadRelay(writeConfig(t, dir, "nofile.json", base(`"audit_log":"audit.jsonl","policy":{}`))); err == nil || !strings.Contains(err.Error(), "policy.file") {
+		t.Fatalf("missing policy.file error = %v", err)
+	}
+	// Duplicate identity tokens and shared tokens are rejected.
+	dup := `"client_identities":[{"subjects":["user:a"],"token":"` + testToken(3) + `"},{"subjects":["user:b"],"token":"` + testToken(3) + `"}]`
+	if _, err := LoadRelay(writeConfig(t, dir, "dup.json", base(`"audit_log":"audit.jsonl","policy":{"file":"policy.json"},`+dup))); err == nil || !strings.Contains(err.Error(), "duplicates") {
+		t.Fatalf("duplicate identity token error = %v", err)
+	}
+	shared := `"client_identities":[{"subjects":["user:a"],"token":"` + testToken(2) + `"}]`
+	if _, err := LoadRelay(writeConfig(t, dir, "shared.json", base(`"audit_log":"audit.jsonl","policy":{"file":"policy.json"},`+shared))); err == nil || !strings.Contains(err.Error(), "duplicates") {
+		t.Fatalf("shared identity token error = %v", err)
+	}
+	// An identity needs at least one valid subject.
+	empty := `"client_identities":[{"subjects":[],"token":"` + testToken(4) + `"}]`
+	if _, err := LoadRelay(writeConfig(t, dir, "nosub.json", base(`"audit_log":"audit.jsonl","policy":{"file":"policy.json"},`+empty))); err == nil || !strings.Contains(err.Error(), "at least one subject") {
+		t.Fatalf("empty subjects error = %v", err)
+	}
+	if _, err := LoadRelay(writeConfig(t, dir, "badsub.json", base(`"client_subject":"bad\nsubject","audit_log":"audit.jsonl","policy":{"file":"policy.json"}`))); err == nil || !strings.Contains(err.Error(), "client_subject") {
+		t.Fatalf("bad client_subject error = %v", err)
+	}
+}

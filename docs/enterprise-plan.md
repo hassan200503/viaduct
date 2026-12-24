@@ -8,9 +8,10 @@ offline-root/intermediate signer and short-lived renewable node certificates
 (ADR 0005), and automated per-node key rotation with one-epoch overlap
 (ADR 0006). Phase 2 identity and policy is in progress: the deny-by-default
 policy engine, hash-chained audit, and OIDC/RBAC admin API and console
-(ADR 0007, ADR 0008, ADR 0009) are done. Data-plane policy enforcement is next. The product direction
-is recorded in `docs/product-strategy.md`. Nothing in this document is a
-certification claim.
+(ADR 0007, ADR 0008, ADR 0009) are done. Data-plane egress policy enforcement
+is done (ADR 0010). The product direction is recorded in
+`docs/product-strategy.md`. Nothing in this document is a certification
+claim.
 
 ## 1. Honest baseline
 
@@ -111,7 +112,8 @@ Planned technical changes:
   RBAC roles: owner, admin, operator, auditor, viewer.
 - **Policy.** Declarative resource/policy file (YAML or JSON) with deny by
   default, target allowlists per group, and explicit node selection rules.
-  Policy decisions are evaluated by the relay and enforced per `OPEN`.
+  The relay maps tokens to subjects, distributes digest-checked policy
+  snapshots and audits decisions; the active agent enforces each `OPEN`.
 - **Audit and SIEM.** Current JSONL audit becomes a documented schema with
   event IDs, severity and retention. Add hash chaining, syslog/HTTP export,
   and admin UI filtering. Never log payload or secrets.
@@ -167,17 +169,26 @@ Planned technical changes:
 - Admin API and console with TLS, session cookies, CSRF/Origin checks and
   audit on every write: done. Sessions are in memory; no durable session
   store or multi-replica sharing yet.
-- Policy engine package with table-driven tests: done (ADR 0007). Dry-run
-  mode and an audit read/node/role API: not done.
-- Exit criteria (not fully met): a team of 5 users with 2 roles and 3 target
-  groups can sign in with OIDC and save policy rules through the admin API.
-  Policy editing is still JSON text, data-plane enforcement is Phase 3, and
-  every allow/deny audit exists in the engine library but fires only when a
-  future enforcement point calls it.
+- Policy engine package with table-driven tests: done (ADR 0007).
+  Dry-run connection check API and console form: done (ADR 0010). Audit
+  read/node/role API: not done.
+- Data-plane egress policy enforcement: done (ADR 0010). The relay maps
+  client tokens to subjects (`client_subject`, `client_identities`) and
+  pushes digested snapshots. The active agent resolves targets, evaluates
+  every candidate IP, reports every decision for relay audit and returns
+  `policy_denied`. Denied traffic never falls back direct; enforcement also
+  disables direct fallback while fresh relay status says it is on. Outdated
+  agents and clients are rejected by an enforcing relay.
+- Exit criteria (partially met): a team of 5 users with 2 roles and 3 target
+  groups can sign in with OIDC and save policy rules through the admin API,
+  and traffic is filtered per connection with audited decisions. Policy
+  subjects on the data path are bearer-token subjects, not per-user OIDC
+  logins or devices; policy editing is still JSON text.
 
 ### Phase 3: Data plane v2 and resilience
 
-- Per-stream policy enforcement at the relay and node.
+- Workload identity (CI OIDC/mTLS), per-user or per-device data-plane
+  credentials, and device posture.
 - Multi-relay registration, health, graceful drain and session migration.
 - Resumable stream option and better backpressure under loss.
 - Backup and restore of state; migration from JSON files.
@@ -238,11 +249,12 @@ Implemented now:
 Review gates for this branch: `gofmt`, `go vet`, `go build`, full
 `go test ./...`, targeted race tests, `govulncheck`, and a diff review.
 
-Next phase: data-plane policy enforcement per session and authenticated
-subject, then remaining admin items (local break-glass, durable sessions,
-audit read API). Identity and policy: OIDC, RBAC, admin API, deny-by-default
-policy engine and audit on every allow/deny decision are in place in the
-control plane. Key rotation with overlap completed Phase 1.
+Next phase: workload identity and per-device data-plane credentials, signed
+audit checkpoints, then remaining admin items (local break-glass, durable
+sessions, audit read API). Identity and policy: OIDC, RBAC, admin API,
+deny-by-default policy engine, data-plane enforcement by the active agent and
+audit on every allow/deny decision are in place. Key rotation with overlap
+completed Phase 1.
 
 ## 6. Risks and decisions that need the owner
 

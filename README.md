@@ -1,10 +1,11 @@
 # Viaduct
 
-> **Project status (2026-12-23): pre-1.0, not yet enterprise-ready.**
+> **Project status (2026-12-24): pre-1.0, not yet enterprise-ready.**
 > The data plane and key lifecycle are well tested. An optional admin plane
-> with OIDC login, RBAC and a policy API exists, but policy is not enforced in
-> the data plane yet, and no external security audit exists. Do not describe
-> this project as enterprise-ready, ISO 27001 or SOC 2 certified. See
+> with OIDC login, RBAC and a policy API exists, and the active agent enforces
+> egress policy with relay-pushed snapshots and audited decisions. There is no
+> external security audit yet. Do not describe this project as enterprise-ready,
+> ISO 27001 or SOC 2 certified. See
 > [`docs/enterprise-plan.md`](docs/enterprise-plan.md),
 > [`docs/threat-model.md`](docs/threat-model.md) and [`SECURITY.md`](SECURITY.md).
 
@@ -57,17 +58,26 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
 - **Direct fallback** (`connect_policy: tunnel_fallback`, the default): if the
   node path cannot open a stream, the client dials the target directly, so a
   node-side outage does not take the client offline. `tunnel` and `direct`
-  force one path.
+  force one path. Direct fallback is disabled for policy denials and while
+  fresh relay status says egress policy is enforced.
 - **Deny-by-default policy engine** (`internal/policy`): rules bind subjects
   (users, groups, workloads, agents) to hosts, wildcard domains, CIDRs, ports
-  and protocols. Explicit deny wins. Every allow and deny is audited
-  (ADR 0007). Data-plane enforcement is the next Phase 3 step.
+  and protocols. Explicit deny wins (ADR 0007).
+- **Data-plane policy enforcement** (ADR 0010): the relay maps client tokens
+  to authenticated subjects (`client_subject` and `client_identities`), pushes
+  digest-checked policy snapshots to agents, and audits one
+  `policy.decision` event per connection. The active agent resolves the
+  target, evaluates every candidate address, dials the allowed resolved IP and
+  returns `policy_denied` for blocked traffic. SOCKS5 replies `0x02` and the
+  HTTP proxy replies `403`. An enforcing relay rejects outdated agents and
+  clients that do not advertise `policy-v1`.
 - **Optional admin plane** (`internal/admin`): OIDC login (authorization code
   + PKCE, RS256 ID token verification), RBAC roles (viewer, auditor,
   operator, admin, owner), server-side sessions, CSRF and Origin checks, a
-  policy GET/PUT API and a small static console. Non-loopback listeners need
-  TLS, the admin block requires `audit_log`, and admin actions are audited
-  (ADR 0009). It is off unless configured in `relay.json`.
+  policy GET/PUT API, a dry-run connection test API and a small static
+  console. Non-loopback listeners need TLS, the admin block requires
+  `audit_log`, and admin actions are audited (ADR 0009). It is off unless
+  configured in `relay.json`.
 - **Windows TUN front end** (`viaduct tun`, elevated): sends UDP (WebRTC,
   QUIC, games) through the tunnel while TCP takes the physical adapter
   directly. It is Windows-only, IPv4-only and split, not a full VPN.
@@ -123,6 +133,11 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
   channel counts) and deny service. It cannot decrypt payloads.
 - **Least privilege.** Node credentials let a device be an egress node only.
   A compromised node learns only its own derived key.
+- **Policy at the egress.** The relay maps client tokens to authenticated
+  subjects and pushes digest-checked policy snapshots. The active agent
+  evaluates each open against the resolved destination and reports every
+  decision for audit. The relay stays ciphertext-only. A compromised agent is
+  the enforcement point and can bypass policy or lie in its report.
 - **No secret logging.** Audit, auth and status output never contain tokens,
   wizard links, keys or payloads.
 - **Loopback defaults.** SOCKS5, HTTP proxy and client dashboard bind to
@@ -302,11 +317,13 @@ docs/                  architecture, threat model, ADRs, enterprise plan,
 
 ## Limitations (stated plainly)
 
-- **Admin plane, not data-plane multi-user.** OIDC login and RBAC protect the
-  optional admin console and policy API. Client traffic still uses one client
-  slot, one shared client token and one client config per relay pairing, and
-  policy is not enforced on traffic yet (Phase 3). Admin sessions live in
-  memory and end on restart; there is no local break-glass login.
+- **Bearer-token subjects, not data-plane user login.** OIDC login and RBAC
+  protect the optional admin console and policy API. Client traffic still uses
+  one client slot and one client config per relay pairing. Policy subjects
+  come from bearer tokens (`client_token` or `client_identities`), not from an
+  end-user IdP login or device attestation. Policy is enforced per connection
+  by the active agent. Admin sessions live in memory and end on restart; there
+  is no local break-glass login.
 - **Single relay, one active node.** Standby nodes provide availability, not
   bandwidth aggregation. The relay host is a single point of failure.
 - **No resumable streams.** A relay or agent restart drops in-flight streams;

@@ -103,7 +103,11 @@ func authenticate(tc *tls.Conn, role string, token []byte, nodeID, keyID string)
 	if err != nil {
 		return AuthInfo{}, err
 	}
-	hello := proto.Hello{Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce), NodeID: nodeID, KeyID: keyID, NodeInfo: selfInfo()}
+	features := []string{proto.FeaturePolicyV1}
+	hello := proto.Hello{
+		Version: int(proto.Version), Role: role, Nonce: auth.Encode(nonce),
+		NodeID: nodeID, KeyID: keyID, NodeInfo: selfInfo(), Features: features,
+	}
 	if err := proto.WriteFrame(tc, proto.Frame{
 		Version: proto.Version, Type: proto.THello, Payload: proto.Marshal(hello),
 	}); err != nil {

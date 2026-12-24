@@ -20,6 +20,19 @@ type Hello struct {
 	// NodeInfo is the peer's self-report (hostname, platform, addresses).
 	// Optional; the relay surfaces it in status for operator dashboards.
 	NodeInfo *NodeInfo `json:"node_info,omitempty"`
+	// Features lists protocol capabilities the peer implements, for example
+	// "policy-v1". Unknown feature names are ignored.
+	Features []string `json:"features,omitempty"`
+}
+
+// HasFeature reports whether features contains name.
+func HasFeature(features []string, name string) bool {
+	for _, f := range features {
+		if f == name {
+			return true
+		}
+	}
+	return false
 }
 
 // NodeInfo is a peer's self-reported platform description. It is advisory
@@ -57,6 +70,10 @@ type AuthOK struct {
 	Active        bool   `json:"active,omitempty"`
 	QueuePosition int    `json:"queue_position,omitempty"` // 1-based; 0 when active
 	QueueLen      int    `json:"queue_len,omitempty"`
+	// PolicyEnforced tells the agent that the relay enforces egress policy
+	// and will push a policy snapshot before pairing. Agents without the
+	// "policy-v1" feature are rejected by an enforcing relay.
+	PolicyEnforced bool `json:"policy_enforced,omitempty"`
 }
 
 // AuthErr rejects authentication with a stable machine-readable code.
@@ -81,7 +98,9 @@ type PeerLost struct {
 }
 
 // SessionInit is sent by the client, unencrypted but over the authenticated
-// TLS tunnel. It carries only a random session identifier.
+// TLS tunnel. It carries only a random session identifier and session
+// parameters. The relay overwrites Subjects with the subjects authenticated
+// from the client token before it forwards the frame to the agent.
 type SessionInit struct {
 	Version   int    `json:"version"`
 	SessionID string `json:"session_id"`
@@ -92,6 +111,9 @@ type SessionInit struct {
 	// node-id@epoch after rotation). Older agents ignore it and use the
 	// shared key; new agents require it to match their configured key_id.
 	KeyID string `json:"key_id,omitempty"`
+	// Subjects lists the authenticated identities for this session. A client
+	// never sets this for policy; the relay fills it from the verified token.
+	Subjects []string `json:"subjects,omitempty"`
 }
 
 // SessionAck is sent by the agent once a SESSION_INIT has installed the new
@@ -145,6 +167,32 @@ type ControlReply struct {
 	ActiveNodeID string `json:"active_node_id,omitempty"`
 	QueueLen     int    `json:"queue_len"`
 	ActiveBefore string `json:"active_before,omitempty"`
+}
+
+// PolicyChunk is one relay-to-agent chunk of the enforced egress policy.
+// Chunks of one snapshot share Digest (hex SHA-256 of the assembled canonical
+// policy JSON) and Seq (0-based and consecutive); Last marks the final chunk.
+// Data carries the raw policy JSON bytes; JSON encodes them as base64 so byte
+// splits never corrupt UTF-8.
+type PolicyChunk struct {
+	Digest string `json:"digest"`
+	Seq    int    `json:"seq"`
+	Last   bool   `json:"last,omitempty"`
+	Data   []byte `json:"data"`
+}
+
+// PolicyDecision reports one enforced allow or deny result from the agent to
+// the relay. The relay writes it to the hash-chained audit log and counts it.
+// Subjects are the authenticated session subjects from SessionInit.
+type PolicyDecision struct {
+	Subjects []string `json:"subjects,omitempty"`
+	Host     string   `json:"host,omitempty"`
+	IP       string   `json:"ip,omitempty"`
+	Port     int      `json:"port"`
+	Protocol string   `json:"protocol"`
+	Allow    bool     `json:"allow"`
+	RuleID   string   `json:"rule_id,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
 }
 
 // Marshal encodes a control message as JSON.

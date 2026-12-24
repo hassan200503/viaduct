@@ -177,7 +177,7 @@
 
   /* ---------- Shared surfaces ---------- */
   .grid { display: grid; gap: 16px; }
-  .status-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 16px; }
+  .status-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 16px; }
   .main-grid { grid-template-columns: minmax(0, 1.72fr) minmax(300px, 0.82fr); margin-bottom: 16px; }
   .metric-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 16px; }
   .bottom-grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr); }
@@ -431,11 +431,12 @@
     .signal-note { margin-top: 4px; }
   }
   @media (max-width: 900px) {
-    .status-grid { grid-template-columns: 1fr; }
+    .status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .status-card .meta { min-height: 0; }
   }
   @media (max-width: 660px) {
+    .status-grid { grid-template-columns: 1fr; }
     main { width: min(100% - 24px, 1240px); padding-top: 20px; }
     header.topbar { align-items: flex-start; flex-direction: column; gap: 14px; }
     .top-right { justify-content: flex-start; gap: 9px; }
@@ -553,6 +554,12 @@
         </div>
         <div class="meta" id="clientMeta">Not checked yet.</div>
         <div class="card-foot"><span id="clientPaired">—</span><span class="mono" id="clientSeen">—</span></div>
+      </article>
+      <article class="card status-card" id="policyCard">
+        <div class="label"><span>Egress policy</span><span class="tag" id="policyTag">OFF</span></div>
+        <div class="state-row"><span class="dot" id="policyDot"></span><span id="policyState">waiting</span></div>
+        <div class="meta" id="policyMeta">Waiting for the first status sample.</div>
+        <div class="card-foot"><span id="policyRules">0 rules</span><span class="mono" id="policyCounts">0 allowed / 0 denied</span></div>
       </article>
     </section>
 
@@ -1172,6 +1179,42 @@
     setText("clientTag", "HOME");
     setText("clientPaired", clientOnline ? (relay.paired ? "paired" : "unpaired") : "offline");
     setText("clientSeen", relay.client_since ? "since " + ago(relay.client_since) : "—");
+
+    var pol = relay.policy || null;
+    if (!pol) {
+      cardState("policyCard", "");
+      dotState($("policyDot"), "");
+      setText("policyState", "not configured");
+      setText("policyMeta", "No egress policy is loaded. Agents dial destinations directly.");
+      setText("policyTag", "OFF");
+      setText("policyRules", "0 rules");
+      setText("policyCounts", "0 allowed / 0 denied");
+    } else {
+      var rules = typeof pol.rules === "number" ? pol.rules : 0;
+      var digest = pol.digest ? String(pol.digest).slice(0, 12) : "-";
+      var counts = num(pol.allows) + " allowed / " + num(pol.denies) + " denied";
+      setText("policyRules", rules + (rules === 1 ? " rule / " : " rules / ") + "digest " + digest);
+      setText("policyCounts", counts);
+      if (!pol.enforced) {
+        cardState("policyCard", "");
+        dotState($("policyDot"), "");
+        setText("policyState", "loaded, not enforced");
+        setText("policyMeta", "A policy file is loaded. Agents do not evaluate it while enforcement is off.");
+        setText("policyTag", "OFF");
+      } else if (pol.synced) {
+        cardState("policyCard", "ok");
+        dotState($("policyDot"), "ok");
+        setText("policyState", "enforced");
+        setText("policyMeta", "The active agent holds this policy snapshot.");
+        setText("policyTag", "ENFORCED");
+      } else {
+        cardState("policyCard", "warn");
+        dotState($("policyDot"), "warn");
+        setText("policyState", "awaiting agent sync");
+        setText("policyMeta", "The relay enforces this policy, but the active agent has not confirmed the current snapshot.");
+        setText("policyTag", "PENDING");
+      }
+    }
   }
 
   function renderSignals(data) {

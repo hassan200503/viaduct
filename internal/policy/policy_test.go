@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -258,5 +259,120 @@ func TestReplaceUpdatesPolicy(t *testing.T) {
 	}
 	if !e.Evaluate(req).Allow {
 		t.Fatal("failed replace changed the active policy")
+	}
+}
+
+func TestMultiSubjectRequestMatchesAnySubject(t *testing.T) {
+	e, err := New(&Set{Version: Version, Rules: []Rule{
+		allowRule("eng-egress", []string{"group:engineering"}, Destination{Hosts: []string{"api.example.com"}, Ports: []string{"443"}}),
+		{ID: "deny-blocked", Effect: Deny, Subjects: []string{"user:blocked@example.com"}, Destinations: []Destination{{Hosts: []string{"api.example.com"}}}},
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := Request{Subject: "user:alice@example.com", Subjects: []string{"group:engineering"}, Host: "api.example.com", Port: 443, Protocol: "tcp"}
+	if d := e.Check(req); !d.Allow || d.RuleID != "eng-egress" {
+		t.Fatalf("group subject did not match: %+v", d)
+	}
+	req.Subjects = append(req.Subjects, "user:blocked@example.com")
+	if d := e.Check(req); d.Allow || d.RuleID != "deny-blocked" {
+		t.Fatalf("deny subject did not win: %+v", d)
+	}
+	tooMany := make([]string, MaxSubjects+1)
+	for i := range tooMany {
+		tooMany[i] = "group:g" + strconv.Itoa(i)
+	}
+	if d := e.Check(Request{Subjects: tooMany, Host: "api.example.com", Port: 443, Protocol: "tcp"}); d.Allow {
+		t.Fatalf("oversized subject list allowed: %+v", d)
+	}
+}
+
+func TestCheckDoesNotAuditAndDigestTracksReplace(t *testing.T) {
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	al, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Close()
+	e, err := New(&Set{Version: Version, Rules: []Rule{
+		allowRule("api", []string{"user:alice@example.com"}, Destination{Hosts: []string{"api.example.com"}, Ports: []string{"443"}}),
+	}}, al)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := e.Check(Request{Subject: "user:alice@example.com", Host: "api.example.com", Port: 443, Protocol: "tcp"}); !d.Allow {
+		t.Fatalf("check denied: %+v", d)
+	}
+	raw, digest := e.Raw()
+	if len(raw) == 0 || len(digest) != 64 || e.RuleCount() != 1 {
+		t.Fatalf("raw/digest/rules = %d/%q/%d", len(raw), digest, e.RuleCount())
+	}
+	set, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse(Raw): %v", err)
+	}
+	e2, err := New(set, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e2.Digest() != digest {
+		t.Fatalf("digest round trip = %q, want %q", e2.Digest(), digest)
+	}
+	if err := e.Replace(&Set{Version: Version, Rules: []Rule{}}); err != nil {
+		t.Fatal(err)
+	}
+	if e.Digest() == digest || e.RuleCount() != 0 {
+		t.Fatalf("digest did not change after Replace: %q rules=%d", e.Digest(), e.RuleCount())
+	}
+	// Check must not write audit events.
+	data, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("Check wrote audit events: %s", data)
+	}
+	// A nil engine fails closed and has no digest.
+	var nilEngine *Engine
+	if d := nilEngine.Check(Request{Subject: "user:a", Host: "x.example", Port: 443, Protocol: "tcp"}); d.Allow {
+		t.Fatal("nil engine allowed")
+	}
+	if nilEngine.Digest() != "" || nilEngine.RuleCount() != 0 {
+		t.Fatal("nil engine reported a policy")
+	}
+}
+
+func TestDecisionEventMatchesEngineAuditFormat(t *testing.T) {
+	ev := DecisionEvent(Request{
+		Subjects: []string{"user:alice@example.com", "group:engineering"},
+		Host:     "API.EXAMPLE.COM.", Port: 443, Protocol: "TCP",
+	}, Decision{Allow: true, RuleID: "api", Reason: "matched allow rule api"})
+	if ev.Event != "policy.decision" || ev.Outcome != "allow" {
+		t.Fatalf("event = %+v", ev)
+	}
+	if ev.Actor != "user:alice@example.com,group:engineering" {
+		t.Fatalf("actor = %q", ev.Actor)
+	}
+	if ev.Detail != "tcp api.example.com:443 rule=api" {
+		t.Fatalf("detail = %q", ev.Detail)
+	}
+	deny := DecisionEvent(Request{Subject: "user:bob@example.com", Host: "evil.example", Port: 80, Protocol: "tcp"},
+		Decision{Allow: false, Reason: "default deny: no matching allow rule"})
+	if deny.Outcome != "deny" || !strings.Contains(deny.Detail, "default-deny") {
+		t.Fatalf("deny event = %+v", deny)
+	}
+}
+
+func TestCleanSubjects(t *testing.T) {
+	got, err := CleanSubjects([]string{"user:a", "", "user:a", "group:ops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "user:a" || got[1] != "group:ops" {
+		t.Fatalf("CleanSubjects = %v", got)
+	}
+	if _, err := CleanSubjects([]string{"bad\nsubject"}); err == nil {
+		t.Fatal("control character accepted")
 	}
 }

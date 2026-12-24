@@ -40,9 +40,10 @@ var (
 )
 
 var (
-	errNodeUnavailable = errors.New("phone node is not connected")
-	errNodeNoInternet  = errors.New("phone node has no internet")
-	errTunnelCooldown  = errors.New("tunnel failed recently")
+	errNodeUnavailable      = errors.New("phone node is not connected")
+	errNodeNoInternet       = errors.New("phone node has no internet")
+	errTunnelCooldown       = errors.New("tunnel failed recently")
+	errEgressPolicyEnforced = errors.New("egress policy is enforced; direct fallback is disabled")
 )
 
 // proxyStream is one established connection to a target, through the tunnel
@@ -65,7 +66,7 @@ func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream
 	if c.cfg.TunnelEnabled() && c.shouldTryTunnel() {
 		deadline := time.Now().Add(tunnelWait)
 		for {
-			if c.cfg.DirectEnabled() {
+			if c.cfg.DirectEnabled() && !c.policyEnforcedNow() {
 				if c.tunnelCooldownActive() {
 					lastErr = errTunnelCooldown
 					break
@@ -87,8 +88,20 @@ func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream
 					c.setTrafficPath("tunnel", "")
 					return &proxyStream{t: t, ch: ch, c: c}, nil
 				}
+				if reason, denied := policyDenied(err); denied {
+					// The agent evaluated the egress policy and refused this
+					// destination. Falling back to the PC's direct path would
+					// bypass the policy, so the denial is final.
+					if reason == "" {
+						reason = "not allowed by policy"
+					}
+					target := net.JoinHostPort(host, strconv.Itoa(port))
+					c.events.Add("warn", "Egress policy denied %s: %s", target, reason)
+					c.log.Info("egress policy denied", "host", host, "port", port, "reason", reason)
+					return nil, err
+				}
 				lastErr = err
-				if c.cfg.DirectEnabled() && tripTunnelBreaker(err) {
+				if c.cfg.DirectEnabled() && !c.policyEnforcedNow() && tripTunnelBreaker(err) {
 					c.tunnelDownUntil.Store(time.Now().Add(tunnelFailureCooldown).UnixNano())
 				}
 				if !retryableTunnelError(err) {
@@ -103,6 +116,14 @@ func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream
 	}
 	if !c.cfg.DirectEnabled() {
 		return nil, lastErr
+	}
+	if c.policyEnforcedNow() {
+		// The relay reports an active egress policy, so the direct path would
+		// bypass it. Stay on the tunnel (or fail) while that status is fresh.
+		if lastErr != nil && !errors.Is(lastErr, errNotReady) {
+			return nil, fmt.Errorf("%w: %v", errEgressPolicyEnforced, lastErr)
+		}
+		return nil, errEgressPolicyEnforced
 	}
 	d := &net.Dialer{Timeout: directDialTimeout, KeepAlive: 15 * time.Second}
 	remote, err := d.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
@@ -124,6 +145,11 @@ func (c *Client) openStream(local net.Conn, host string, port int) (*proxyStream
 // the phone node is gone or has no internet. Strict mode (direct disabled)
 // never skips the tunnel.
 func (c *Client) shouldTryTunnel() bool {
+	if c.policyEnforcedNow() {
+		// No direct path is available while policy is enforced, so the
+		// direct fast paths below must not skip the tunnel.
+		return true
+	}
 	if c.cfg.DirectEnabled() {
 		if c.tunnelCooldownActive() {
 			return false
@@ -173,8 +199,30 @@ func (c *Client) activeNodeEgressDown() bool {
 	return true
 }
 
+// policyEnforcedNow reports whether the relay's fresh status says egress
+// policy is enforced. While true the client must not use the PC direct path,
+// because that would bypass the agent's policy decision. A missing or stale
+// snapshot (relay unreachable) keeps the online-first direct fallback.
+func (c *Client) policyEnforcedNow() bool {
+	st, at := c.relaySnapshotAt()
+	if st == nil || at.IsZero() || time.Since(at) > relayStatusFreshWindow {
+		return false
+	}
+	return st.Policy != nil && st.Policy.Enforced
+}
+
 func tripTunnelBreaker(err error) bool {
 	return errors.Is(err, errOpenTimeout) || errors.Is(err, errTunnelClosed) || errors.Is(err, errNotReady)
+}
+
+// policyDenied reports whether err is the agent's egress policy denial and
+// returns the reason from the policy decision.
+func policyDenied(err error) (string, bool) {
+	var oe *openError
+	if errors.As(err, &oe) && oe.code == "policy_denied" {
+		return oe.msg, true
+	}
+	return "", false
 }
 
 func fallbackReason(err error) string {

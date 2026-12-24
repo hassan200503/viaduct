@@ -129,3 +129,43 @@ func FuzzReadFrame(f *testing.F) {
 		}
 	})
 }
+
+func TestPolicyMessagesRoundTrip(t *testing.T) {
+	chunk := PolicyChunk{Digest: "abc", Seq: 2, Last: true, Data: []byte(`{"version":1}`)}
+	f := Frame{Version: Version, Type: TPolicy, Payload: Marshal(chunk)}
+	var buf bytes.Buffer
+	if err := WriteFrame(&buf, f); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	got, err := ReadFrame(&buf)
+	if err != nil {
+		t.Fatalf("ReadFrame: %v", err)
+	}
+	if got.Type != TPolicy || got.Type.String() != "POLICY" {
+		t.Fatalf("type = %v", got.Type)
+	}
+	var back PolicyChunk
+	if err := Unmarshal(got.Payload, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Digest != chunk.Digest || back.Seq != chunk.Seq || !back.Last || string(back.Data) != string(chunk.Data) {
+		t.Fatalf("chunk = %+v", back)
+	}
+	rep := PolicyDecision{Subjects: []string{"user:a", "group:g"}, Host: "example.com", IP: "203.0.113.10", Port: 443, Protocol: "tcp", Allow: false, RuleID: "deny-x", Reason: "matched deny rule deny-x"}
+	if TPolicyDecision.String() != "POLICY_DECISION" {
+		t.Fatalf("decision type string = %q", TPolicyDecision.String())
+	}
+	var backRep PolicyDecision
+	if err := Unmarshal(Marshal(rep), &backRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(backRep.Subjects) != 2 || backRep.RuleID != rep.RuleID || backRep.Allow || backRep.Port != 443 {
+		t.Fatalf("decision = %+v", backRep)
+	}
+}
+
+func TestHasFeature(t *testing.T) {
+	if !HasFeature([]string{"other", FeaturePolicyV1}, FeaturePolicyV1) || HasFeature(nil, FeaturePolicyV1) || HasFeature([]string{"POLICY-V1"}, FeaturePolicyV1) {
+		t.Fatal("HasFeature mismatch")
+	}
+}

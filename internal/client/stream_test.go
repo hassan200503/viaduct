@@ -242,3 +242,16 @@ func TestTunnelOnlyRefusesWithoutTunnel(t *testing.T) {
 		t.Fatalf("fallbackConns = %d, want 0 under tunnel-only policy", n)
 	}
 }
+
+func TestPolicyDeniedHelper(t *testing.T) {
+	reason, ok := policyDenied(&openError{code: "policy_denied", msg: "explicit deny rule deny-social"})
+	if !ok || reason != "explicit deny rule deny-social" {
+		t.Fatalf("policyDenied = %q, %v", reason, ok)
+	}
+	if _, ok := policyDenied(&openError{code: "dial_failed", msg: "refused"}); ok {
+		t.Fatal("dial_failed must not be treated as a policy denial")
+	}
+	if _, ok := policyDenied(errOpenTimeout); ok {
+		t.Fatal("timeout must not be treated as a policy denial")
+	}
+}

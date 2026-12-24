@@ -42,7 +42,33 @@ type AgentStats struct {
 	EgressOK        *bool      `json:"egress_ok,omitempty"`
 	EgressCheckedAt *time.Time `json:"egress_checked_at,omitempty"`
 	EgressError     string     `json:"egress_error,omitempty"`
-	At              time.Time  `json:"at"`
+	// PolicyEnforced is true when the relay requires egress policy for this
+	// connection. PolicyDigest and PolicyRules describe the snapshot the agent
+	// currently holds; the relay compares the digest to detect stale agents.
+	PolicyEnforced bool      `json:"policy_enforced,omitempty"`
+	PolicyDigest   string    `json:"policy_digest,omitempty"`
+	PolicyRules    int       `json:"policy_rules,omitempty"`
+	PolicyAllows   uint64    `json:"policy_allows,omitempty"`
+	PolicyDenies   uint64    `json:"policy_denies,omitempty"`
+	At             time.Time `json:"at"`
+}
+
+// PolicyStatus summarises data-plane egress policy enforcement on the relay.
+// A nil value in RelayStatus means no policy is configured.
+type PolicyStatus struct {
+	// Enforced is true when agents must evaluate the policy for each open.
+	Enforced bool `json:"enforced"`
+	// Digest and Rules describe the active policy held by the relay.
+	Digest string `json:"digest,omitempty"`
+	Rules  int    `json:"rules"`
+	// AgentDigest is the snapshot digest reported by the active agent, and
+	// Synced is true when it matches Digest and the agent enforces policy.
+	AgentDigest string `json:"agent_digest,omitempty"`
+	Synced      bool   `json:"synced"`
+	// Allows and Denies count decisions reported by the active agent since
+	// the relay started.
+	Allows uint64 `json:"allows"`
+	Denies uint64 `json:"denies"`
 }
 
 // NodeState describes one enrolled node in the relay's queue.
@@ -102,6 +128,7 @@ type RelayStatus struct {
 	// WizardBaseURL is the public base URL of the Node Wizard (from the
 	// relay's enroll configuration), so the dashboard can always show the
 	// current one-click link. Empty when enrollment is not configured.
-	WizardBaseURL string    `json:"wizard_base_url,omitempty"`
-	GeneratedAt   time.Time `json:"generated_at"`
+	WizardBaseURL string        `json:"wizard_base_url,omitempty"`
+	Policy        *PolicyStatus `json:"policy,omitempty"`
+	GeneratedAt   time.Time     `json:"generated_at"`
 }

@@ -19,35 +19,48 @@ const (
 	MaxDataLen = 32 << 10
 	// MaxControlLen bounds control message payloads processed by a role.
 	MaxControlLen = 16 << 10
+	// MaxPolicyChunk bounds the raw policy bytes in one POLICY chunk.
+	MaxPolicyChunk = 256 << 10
+	// MaxPolicyFramePayload bounds the encoded payload of one POLICY chunk.
+	MaxPolicyFramePayload = 512 << 10
+	// MaxPolicySize bounds the assembled policy document pushed to an agent.
+	MaxPolicySize = 4 << 20
+	// MaxPolicyDecisionLen bounds one agent policy decision report.
+	MaxPolicyDecisionLen = 64 << 10
 	// ChannelControl is the reserved control channel.
 	ChannelControl uint32 = 0
+	// FeaturePolicyV1 marks an agent that can receive and enforce egress
+	// policy snapshots from the relay.
+	FeaturePolicyV1 = "policy-v1"
 )
 
 // Type identifies a frame's purpose.
 type Type uint8
 
 const (
-	THello         Type = 1
-	TAuthChallenge Type = 2
-	TAuthResponse  Type = 3
-	TAuthOK        Type = 4
-	TAuthErr       Type = 5
-	TPeerReady     Type = 6
-	TPeerLost      Type = 7
-	TStatus        Type = 8
-	TPing          Type = 9
-	TPong          Type = 10
-	TSessionInit   Type = 11
-	TOpen          Type = 12
-	TOpenOK        Type = 13
-	TOpenErr       Type = 14
-	TData          Type = 15
-	TClose         Type = 16
-	TAgentStats    Type = 17
-	TShutdown      Type = 18
-	TSessionAck    Type = 19
-	TControl       Type = 20
-	TWindowUpdate  Type = 21
+	THello          Type = 1
+	TAuthChallenge  Type = 2
+	TAuthResponse   Type = 3
+	TAuthOK         Type = 4
+	TAuthErr        Type = 5
+	TPeerReady      Type = 6
+	TPeerLost       Type = 7
+	TStatus         Type = 8
+	TPing           Type = 9
+	TPong           Type = 10
+	TSessionInit    Type = 11
+	TOpen           Type = 12
+	TOpenOK         Type = 13
+	TOpenErr        Type = 14
+	TData           Type = 15
+	TClose          Type = 16
+	TAgentStats     Type = 17
+	TShutdown       Type = 18
+	TSessionAck     Type = 19
+	TControl        Type = 20
+	TWindowUpdate   Type = 21
+	TPolicy         Type = 22
+	TPolicyDecision Type = 23
 )
 
 func (t Type) String() string {
@@ -94,6 +107,10 @@ func (t Type) String() string {
 		return "CONTROL"
 	case TWindowUpdate:
 		return "WINDOW_UPDATE"
+	case TPolicy:
+		return "POLICY"
+	case TPolicyDecision:
+		return "POLICY_DECISION"
 	default:
 		return fmt.Sprintf("TYPE(%d)", uint8(t))
 	}

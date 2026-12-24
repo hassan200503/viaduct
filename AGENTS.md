@@ -104,6 +104,12 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
     RS256 ID token checks), roles from `role_map`/`default_role`, session
     cookies with CSRF and Origin checks on writes, and TLS for any
     non-loopback address (ADR 0009). Admin writes are audited.
+11. Egress policy is enforced per open by the active agent (ADR 0010): the
+    relay maps client tokens to authenticated subjects, pushes digest-checked
+    snapshots and audits one `policy.decision` per report. Policy denials
+    never fall back direct; direct fallback is also off while fresh relay
+    status says enforcement is on; enforcing relays reject outdated agents
+    and clients.
 
 ## Current roadmap state
 
@@ -121,13 +127,15 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
   - hash-chained audit log and offline verify (ADR 0008): done;
   - OIDC login, RBAC, admin API/console with TLS, sessions, CSRF and audit
     of admin actions (ADR 0009): done;
-  - next: data-plane policy enforcement; remaining admin gaps are local
-    break-glass, durable sessions and an audit read API.
-- Phase 3: enforce policy at the client/agent with authenticated subject and
-  resolved destination; workload identity (CI OIDC/mTLS); signed audit
-  checkpoints and decision receipts; static egress verification.
-- Phase 3: data-plane v2 policy enforcement, multi-relay failover, backup and
-  restore.
+  - data-plane egress policy enforcement with authenticated bearer-token
+    subjects, relay-pushed snapshots, agent evaluation, audit of every
+    decision, no direct fallback on denial and outdated-peer rejection
+    (ADR 0010): done;
+  - remaining admin gaps: local break-glass, durable sessions and an audit
+    read API.
+- Phase 3: workload identity (CI OIDC/mTLS) and per-device data-plane
+  credentials; signed audit checkpoints and decision receipts; static egress
+  verification; multi-relay failover; backup and restore.
 - Phase 4: service installers, signed auto-update, guided onboarding.
 - Phase 5: load/soak numbers, external pentest, SBOM, signed releases.
 - Phase 6: commercial packaging only if revenue is the goal.

@@ -179,6 +179,7 @@ func TestSocksFailureCode(t *testing.T) {
 		err  error
 		want byte
 	}{
+		{&openError{code: "policy_denied", msg: "default deny"}, socksRepNotAllowed},
 		{&openError{code: "connect_failed", msg: "connection refused"}, socksRepRefused},
 		{&openError{code: "dial_failed", msg: "lookup x: no such host"}, socksRepHostUnreach},
 		{&openError{code: "dial_failed", msg: "network is unreachable"}, socksRepHostUnreach},

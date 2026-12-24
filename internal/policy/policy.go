@@ -8,6 +8,9 @@
 package policy
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +31,9 @@ const (
 	Version = 1
 	// MaxRules bounds the compiled policy size.
 	MaxRules = 10000
+	// MaxSubjects bounds how many authenticated subject values one request
+	// or client identity may carry.
+	MaxSubjects = 32
 )
 
 // Effect is allow or deny.
@@ -75,16 +81,19 @@ type Set struct {
 type Request struct {
 	// Subject identifies the caller, for example "user:alice@example.com",
 	// "group:engineering", "workload:github:acme/api:ref:refs/heads/main" or
-	// "agent:support-bot".
-	Subject string
+	// "agent:support-bot". It is the first entry of Subjects.
+	Subject string `json:"subject,omitempty"`
+	// Subjects carries every authenticated identity value for the caller, for
+	// example a user plus its groups. A rule matches when any subject matches.
+	Subjects []string `json:"subjects,omitempty"`
 	// Host is the requested hostname or IP literal.
-	Host string
+	Host string `json:"host,omitempty"`
 	// IP is the optional resolved destination address.
-	IP string
+	IP string `json:"ip,omitempty"`
 	// Port is the destination TCP or UDP port.
-	Port int
+	Port int `json:"port"`
 	// Protocol is "tcp" or "udp".
-	Protocol string
+	Protocol string `json:"protocol,omitempty"`
 }
 
 // Decision is the result of one policy evaluation.
@@ -118,10 +127,13 @@ type compiledRule struct {
 // Engine evaluates requests against one policy set. It is safe for
 // concurrent use. A nil Engine denies everything.
 type Engine struct {
-	mu    sync.RWMutex
-	set   Set
-	rules []compiledRule
-	audit *audit.Logger
+	mu        sync.RWMutex
+	set       Set
+	rules     []compiledRule
+	raw       []byte
+	digest    string
+	ruleCount int
+	audit     *audit.Logger
 }
 
 // New validates and compiles a policy set.
@@ -130,26 +142,47 @@ func New(set *Set, auditLog *audit.Logger) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{set: clean, rules: rules, audit: auditLog}, nil
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return nil, fmt.Errorf("policy: encode: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return &Engine{
+		set:       clean,
+		rules:     rules,
+		raw:       raw,
+		digest:    hex.EncodeToString(sum[:]),
+		ruleCount: len(rules),
+		audit:     auditLog,
+	}, nil
 }
 
 // LoadFile reads, validates and compiles a policy JSON file.
 func LoadFile(path string, auditLog *audit.Logger) (*Engine, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("policy: open %s: %w", path, err)
 	}
-	defer f.Close()
+	set, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("policy: decode %s: %w", path, err)
+	}
+	return New(set, auditLog)
+}
+
+// Parse decodes one strict policy document. Unknown fields and trailing data
+// are rejected.
+func Parse(data []byte) (*Set, error) {
 	var set Set
-	dec := json.NewDecoder(f)
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&set); err != nil {
-		return nil, fmt.Errorf("policy: decode %s: %w", path, err)
+		return nil, err
 	}
 	if err := ensureEOF(dec); err != nil {
-		return nil, fmt.Errorf("policy: decode %s: %w", path, err)
+		return nil, err
 	}
-	return New(&set, auditLog)
+	return &set, nil
 }
 
 func ensureEOF(dec *json.Decoder) error {
@@ -232,21 +265,82 @@ func (e *Engine) Replace(set *Set) error {
 	if err != nil {
 		return err
 	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return fmt.Errorf("policy: encode: %w", err)
+	}
+	sum := sha256.Sum256(raw)
 	e.mu.Lock()
 	e.set = clean
 	e.rules = rules
+	e.raw = raw
+	e.digest = hex.EncodeToString(sum[:])
+	e.ruleCount = len(rules)
 	e.mu.Unlock()
 	return nil
+}
+
+// Raw returns a copy of the canonical policy JSON and its SHA-256 digest.
+// The relay sends these bytes to agents, which verify the digest on receipt.
+// A nil engine returns nil and an empty digest.
+func (e *Engine) Raw() ([]byte, string) {
+	if e == nil {
+		return nil, ""
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return append([]byte(nil), e.raw...), e.digest
+}
+
+// Digest returns the hex SHA-256 of the canonical policy JSON. A nil engine
+// returns an empty digest.
+func (e *Engine) Digest() string {
+	if e == nil {
+		return ""
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.digest
+}
+
+// RuleCount returns the number of rules in the active policy set.
+func (e *Engine) RuleCount() int {
+	if e == nil {
+		return 0
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.ruleCount
 }
 
 // Evaluate checks one request, writes the decision to the audit log and
 // returns it. Invalid requests fail closed (deny).
 func (e *Engine) Evaluate(req Request) Decision {
+	normalized, d, valid := e.eval(req)
+	if e != nil && e.audit != nil {
+		if valid {
+			e.audit.Log(DecisionEvent(normalized, d))
+		} else {
+			e.audit.Log(DecisionEvent(req, d))
+		}
+	}
+	return d
+}
+
+// Check evaluates one request without writing to the audit log. The data
+// plane uses Check on the agent and reports the decision to the relay, which
+// writes the single audit event. The admin console also uses Check to test
+// proposed traffic without creating a decision event. Invalid requests fail
+// closed (deny).
+func (e *Engine) Check(req Request) Decision {
+	_, d, _ := e.eval(req)
+	return d
+}
+
+func (e *Engine) eval(req Request) (Request, Decision, bool) {
 	normalized, err := normalizeRequest(req)
 	if err != nil {
-		d := Decision{Allow: false, Reason: "invalid request: " + err.Error()}
-		e.log(req, d)
-		return d
+		return Request{}, Decision{Allow: false, Reason: "invalid request: " + err.Error()}, false
 	}
 
 	var rules []compiledRule
@@ -265,27 +359,25 @@ func (e *Engine) Evaluate(req Request) Decision {
 			continue
 		}
 		if cr.rule.Effect == Deny {
-			d := Decision{Allow: false, RuleID: cr.rule.ID, Reason: "matched deny rule " + cr.rule.ID}
-			e.log(normalized, d)
-			return d
+			return normalized, Decision{Allow: false, RuleID: cr.rule.ID, Reason: "matched deny rule " + cr.rule.ID}, true
 		}
 		if allowRule == "" {
 			allowRule = cr.rule.ID
 		}
 	}
 	if allowRule != "" {
-		d := Decision{Allow: true, RuleID: allowRule, Reason: "matched allow rule " + allowRule}
-		e.log(normalized, d)
-		return d
+		return normalized, Decision{Allow: true, RuleID: allowRule, Reason: "matched allow rule " + allowRule}, true
 	}
-	d := Decision{Allow: false, Reason: "default deny: no matching allow rule"}
-	e.log(normalized, d)
-	return d
+	return normalized, Decision{Allow: false, Reason: "default deny: no matching allow rule"}, true
 }
 
-func (e *Engine) log(req Request, d Decision) {
-	if e == nil || e.audit == nil {
-		return
+// DecisionEvent builds the canonical audit record for one policy decision.
+// The policy engine and the relay use it so locally evaluated and
+// agent-reported decisions have the same shape. Valid requests are normalized
+// before formatting; invalid requests still produce a safe deny record.
+func DecisionEvent(req Request, d Decision) audit.Event {
+	if norm, err := normalizeRequest(req); err == nil {
+		req = norm
 	}
 	target := req.Host
 	if target == "" {
@@ -308,19 +400,68 @@ func (e *Engine) log(req Request, d Decision) {
 	} else if !d.Allow {
 		detail += " default-deny"
 	}
-	e.audit.Log(audit.Event{
+	return audit.Event{
 		Event:   "policy.decision",
 		Outcome: outcome,
-		Actor:   req.Subject,
+		Actor:   strings.Join(requestSubjects(req), ","),
 		Detail:  detail,
-	})
+	}
+}
+
+// CleanSubjects validates and deduplicates a subject list. The result is
+// empty when subjects is empty. Each kept subject is 1-256 bytes without
+// control characters, and at most MaxSubjects values are allowed.
+func CleanSubjects(subjects []string) ([]string, error) {
+	out := make([]string, 0, len(subjects))
+	seen := make(map[string]bool, len(subjects))
+	for _, s := range subjects {
+		if s == "" {
+			continue
+		}
+		if len(s) > 256 || hasControl(s) {
+			return nil, errors.New("subject is invalid")
+		}
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) > MaxSubjects {
+		return nil, fmt.Errorf("too many subjects (max %d)", MaxSubjects)
+	}
+	return out, nil
+}
+
+// requestSubjects returns the deduplicated subjects of a request, with the
+// legacy Subject field first.
+func requestSubjects(req Request) []string {
+	out := make([]string, 0, 1+len(req.Subjects))
+	seen := make(map[string]bool, 1+len(req.Subjects))
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(req.Subject)
+	for _, s := range req.Subjects {
+		add(s)
+	}
+	return out
 }
 
 func (cr *compiledRule) matches(req Request) bool {
 	subjectOK := false
-	for _, re := range cr.subjects {
-		if re.MatchString(req.Subject) {
-			subjectOK = true
+	for _, s := range req.Subjects {
+		for _, re := range cr.subjects {
+			if re.MatchString(s) {
+				subjectOK = true
+				break
+			}
+		}
+		if subjectOK {
 			break
 		}
 	}
@@ -392,12 +533,16 @@ func (r Request) addr() (netip.Addr, bool) {
 }
 
 func normalizeRequest(req Request) (Request, error) {
-	if req.Subject == "" {
+	subjects := requestSubjects(req)
+	if len(subjects) == 0 {
 		return req, errors.New("subject is required")
 	}
-	if len(req.Subject) > 256 || hasControl(req.Subject) {
-		return req, errors.New("subject is invalid")
+	clean, err := CleanSubjects(subjects)
+	if err != nil {
+		return req, err
 	}
+	req.Subjects = clean
+	req.Subject = clean[0]
 	if req.Port < 1 || req.Port > 65535 {
 		return req, errors.New("port must be 1-65535")
 	}

@@ -364,6 +364,9 @@ func proxyOpenStatus(err error) int {
 	}
 	var oe *openError
 	if errors.As(err, &oe) {
+		if oe.code == "policy_denied" {
+			return http.StatusForbidden
+		}
 		msg := strings.ToLower(oe.code + " " + oe.msg)
 		if strings.Contains(msg, "timeout") || strings.Contains(msg, "timed out") {
 			return http.StatusGatewayTimeout

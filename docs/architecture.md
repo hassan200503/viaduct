@@ -73,6 +73,10 @@ session (fail closed). Read and write deadlines are always set.
 | `AGENT_STATS` | 17 | agent → relay | counters for the dashboard (no payload data) |
 | `SHUTDOWN` | 18 | reserved | not used in v1 |
 | `SESSION_ACK` | 19 | agent -> client | new session installed; client may switch keys |
+| `CONTROL` | 20 | client -> relay | operator node switch request |
+| `WINDOW_UPDATE` | 21 | both | encrypted per-channel credit |
+| `POLICY` | 22 | relay -> agent | chunked policy snapshot with digest |
+| `POLICY_DECISION` | 23 | agent -> relay | allow or deny report for one open |
 
 ### 2.3 Authentication handshake
 
@@ -160,6 +164,15 @@ that with its own state and sends `STATUS` JSON to the Client every 2 s. The
 Client merges its local state with the latest Relay status for the dashboard.
 The Relay's health/status HTTP listener binds to loopback by default.
 
+When egress policy is enforced (ADR 0010), the Relay maps each client token to
+authenticated subjects and overwrites `SESSION_INIT.Subjects` before forwarding.
+After `AUTH_OK` it streams the policy snapshot to agents in `POLICY` chunks.
+The active agent resolves the target, evaluates every candidate address and
+sends one `POLICY_DECISION` before dialing. The Relay writes a
+`policy.decision` audit event and exposes `policy` in `STATUS` and `/status`.
+The client keeps the latest `STATUS` snapshot and uses it to suppress direct
+fallback while enforcement is fresh.
+
 ### 2.6 Optional TUN front end (Windows)
 
 `viaduct tun` turns the SOCKS5 UDP path into an OS-wide route for apps that
@@ -219,7 +232,13 @@ end-to-end TUN validation still requires an elevated run.
   Relay can deny service, drop/reorder frames (which fails closed), or lie in
   `STATUS`; it cannot read or forge proxied payloads without the E2E key.
 - **Endpoint trust:** a compromised client or node host can read traffic at the
-  endpoint. This system does not defend against a compromised endpoint.
+  endpoint. This system does not defend against a compromised endpoint. The
+  active agent is the policy enforcement point, so a compromised agent can
+  ignore policy and send false decision reports.
+- **Policy enforcement:** the Relay is the policy administrator (subjects,
+  snapshots, audit) and the active agent is the enforcement point. Policy is
+  evaluated per connection, not per packet. Enforcing Relays reject outdated
+  agents and clients that do not advertise `policy-v1`.
 - **No traffic obfuscation:** TLS is visible as TLS. This is not a censorship
   circumvention or DPI-evasion product.
 - **Operational controls (0.2.0):** failed token proofs and failed relay
@@ -236,8 +255,10 @@ end-to-end TUN validation still requires an elevated run.
 - Not multi-user or multi-tenant yet: the current build has one Relay role
   with one client slot and a queue of enrolled nodes, one shared E2E key per
   enrollment group and shared role tokens. OIDC login and RBAC exist for the
-  optional admin plane (ADR 0009); per-user identity and policy on client
-  traffic remain planned in [`docs/enterprise-plan.md`](enterprise-plan.md).
+  optional admin plane (ADR 0009). Egress policy is enforced per connection by
+  the active agent (ADR 0010); client policy subjects come from bearer tokens,
+  not per-user OIDC login, and there is no device attestation. Remaining
+  roadmap items are in [`docs/enterprise-plan.md`](enterprise-plan.md).
 - SOCKS5 `CONNECT` and `UDP ASSOCIATE` are supported; `BIND` is rejected.
 - The bundled TUN front end is Windows-only, IPv4-only and split: UDP goes
   through the node, TCP goes direct. It needs administrator rights and is not

@@ -25,6 +25,7 @@ import (
 	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/link"
 	"github.com/hassan200503/viaduct/internal/netif"
+	"github.com/hassan200503/viaduct/internal/policy"
 	"github.com/hassan200503/viaduct/internal/status"
 	"github.com/hassan200503/viaduct/internal/version"
 )
@@ -72,6 +73,19 @@ type Agent struct {
 	// egress pins target and probe dials to a physical adapter when the
 	// agent shares a machine with the TUN front end.
 	egress *netif.Binder
+
+	// Data-plane egress policy pushed by the relay. policyMu guards the
+	// enforcement flag, the compiled engine and chunk assembly. The engine
+	// pointer is swapped atomically under the lock and never mutated.
+	policyMu            sync.RWMutex
+	policyEnforced      bool
+	policyEngine        *policy.Engine
+	policyDigest        string
+	policyPendingDigest string
+	policyPendingSeq    int
+	policyPending       []byte
+	policyAllows        atomic.Uint64
+	policyDenies        atomic.Uint64
 
 	mu     sync.Mutex
 	tunnel *tunnel
@@ -159,6 +173,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		attempt = 0
 		a.connected.Store(true)
 		a.log.Info("relay connected", "relay", lnk.RemoteAddr())
+		// Every relay connection starts with no loaded policy. When the relay
+		// enforces policy it pushes a snapshot before this agent is paired;
+		// shares are denied with policy_not_ready until that snapshot lands.
+		a.setPolicyMode(info.OK.PolicyEnforced)
 
 		t := newTunnel(ctx, a, lnk, info.Heartbeat)
 		a.mu.Lock()
@@ -200,6 +218,15 @@ func (a *Agent) snapshot() status.AgentStats {
 		Version:        version.Version,
 		Runtime:        status.ReadRuntime(),
 		At:             time.Now().UTC(),
+		PolicyAllows:   a.policyAllows.Load(),
+		PolicyDenies:   a.policyDenies.Load(),
+	}
+	if enforced, engine, digest := a.currentPolicy(); enforced {
+		st.PolicyEnforced = true
+		st.PolicyDigest = digest
+		if engine != nil {
+			st.PolicyRules = engine.RuleCount()
+		}
 	}
 	if state := a.egressState.Load(); state >= 0 {
 		ok := state == 1

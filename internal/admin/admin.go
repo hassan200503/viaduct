@@ -4,6 +4,7 @@
 package admin
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -33,6 +34,7 @@ const (
 	stateTTL          = 10 * time.Minute
 	maxSessionCount   = 10000
 	maxPolicyBody     = 2 << 20
+	maxPolicyCheckReq = 16 << 10
 )
 
 // Principal is an authenticated administrator.
@@ -149,6 +151,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleMe(w, r)
 	case "/admin/api/policies":
 		s.handlePolicies(w, r)
+	case "/admin/api/policies/check":
+		s.handlePolicyCheck(w, r)
 	default:
 		s.writeError(w, http.StatusNotFound, "not found")
 	}
@@ -568,6 +572,75 @@ func (s *Server) putPolicies(w http.ResponseWriter, r *http.Request, sess *sessi
 	s.auditEvent("admin.policy_updated", "ok", actor, strings.Join(sess.Roles, ","), remote,
 		fmt.Sprintf("rules=%d", len(set.Rules)))
 	s.writeJSON(w, http.StatusOK, s.engine.Snapshot())
+}
+
+// policyCheckResponse marks a simulation result so it is never mistaken for a
+// live decision. Simulated checks are not written to the audit log; real
+// decisions arrive from agents through the relay.
+type policyCheckResponse struct {
+	DryRun   bool            `json:"dry_run"`
+	Decision policy.Decision `json:"decision"`
+}
+
+// handlePolicyCheck evaluates a hypothetical request against the current
+// policy without opening a connection or recording a decision. It is a read
+// permission endpoint: viewers may test what a subject is allowed to reach.
+func (s *Server) handlePolicyCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	sess := s.sessionFrom(r)
+	if sess == nil {
+		s.writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if !rbac.HasPermission(sess.Roles, rbac.PermPolicyRead) {
+		s.auditEvent("admin.access_denied", "denied", actorOfSession(sess), strings.Join(sess.Roles, ","), remoteHost(r), "perm="+rbac.PermPolicyRead+" path=/admin/api/policies/check")
+		s.writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	remote := remoteHost(r)
+	actor := actorOfSession(sess)
+	roles := strings.Join(sess.Roles, ",")
+	if !originAllowed(r) {
+		s.auditEvent("admin.origin_denied", "denied", actor, roles, remote, "path=/admin/api/policies/check")
+		s.writeError(w, http.StatusForbidden, "cross-origin request rejected")
+		return
+	}
+	if !s.validCSRF(r, sess) {
+		s.auditEvent("admin.csrf_failed", "denied", actor, roles, remote, "path=/admin/api/policies/check")
+		s.writeError(w, http.StatusForbidden, "CSRF token is missing or invalid")
+		return
+	}
+	ct := r.Header.Get("Content-Type")
+	if mt, _, err := mime.ParseMediaType(ct); err != nil || mt != "application/json" {
+		s.writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyCheckReq+1))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "could not read request body")
+		return
+	}
+	if len(body) > maxPolicyCheckReq {
+		s.writeError(w, http.StatusRequestEntityTooLarge, "simulation request is too large")
+		return
+	}
+	var req policy.Request
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid request JSON")
+		return
+	}
+	if err := ensureJSONEOF(dec); err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid request JSON")
+		return
+	}
+	decision := s.engine.Check(req)
+	s.writeJSON(w, http.StatusOK, policyCheckResponse{DryRun: true, Decision: decision})
 }
 
 func ensureJSONEOF(dec *json.Decoder) error {

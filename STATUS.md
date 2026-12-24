@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-23. Version: 0.2.0-dev (pre-1.0).
+Updated: 2026-12-24. Version: 0.2.0-dev (pre-1.0).
 
 Viaduct is a self-hosted, end-to-end encrypted access and egress tunnel. It is
 usable now for single users and small labs. It is **not** yet enterprise-ready,
@@ -20,13 +20,23 @@ audited or certified. This page lists what exists and what is still missing.
   refresh via `POST /node-key` (ADR 0006).
 - Deny-by-default policy engine with subject/destination rules, explicit
   deny precedence and audit of every allow/deny decision (ADR 0007).
+- Data-plane egress policy enforcement (ADR 0010): the relay binds client
+  tokens to authenticated subjects and pushes digested policy snapshots to
+  agents. The active agent evaluates the resolved destination for each open,
+  reports every decision for relay audit, and denies with `policy_denied`.
+  Denied connections and tunnels while relay status says enforcement is on
+  never fall back to a direct connection. Outdated agents and clients are
+  rejected by an enforcing relay. The relay writes one `policy.decision`
+  audit record per connection with the authenticated actor. Relay and client
+  dashboards show policy status.
 - Append-only hash-chained JSONL audit log with offline verification
   (`viaduct audit verify`) and legacy-prefix support (ADR 0008).
 - Optional admin plane (ADR 0009): OIDC authorization code + PKCE login,
   RS256 ID token verification, RBAC roles (viewer, auditor, operator, admin,
   owner), server-side sessions, CSRF and Origin checks, policy GET/PUT API,
-  static console, and audit of every admin action. Non-loopback admin
-  listeners require TLS; the admin block requires `audit_log`.
+  a dry-run policy check API, static console with a connection test form,
+  and audit of every admin action. Non-loopback admin listeners require TLS;
+  the admin block requires `audit_log`.
 - Per-IP auth/dashboard failure limiting, opt-in geolocation, dashboard TLS
   or explicit plain-HTTP opt-in.
 - CI: gofmt, vet, build, race tests, govulncheck, cross-compilation, CodeQL,
@@ -46,6 +56,13 @@ audited or certified. This page lists what exists and what is still missing.
   wildcards, CIDRs, port ranges, protocol checks, validation, atomic save and
   audit of every decision. Audit tests cover chain creation, resume, tamper
   detection, legacy prefixes and offline verification.
+- Data-plane policy tests cover config validation, snapshot chunk assembly
+  and rejection, forged subject overwrite, allow and default-deny decisions,
+  single audit records, counters, relay sync status, legacy peer rejection,
+  SOCKS/HTTP denial mapping, and integration tests for allow, default deny,
+  forged subjects and no direct fallback when the tunnel is lost. The policy
+  enforcement integration tests run against a real relay, agent, client and
+  origin over loopback.
 - Admin tests use a local fake OIDC provider and cover login/PKCE, token
   signature/issuer/audience/nonce/expiry checks, rejected algorithms, role
   mapping and default role, RBAC deny on policy writes, CSRF and Origin
@@ -54,14 +71,17 @@ audited or certified. This page lists what exists and what is still missing.
 
 ## Not yet done
 
-- Phase 2 remaining: data-plane policy enforcement (Phase 3 work) is not
-  done. The admin console edits policy and saves it, but client traffic is
-  not filtered by policy yet. Admin gaps: no local break-glass login, sessions
-  are in memory (a restart signs everyone out), no durable session
-  revocation, no audit read/node/role API, and the console edits policy JSON
-  rather than per-rule forms.
-- Phase 3: policy enforcement in the data plane, multi-relay failover,
-  backup/restore tooling.
+- Policy limits: the active agent is the enforcement point, so a compromised
+  agent can dial any destination and lie in its decision report. The relay
+  cannot verify target dials without seeing payloads. Client identity is a
+  bearer token mapped to subjects; there is no device attestation or per-user
+  login on the data path. Policy is enforced per connection, not per packet.
+- Admin gaps: no local break-glass login, sessions are in memory (a restart
+  signs everyone out), no durable session revocation, no audit read/node/role
+  API, and the console edits policy JSON rather than per-rule forms.
+- Phase 3 remaining: multi-relay registration, graceful drain and session
+  migration; backup/restore tooling; workload identity (CI OIDC/mTLS); signed
+  audit checkpoints and decision receipts; resumable streams.
 - Phase 4: service installers, signed auto-update, guided onboarding.
 - Phase 5: sustained load/soak numbers, external penetration test, SBOM,
   signed releases.

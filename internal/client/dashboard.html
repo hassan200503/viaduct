@@ -440,6 +440,7 @@
         <div class="kv-row"><span>Windows proxy</span><span id="systemProxyState">disabled</span></div>
         <div class="kv-row"><span>Env proxy</span><span id="systemEnvProxyState">disabled</span></div>
         <div class="kv-row"><span>Path policy</span><span id="connectPolicy">tunnel_fallback</span></div>
+        <div class="kv-row"><span>Egress policy</span><span id="policyState">not configured</span></div>
         <div class="kv-row"><span>Traffic path</span><span id="activePath">idle</span></div>
         <div class="kv-row"><span>Direct fallbacks</span><span id="directFallbacks">0</span></div>
         <div class="kv-row"><span>Remote DNS</span><span>agent</span></div>
@@ -715,6 +716,11 @@
     setText("systemProxyState", d.system_proxy ? (d.system_proxy_active ? "active" : "error") : "disabled");
     setText("systemEnvProxyState", d.system_env_proxy ? (d.system_env_proxy_active ? "active" : "error") : "disabled");
     setText("connectPolicy", d.connect_policy || "tunnel_fallback");
+    var pol = d.relay && d.relay.policy ? d.relay.policy : null;
+    if (!pol) setText("policyState", "not configured");
+    else if (!pol.enforced) setText("policyState", "loaded, not enforced");
+    else if (pol.synced) setText("policyState", "enforced (" + (pol.rules || 0) + (pol.rules === 1 ? " rule)" : " rules)"));
+    else setText("policyState", "enforced (awaiting agent sync)");
     var path = d.active_path || "idle";
     if (path === "pc_direct") path = "PC direct" + (d.path_reason ? " (" + d.path_reason + ")" : "");
     else if (path === "tunnel") path = "phone tunnel";

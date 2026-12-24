@@ -99,8 +99,9 @@ review (CSRF, session handling, TLS, cookie flags).
   sharing.
 - No console UI for individual rule editing; the console edits policy JSON.
 - No audit read API, node/enrollment API or role management API yet.
-- Data-plane enforcement is still Phase 3 work. The admin API changes the
-  policy engine and file, but client traffic is not filtered by it yet.
+- Data-plane enforcement was not part of this ADR; ADR 0010 added it later.
+  The admin API changes the policy engine and file, and the relay then pushes
+  the new snapshot to agents.
 - No SCIM, group sync or workload identity login for the admin plane.
 
 ## Consequences

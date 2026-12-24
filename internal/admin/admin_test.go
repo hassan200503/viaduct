@@ -775,3 +775,86 @@ func TestRBACModel(t *testing.T) {
 		t.Fatalf("unknown role got permissions %v", perms)
 	}
 }
+
+func TestPolicyCheckSimulation(t *testing.T) {
+	e := newTestEnv(t, nil)
+	jsonHeaders := func(csrf string, extra map[string]string) map[string]string {
+		h := map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf, "Origin": e.ts.URL}
+		for k, v := range extra {
+			h[k] = v
+		}
+		return h
+	}
+	csrf := e.loginAdmin("admin@example.com", "viaduct-admins")
+	resp, body := e.req(http.MethodPut, "/admin/api/policies", validPolicy, jsonHeaders(csrf, nil))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT policy = %d %s", resp.StatusCode, body)
+	}
+	check := func(csrf, payload string) (int, policyCheckResponse) {
+		resp, body := e.req(http.MethodPost, "/admin/api/policies/check", payload, jsonHeaders(csrf, nil))
+		var out policyCheckResponse
+		_ = json.Unmarshal([]byte(body), &out)
+		return resp.StatusCode, out
+	}
+	code, out := check(csrf, `{"subjects":["user:alice@example.com","group:eng"],"host":"example.com","ip":"203.0.113.10","port":443,"protocol":"tcp"}`)
+	if code != http.StatusOK || !out.DryRun || !out.Decision.Allow || out.Decision.RuleID != "allow-alice" {
+		t.Fatalf("allowed simulation = %d %+v", code, out)
+	}
+	code, out = check(csrf, `{"subject":"user:bob@example.com","host":"example.com","port":443,"protocol":"tcp"}`)
+	if code != http.StatusOK || !out.DryRun || out.Decision.Allow || out.Decision.RuleID != "" {
+		t.Fatalf("denied simulation = %d %+v", code, out)
+	}
+	for _, ev := range e.readAudit() {
+		if ev.Event == "policy.decision" {
+			t.Fatalf("simulation must not record a policy decision: %+v", ev)
+		}
+	}
+
+	// Viewers may simulate (read permission) but the request guards still apply.
+	csrf = e.loginAdmin("viewer@example.com", "viaduct-viewers")
+	if code, out := check(csrf, `{"subjects":["user:alice@example.com"],"host":"example.com","port":443,"protocol":"tcp"}`); code != http.StatusOK || !out.Decision.Allow {
+		t.Fatalf("viewer simulation = %d %+v", code, out)
+	}
+	if resp, _ := e.req(http.MethodGet, "/admin/api/policies/check", "", nil); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET check = %d, want 405", resp.StatusCode)
+	}
+	if resp, _ := e.req(http.MethodPost, "/admin/api/policies/check", `{}`, map[string]string{"Content-Type": "application/json"}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("check without CSRF = %d, want 403", resp.StatusCode)
+	}
+	if resp, _ := e.req(http.MethodPost, "/admin/api/policies/check", `{}`, map[string]string{"Content-Type": "application/json", "X-CSRF-Token": csrf, "Origin": "https://evil.example"}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin check = %d, want 403", resp.StatusCode)
+	}
+	if resp, _ := e.req(http.MethodPost, "/admin/api/policies/check", `{}`, map[string]string{"Content-Type": "text/plain", "X-CSRF-Token": csrf}); resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("check text/plain = %d, want 415", resp.StatusCode)
+	}
+	if resp, _ := e.req(http.MethodPost, "/admin/api/policies/check", `{"host":"example.com","port":443,"extra":true}`, jsonHeaders(csrf, nil)); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("check unknown field = %d, want 400", resp.StatusCode)
+	}
+	big := `{"subjects":["user:alice@example.com"],"host":"` + strings.Repeat("a", maxPolicyCheckReq) + `","port":443,"protocol":"tcp"}`
+	if resp, _ := e.req(http.MethodPost, "/admin/api/policies/check", big, jsonHeaders(csrf, nil)); resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized check = %d, want 413", resp.StatusCode)
+	}
+	fresh := newTestEnv(t, nil)
+	if resp, _ := fresh.req(http.MethodPost, "/admin/api/policies/check", `{}`, map[string]string{"Content-Type": "application/json"}); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated check = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestConsoleSimulationUI(t *testing.T) {
+	e := newTestEnv(t, nil)
+	_, html := e.req(http.MethodGet, "/admin/", "", nil)
+	for _, want := range []string{"Test a connection", `id="sim-subjects"`, `id="sim-run"`, `id="sim-result"`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("console HTML missing %q", want)
+		}
+	}
+	_, js := e.req(http.MethodGet, "/admin/assets/app.js", "", nil)
+	for _, want := range []string{"/admin/api/policies/check", "simRunEl.addEventListener", "simResultEl.textContent", "X-CSRF-Token"} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("console JS missing %q", want)
+		}
+	}
+	if strings.Contains(js, "innerHTML") {
+		t.Fatal("console JS must not use innerHTML")
+	}
+}

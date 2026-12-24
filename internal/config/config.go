@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hassan200503/viaduct/internal/auth"
+	"github.com/hassan200503/viaduct/internal/policy"
 	"github.com/hassan200503/viaduct/internal/rbac"
 	"github.com/hassan200503/viaduct/internal/secure"
 )
@@ -25,6 +26,13 @@ const (
 	ConnectPolicyTunnelFallback = "tunnel_fallback"
 	ConnectPolicyDirect         = "direct"
 )
+
+// DefaultClientSubject is the subject assigned to the legacy shared
+// client_token when egress policy identifies clients.
+const DefaultClientSubject = "user:default"
+
+// maxClientIdentities bounds the per-client token table.
+const maxClientIdentities = 10000
 
 // TLSFiles points at the CA and leaf certificate/key used for mTLS.
 type TLSFiles struct {
@@ -69,16 +77,47 @@ type RelayConfig struct {
 	AuthMaxFailures int `json:"auth_max_failures,omitempty"`
 	// AuthFailureWindowSeconds is how long a failure count is kept. Zero
 	// uses the default of 300 seconds. Must be positive.
-	AuthFailureWindowSeconds int               `json:"auth_failure_window_seconds,omitempty"`
-	TLS                      TLSFiles          `json:"tls"`
-	AgentToken               string            `json:"agent_token"`
-	ClientToken              string            `json:"client_token"`
-	LogLevel                 string            `json:"log_level"`
-	Enroll                   *EnrollConfig     `json:"enroll,omitempty"`
-	NodeHealth               *NodeHealthConfig `json:"node_health,omitempty"`
+	AuthFailureWindowSeconds int      `json:"auth_failure_window_seconds,omitempty"`
+	TLS                      TLSFiles `json:"tls"`
+	AgentToken               string   `json:"agent_token"`
+	ClientToken              string   `json:"client_token"`
+	// ClientSubject is the policy subject assigned to the legacy shared
+	// client_token. Empty uses "user:default".
+	ClientSubject string `json:"client_subject,omitempty"`
+	// ClientIdentities maps additional per-client tokens to one or more
+	// policy subjects. A client authenticates by presenting one of these
+	// tokens as client_token; the relay then attaches the listed subjects to
+	// the session. Tokens are never logged.
+	ClientIdentities []ClientIdentity `json:"client_identities,omitempty"`
+	// Policy enables data-plane egress policy enforcement. When absent and
+	// Admin is set, admin.policy_file is used and enforcement is on. When
+	// both are set, Policy.File must name the same file as admin.policy_file.
+	Policy     *PolicyConfig     `json:"policy,omitempty"`
+	LogLevel   string            `json:"log_level"`
+	Enroll     *EnrollConfig     `json:"enroll,omitempty"`
+	NodeHealth *NodeHealthConfig `json:"node_health,omitempty"`
 	// Admin enables the OIDC-protected admin API and console. It requires
 	// audit_log so every admin action is recorded.
 	Admin *AdminConfig `json:"admin,omitempty"`
+}
+
+// ClientIdentity binds one client token to policy subjects. All subjects are
+// attached to the client session; a rule matches when any subject matches.
+type ClientIdentity struct {
+	Subjects []string `json:"subjects"`
+	Token    string   `json:"token"`
+}
+
+// PolicyConfig configures data-plane egress policy enforcement. Agents
+// receive the policy from the relay, evaluate each open, and report every
+// decision for audit.
+type PolicyConfig struct {
+	// File is the policy JSON store. When empty and Admin is set,
+	// admin.policy_file is used. Relative paths resolve against the config.
+	File string `json:"file,omitempty"`
+	// Enforced controls data-plane enforcement. Nil means true. Set false only
+	// to keep a policy store loaded without filtering traffic.
+	Enforced *bool `json:"enforced,omitempty"`
 }
 
 // DefaultAdminSessionTTLSeconds is the default admin session lifetime (8h).
@@ -500,6 +539,9 @@ func LoadRelay(path string) (*RelayConfig, error) {
 	if _, err := auth.DecodeEnvelope(c.ClientToken, auth.TokenLen); err != nil {
 		return nil, fmt.Errorf("config: client_token: %w", err)
 	}
+	if err := validateClientIdentities(&c); err != nil {
+		return nil, err
+	}
 	c.LogLevel = normalizeLogLevel(c.LogLevel)
 	if c.Enroll != nil {
 		if err := validateEnroll(c.Enroll); err != nil {
@@ -517,7 +559,105 @@ func LoadRelay(path string) (*RelayConfig, error) {
 			return nil, err
 		}
 	}
+	if err := validatePolicy(path, &c); err != nil {
+		return nil, err
+	}
 	return &c, nil
+}
+
+// PolicyEnforced reports whether the relay enforces egress policy. It is true
+// when a policy section is present and enforced is not false.
+func (c *RelayConfig) PolicyEnforced() bool {
+	if c == nil || c.Policy == nil {
+		return false
+	}
+	return c.Policy.Enforced == nil || *c.Policy.Enforced
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func validateClientIdentities(rc *RelayConfig) error {
+	subject := strings.TrimSpace(rc.ClientSubject)
+	if subject == "" {
+		subject = DefaultClientSubject
+	}
+	clean, err := policy.CleanSubjects([]string{subject})
+	if err != nil || len(clean) != 1 {
+		return errors.New("config: client_subject is invalid")
+	}
+	rc.ClientSubject = clean[0]
+
+	if len(rc.ClientIdentities) > maxClientIdentities {
+		return fmt.Errorf("config: too many client_identities (max %d)", maxClientIdentities)
+	}
+	agentTok, _ := auth.DecodeEnvelope(rc.AgentToken, auth.TokenLen)
+	clientTok, _ := auth.DecodeEnvelope(rc.ClientToken, auth.TokenLen)
+	seenTokens := map[string]bool{
+		string(agentTok):  true,
+		string(clientTok): true,
+	}
+	for i := range rc.ClientIdentities {
+		ci := &rc.ClientIdentities[i]
+		token, err := auth.DecodeEnvelope(strings.TrimSpace(ci.Token), auth.TokenLen)
+		if err != nil {
+			return fmt.Errorf("config: client_identities[%d].token: %w", i, err)
+		}
+		key := string(token)
+		if seenTokens[key] {
+			return fmt.Errorf("config: client_identities[%d].token duplicates another relay token", i)
+		}
+		seenTokens[key] = true
+		ci.Token = strings.TrimSpace(ci.Token)
+		subjects, err := policy.CleanSubjects(ci.Subjects)
+		if err != nil {
+			return fmt.Errorf("config: client_identities[%d].subjects: %w", i, err)
+		}
+		if len(subjects) == 0 {
+			return fmt.Errorf("config: client_identities[%d].subjects needs at least one subject", i)
+		}
+		ci.Subjects = subjects
+	}
+	return nil
+}
+
+// validatePolicy resolves the policy store and enforces its safety rules. An
+// admin block without an explicit policy section keeps its policy_file and
+// enforces it: an editable policy that filters nothing would be misleading.
+func validatePolicy(configPath string, rc *RelayConfig) error {
+	if rc.Policy == nil && rc.Admin == nil {
+		return nil
+	}
+	resolve := func(p string) string {
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p)
+		}
+		return filepath.Join(filepath.Dir(configPath), filepath.Clean(p))
+	}
+	if rc.Policy == nil {
+		rc.Policy = &PolicyConfig{File: rc.Admin.PolicyFile, Enforced: boolPtr(true)}
+	}
+	p := rc.Policy
+	if p.Enforced == nil {
+		p.Enforced = boolPtr(true)
+	}
+	file := strings.TrimSpace(p.File)
+	if file == "" {
+		if rc.Admin == nil {
+			return errors.New("config: policy.file is required")
+		}
+		file = rc.Admin.PolicyFile
+	}
+	p.File = resolve(file)
+	if rc.Admin != nil {
+		if filepath.Clean(p.File) != filepath.Clean(rc.Admin.PolicyFile) {
+			return errors.New("config: policy.file and admin.policy_file must name the same file")
+		}
+		rc.Admin.PolicyFile = p.File
+	}
+	if strings.TrimSpace(rc.AuditLog) == "" {
+		return errors.New("config: policy requires audit_log so every policy decision is recorded")
+	}
+	return nil
 }
 
 func validateAdmin(configPath string, rc *RelayConfig) error {
@@ -540,10 +680,11 @@ func validateAdmin(configPath string, rc *RelayConfig) error {
 	if a.TLSCert != "" {
 		a.TLSCert = resolve(a.TLSCert)
 		a.TLSKey = resolve(a.TLSKey)
-		for name, p := range map[string]string{"admin.tls_cert": a.TLSCert, "admin.tls_key": a.TLSKey} {
-			if _, err := os.Stat(p); err != nil {
-				return fmt.Errorf("config: %s: %w", name, err)
-			}
+		if _, err := os.Stat(a.TLSCert); err != nil {
+			return fmt.Errorf("config: admin.tls_cert: %w", err)
+		}
+		if _, err := os.Stat(a.TLSKey); err != nil {
+			return fmt.Errorf("config: admin.tls_key: %w", err)
 		}
 	} else if err := requireLoopback("admin.listen", a.Listen); err != nil {
 		return errors.New("config: admin.listen needs admin.tls_cert and admin.tls_key for a non-loopback address")

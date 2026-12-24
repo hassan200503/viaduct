@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hassan200503/viaduct/internal/netif"
+	"github.com/hassan200503/viaduct/internal/policy"
 	"github.com/hassan200503/viaduct/internal/proto"
 	"github.com/hassan200503/viaduct/internal/secure"
 )
@@ -45,6 +46,12 @@ type tunnel struct {
 	writeMu sync.Mutex
 	flow    atomic.Bool
 	session atomic.Pointer[secure.Session]
+
+	// subjects are the authenticated policy subjects carried by SESSION_INIT.
+	// Channels copy the list when they open so a later session cannot change
+	// an in-flight open's identity.
+	subjectMu sync.RWMutex
+	subjects  []string
 
 	chMu     sync.Mutex
 	channels map[uint32]*channel
@@ -151,8 +158,10 @@ func (t *tunnel) handle(f proto.Frame) error {
 		return t.onSessionInit(f)
 	case proto.TStatus:
 		return nil
+	case proto.TPolicy:
+		return t.onPolicy(f)
 	case proto.THello, proto.TAuthChallenge, proto.TAuthResponse, proto.TAuthOK, proto.TAuthErr,
-		proto.TSessionAck, proto.TAgentStats, proto.TShutdown:
+		proto.TSessionAck, proto.TAgentStats, proto.TPolicyDecision, proto.TShutdown:
 		return fmt.Errorf("agent: unexpected control frame %s", f.Type)
 	}
 
@@ -193,6 +202,7 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 		return errors.New("agent: invalid PEER_READY")
 	}
 	t.failAll("pairing reset")
+	t.setSubjects(nil)
 	t.a.sessionActive.Store(false)
 	t.a.log.Info("pairing ready; waiting for session")
 	return nil
@@ -204,8 +214,41 @@ func (t *tunnel) onPeerLost(f proto.Frame) error {
 	}
 	t.failAll("client lost")
 	t.session.Store(nil)
+	t.setSubjects(nil)
 	t.a.sessionActive.Store(false)
 	t.a.log.Info("client lost")
+	return nil
+}
+
+func (t *tunnel) setSubjects(subjects []string) {
+	t.subjectMu.Lock()
+	t.subjects = subjects
+	t.subjectMu.Unlock()
+}
+
+func (t *tunnel) currentSubjects() []string {
+	t.subjectMu.RLock()
+	defer t.subjectMu.RUnlock()
+	if len(t.subjects) == 0 {
+		return nil
+	}
+	return append([]string(nil), t.subjects...)
+}
+
+// onPolicy applies one policy chunk pushed by the relay. A malformed or
+// inconsistent chunk closes the tunnel, which forces a fresh authenticated
+// connection and a complete resend.
+func (t *tunnel) onPolicy(f proto.Frame) error {
+	if f.IsEncrypted() || f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxPolicyFramePayload {
+		return errors.New("agent: invalid POLICY")
+	}
+	var chunk proto.PolicyChunk
+	if err := proto.Unmarshal(f.Payload, &chunk); err != nil {
+		return err
+	}
+	if err := t.a.applyPolicyChunk(chunk); err != nil {
+		return fmt.Errorf("agent: policy: %w", err)
+	}
 	return nil
 }
 
@@ -228,6 +271,14 @@ func (t *tunnel) onSessionInit(f proto.Frame) error {
 	if err != nil || len(id) != secure.SessionIDLen {
 		return errors.New("agent: malformed session id")
 	}
+	// Subjects are written by the relay from the authenticated client token.
+	// An older relay sends none; that is accepted so legacy tunnels keep
+	// working, and policy enforcement (which requires a newer relay) still
+	// denies an empty subject list by default.
+	subjects, err := policy.CleanSubjects(init.Subjects)
+	if err != nil {
+		return fmt.Errorf("agent: session subjects: %w", err)
+	}
 	sess, err := secure.NewSession(e2eKey, id, "agent")
 	if err != nil {
 		return err
@@ -235,6 +286,7 @@ func (t *tunnel) onSessionInit(f proto.Frame) error {
 	t.failAll("new session")
 	flowOn := init.FlowControl
 	t.flow.Store(flowOn)
+	t.setSubjects(subjects)
 	t.writeMu.Lock()
 	t.session.Store(sess)
 	ack := proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID, FlowControl: flowOn, KeyID: keyID}
@@ -261,7 +313,7 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 		return t.openError(ch, "unsupported_network", "only tcp and udp are supported")
 	}
 	host := strings.TrimSpace(req.Host)
-	if host == "" || req.Port < 1 || req.Port > 65535 {
+	if host == "" || len(host) > 253 || req.Port < 1 || req.Port > 65535 {
 		return t.openError(ch, "bad_request", "invalid host or port")
 	}
 	sess := t.session.Load()
@@ -311,7 +363,51 @@ func (t *tunnel) dialChannel(c *channel, host string, port int, network string) 
 	if srv := t.a.cfg.DNSServer; srv != "" {
 		d.Resolver = dnsResolverBound(srv, t.a.egress)
 	}
-	conn, err := d.DialContext(t.ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
+	dialAddr := net.JoinHostPort(host, strconv.Itoa(port))
+	if enforced, engine, _ := t.a.currentPolicy(); enforced {
+		if engine == nil {
+			// The relay requires policy but its snapshot has not arrived yet.
+			// Fail closed without a decision record: no policy was evaluated.
+			t.policyError(c, "policy_not_ready: egress policy is not loaded on the agent")
+			return
+		}
+		cands, err := resolveTarget(host, d.Resolver)
+		if err != nil {
+			_ = t.sendEncrypted(proto.TOpenErr, c.id, proto.Marshal(proto.OpenReply{
+				Code: "dial_failed", Message: truncate(err.Error(), 300),
+			}), c.session)
+			c.close()
+			return
+		}
+		subjects := c.subjects
+		dec, chosen, decisionIP := evaluateCandidates(subjects, host, port, network, cands, engine)
+		report := proto.PolicyDecision{
+			Subjects: subjects, Host: host, IP: decisionIP, Port: port, Protocol: network,
+			Allow: dec.Allow, RuleID: dec.RuleID, Reason: dec.Reason,
+		}
+		// Report before dialing: with policy enforced, an allowed connection
+		// must be recorded even if the target dial later fails.
+		if err := t.sendJSON(proto.TPolicyDecision, report); err != nil {
+			t.a.log.Warn("policy decision report failed; closing channel", "host", host, "port", port, "err", err)
+			c.close()
+			return
+		}
+		if dec.Allow {
+			t.a.policyAllows.Add(1)
+		} else {
+			t.a.policyDenies.Add(1)
+			reason := dec.Reason
+			if reason == "" {
+				reason = "not allowed by egress policy"
+			}
+			t.policyError(c, reason)
+			return
+		}
+		// Dial the resolved address that was evaluated, not the hostname, so
+		// DNS cannot return a different address after the decision.
+		dialAddr = net.JoinHostPort(chosen.dialIP, strconv.Itoa(port))
+	}
+	conn, err := d.DialContext(t.ctx, network, dialAddr)
 	if err != nil {
 		_ = t.sendEncrypted(proto.TOpenErr, c.id, proto.Marshal(proto.OpenReply{
 			Code: "dial_failed", Message: truncate(err.Error(), 300),
@@ -328,6 +424,15 @@ func (t *tunnel) dialChannel(c *channel, host string, port int, network string) 
 	}
 	go t.writeTarget(c)
 	go t.readTarget(c)
+}
+
+// policyError replies OPEN_ERR with the policy_denied code so the client
+// treats the refusal as final and never retries it over its direct path.
+func (t *tunnel) policyError(c *channel, message string) {
+	_ = t.sendEncrypted(proto.TOpenErr, c.id, proto.Marshal(proto.OpenReply{
+		Code: "policy_denied", Message: truncate(message, 300),
+	}), c.session)
+	c.close()
 }
 
 func (t *tunnel) writeTarget(c *channel) {
@@ -532,12 +637,13 @@ func truncate(s string, n int) string {
 // channel is one proxied TCP stream or UDP target. Its mutex guards conn and
 // the half-close flags; socket I/O happens outside the mutex.
 type channel struct {
-	id      uint32
-	t       *tunnel
-	session *secure.Session
-	udp     bool
-	flow    bool
-	credit  chan struct{}
+	id       uint32
+	t        *tunnel
+	session  *secure.Session
+	udp      bool
+	flow     bool
+	credit   chan struct{}
+	subjects []string
 
 	out  chan writeReq
 	done chan struct{}
@@ -556,12 +662,13 @@ type writeReq struct {
 
 func newChannel(id uint32, t *tunnel, sess *secure.Session, udp bool) *channel {
 	c := &channel{
-		id:      id,
-		t:       t,
-		session: sess,
-		udp:     udp,
-		out:     make(chan writeReq, chanQueueDepth+1),
-		done:    make(chan struct{}),
+		id:       id,
+		t:        t,
+		session:  sess,
+		udp:      udp,
+		subjects: t.currentSubjects(),
+		out:      make(chan writeReq, chanQueueDepth+1),
+		done:     make(chan struct{}),
 	}
 	if !udp && t.flow.Load() {
 		c.flow = true

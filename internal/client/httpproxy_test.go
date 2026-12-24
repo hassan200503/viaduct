@@ -199,6 +199,9 @@ func TestProxyOpenStatus(t *testing.T) {
 	if got := proxyOpenStatus(errOpenTimeout); got != http.StatusGatewayTimeout {
 		t.Fatalf("errOpenTimeout status = %d", got)
 	}
+	if got := proxyOpenStatus(&openError{code: "policy_denied", msg: "default deny"}); got != http.StatusForbidden {
+		t.Fatalf("openError policy_denied status = %d", got)
+	}
 	if got := proxyOpenStatus(&openError{code: "timeout"}); got != http.StatusGatewayTimeout {
 		t.Fatalf("openError timeout status = %d", got)
 	}

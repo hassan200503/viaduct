@@ -25,6 +25,22 @@ const consoleHTML = `<!doctype html>
     <button id="logout" type="button" class="secondary">Sign out</button>
   </div>
   <p id="message" role="status"></p>
+  <h2>Test a connection</h2>
+  <p class="muted">Simulates one open against the saved policy. No connection is made and no decision is logged.</p>
+  <label for="sim-subjects">Subjects (comma separated)</label>
+  <input id="sim-subjects" type="text" autocomplete="off" placeholder="user:alice@example.com, group:eng">
+  <div class="grid">
+    <label for="sim-host">Host<input id="sim-host" type="text" autocomplete="off" placeholder="example.com"></label>
+    <label for="sim-ip">IP (optional)<input id="sim-ip" type="text" autocomplete="off" placeholder="203.0.113.10"></label>
+    <label for="sim-port">Port<input id="sim-port" type="text" inputmode="numeric" autocomplete="off" placeholder="443"></label>
+    <label for="sim-protocol">Protocol
+      <select id="sim-protocol"><option value="tcp">tcp</option><option value="udp">udp</option></select>
+    </label>
+  </div>
+  <div class="row">
+    <button id="sim-run" type="button">Check</button>
+  </div>
+  <p id="sim-result" role="status"></p>
 </div>
 </main>
 <script src="/admin/assets/app.js" defer></script>
@@ -43,6 +59,13 @@ const consoleJS = `(function () {
   var saveEl = document.getElementById("save");
   var logoutEl = document.getElementById("logout");
   var messageEl = document.getElementById("message");
+  var simSubjectsEl = document.getElementById("sim-subjects");
+  var simHostEl = document.getElementById("sim-host");
+  var simIPEl = document.getElementById("sim-ip");
+  var simPortEl = document.getElementById("sim-port");
+  var simProtocolEl = document.getElementById("sim-protocol");
+  var simRunEl = document.getElementById("sim-run");
+  var simResultEl = document.getElementById("sim-result");
 
   function showLogin() {
     statusEl.textContent = "You need to sign in to manage Viaduct.";
@@ -118,6 +141,58 @@ const consoleJS = `(function () {
     }
   });
 
+  simRunEl.addEventListener("click", async function () {
+    simResultEl.textContent = "";
+    simResultEl.className = "";
+    var subjects = simSubjectsEl.value.split(",").map(function (s) {
+      return s.trim();
+    }).filter(function (s) {
+      return s.length > 0;
+    });
+    var host = simHostEl.value.trim();
+    var ip = simIPEl.value.trim();
+    var port = Number(simPortEl.value.trim());
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      simResultEl.textContent = "Port must be a whole number from 1 to 65535.";
+      return;
+    }
+    if (!host && !ip) {
+      simResultEl.textContent = "Enter a host or an IP address.";
+      return;
+    }
+    var payload = { subjects: subjects, host: host, port: port, protocol: simProtocolEl.value };
+    if (ip) { payload.ip = ip; }
+    try {
+      var res = await fetch("/admin/api/policies/check", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "X-CSRF-Token": csrf
+        },
+        body: JSON.stringify(payload)
+      });
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) {
+        simResultEl.textContent = "Check failed: " + (data.error || res.status);
+        return;
+      }
+      var decision = data.decision || {};
+      var target = (host || ip) + ":" + port + " " + payload.protocol;
+      if (decision.allow) {
+        simResultEl.className = "allow";
+        simResultEl.textContent = "Allowed: " + (decision.reason || "matched allow rule") +
+          (decision.rule_id ? " (rule " + decision.rule_id + ")" : "") + " for " + target + ".";
+      } else {
+        simResultEl.className = "deny";
+        simResultEl.textContent = "Denied: " + (decision.reason || "no matching rule") + " for " + target + ".";
+      }
+    } catch (e) {
+      simResultEl.textContent = "Check failed: network error.";
+    }
+  });
+
   logoutEl.addEventListener("click", async function () {
     try {
       await fetch("/admin/logout", {
@@ -161,6 +236,21 @@ h2 { font-size: 1.15rem; margin: 1.5rem 0 0.25rem; }
 }
 button.secondary { background: #334155; color: #e2e8f0; }
 .row { display: flex; gap: 0.75rem; margin-top: 0.75rem; flex-wrap: wrap; }
+label { display: block; font-size: 0.85rem; color: #94a3b8; margin-top: 0.75rem; }
+input, select {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background: #020617;
+  color: #e2e8f0;
+  padding: 0.6rem 0.75rem;
+  font-size: 0.95rem;
+}
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0 0.9rem; }
+.allow { color: #4ade80; font-weight: 600; }
+.deny { color: #f87171; font-weight: 600; }
 textarea {
   width: 100%;
   min-height: 55vh;

@@ -73,6 +73,14 @@ type Server struct {
 	enroll     *enroll.Service
 	audit      *audit.Logger
 	admin      *admin.Server
+	// policy is the active egress policy shared with the admin API. When
+	// policyEnforced is true, agents must apply it and support policy-v1.
+	policy           *policy.Engine
+	policyEnforced   bool
+	clientSubject    string
+	clientIdentities []clientIdentity
+	policyAllows     atomic.Uint64
+	policyDenies     atomic.Uint64
 	// authLimiter throttles failed mTLS token proofs per remote IP;
 	// dashLimiter does the same for failed relay dashboard tokens.
 	authLimiter *failureLimiter
@@ -138,6 +146,12 @@ type attemptRec struct {
 	err string
 }
 
+// clientIdentity is one decoded client token and its policy subjects.
+type clientIdentity struct {
+	token    []byte
+	subjects []string
+}
+
 type peer struct {
 	server *Server
 	role   string
@@ -153,6 +167,16 @@ type peer struct {
 	ready  atomic.Bool
 	sendMu sync.Mutex
 	closed sync.Once
+	// subjects are the authenticated policy subjects for a client session.
+	// The relay writes them into SESSION_INIT so clients cannot choose them.
+	subjects []string
+	// policyCapable records that the peer advertised the policy-v1 feature.
+	policyCapable bool
+	// policySent is the policy digest this connection has received. The
+	// digest is immutable for the connection once pushed.
+	policySent       atomic.Pointer[string]
+	policyPushMu     sync.Mutex
+	policyPushActive atomic.Bool
 
 	// health is the node's own last self-report, recorded from every
 	// AGENT_STATS frame (active and standby alike). It lets the relay see a
@@ -236,23 +260,42 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	clientSubject := strings.TrimSpace(cfg.ClientSubject)
+	if clientSubject == "" {
+		clientSubject = config.DefaultClientSubject
+	}
+	if clean, err := policy.CleanSubjects([]string{clientSubject}); err != nil || len(clean) != 1 {
+		return nil, errors.New("relay: client_subject is invalid")
+	} else {
+		clientSubject = clean[0]
+	}
+	clientIdentities, err := relayClientIdentities(cfg, agentToken, clientToken)
+	if err != nil {
+		return nil, err
+	}
+	policyPath, policyEnforced, err := effectivePolicy(cfg)
+	if err != nil {
+		return nil, err
+	}
 	maxFail, failWindow := cfg.AuthLimit()
 	s := &Server{
-		cfg:         cfg,
-		log:         logger,
-		tlsCfg:      tlsCfg,
-		agentToken:  agentToken,
-		clientTok:   clientToken,
-		start:       time.Now(),
-		authLimiter: newFailureLimiter(maxFail, failWindow),
-		dashLimiter: newFailureLimiter(maxFail, failWindow),
-		conns:       make(map[net.Conn]struct{}),
-		lastSeen:    make(map[string]time.Time),
-		nodeMeta:    make(map[string]*proto.NodeInfo),
-		geoCache:    make(map[string]string),
-		lastAttempt: make(map[string]attemptRec),
-		statusKick:  make(chan struct{}, 1),
-		persistKick: make(chan struct{}, 1),
+		cfg:              cfg,
+		log:              logger,
+		tlsCfg:           tlsCfg,
+		agentToken:       agentToken,
+		clientTok:        clientToken,
+		clientSubject:    clientSubject,
+		clientIdentities: clientIdentities,
+		start:            time.Now(),
+		authLimiter:      newFailureLimiter(maxFail, failWindow),
+		dashLimiter:      newFailureLimiter(maxFail, failWindow),
+		conns:            make(map[net.Conn]struct{}),
+		lastSeen:         make(map[string]time.Time),
+		nodeMeta:         make(map[string]*proto.NodeInfo),
+		geoCache:         make(map[string]string),
+		lastAttempt:      make(map[string]attemptRec),
+		statusKick:       make(chan struct{}, 1),
+		persistKick:      make(chan struct{}, 1),
 	}
 	if cfg.AuditLog != "" {
 		auditLog, err := audit.Open(cfg.AuditLog)
@@ -261,14 +304,27 @@ func New(cfg *config.RelayConfig, logger *slog.Logger) (*Server, error) {
 		}
 		s.audit = auditLog
 	}
+	if policyPath != "" && strings.TrimSpace(cfg.AuditLog) == "" {
+		return nil, errors.New("relay: policy requires audit_log")
+	}
+	var engine *policy.Engine
+	if policyPath != "" {
+		engine, err = loadOrInitPolicy(policyPath, s.audit)
+		if err != nil {
+			return nil, fmt.Errorf("relay: policy: %w", err)
+		}
+		if raw, _ := engine.Raw(); policyEnforced && len(raw) > proto.MaxPolicySize {
+			return nil, fmt.Errorf("relay: policy is %d bytes; agents accept at most %d", len(raw), proto.MaxPolicySize)
+		}
+		s.policy = engine
+		s.policyEnforced = policyEnforced
+	}
 	if cfg.Admin != nil {
 		if s.audit == nil {
 			return nil, errors.New("relay: admin requires audit_log")
 		}
-		engine, err := loadOrInitPolicy(cfg.Admin.PolicyFile, s.audit)
-		if err != nil {
-			return nil, fmt.Errorf("relay: admin policy: %w", err)
-		}
+		// effectivePolicy always yields a store when Admin is set, so engine
+		// is non-nil here.
 		adminSrv, err := admin.New(cfg.Admin, engine, s.audit, logger)
 		if err != nil {
 			return nil, fmt.Errorf("relay: admin: %w", err)
@@ -514,6 +570,67 @@ acceptLoop:
 	return nil
 }
 
+// effectivePolicy resolves the policy store path and whether enforcement is
+// on. An admin section without an explicit policy section keeps its
+// policy_file and enforces it. A policy section without a file falls back to
+// admin.policy_file; when both name a file they must agree.
+func effectivePolicy(cfg *config.RelayConfig) (path string, enforced bool, err error) {
+	switch {
+	case cfg.Policy != nil:
+		path = strings.TrimSpace(cfg.Policy.File)
+		enforced = cfg.Policy.Enforced == nil || *cfg.Policy.Enforced
+		if path == "" && cfg.Admin != nil {
+			path = cfg.Admin.PolicyFile
+		}
+		if path == "" {
+			return "", false, errors.New("relay: policy.file is required")
+		}
+		if cfg.Admin != nil && filepath.Clean(path) != filepath.Clean(cfg.Admin.PolicyFile) {
+			return "", false, errors.New("relay: policy.file and admin.policy_file must name the same file")
+		}
+	case cfg.Admin != nil:
+		path = cfg.Admin.PolicyFile
+		enforced = true
+	}
+	if path == "" && enforced {
+		return "", false, errors.New("relay: policy file is required when enforcement is enabled")
+	}
+	return path, enforced, nil
+}
+
+// relayClientIdentities decodes and validates the per-client token table.
+// Identity tokens must be well formed, distinct from each other and from the
+// agent and legacy client tokens, and carry at least one valid subject.
+func relayClientIdentities(cfg *config.RelayConfig, agentToken, clientToken []byte) ([]clientIdentity, error) {
+	if len(cfg.ClientIdentities) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{
+		string(agentToken):  true,
+		string(clientToken): true,
+	}
+	out := make([]clientIdentity, 0, len(cfg.ClientIdentities))
+	for i, ci := range cfg.ClientIdentities {
+		tok, err := auth.DecodeEnvelope(strings.TrimSpace(ci.Token), auth.TokenLen)
+		if err != nil {
+			return nil, fmt.Errorf("relay: client_identities[%d].token: %w", i, err)
+		}
+		if seen[string(tok)] {
+			return nil, fmt.Errorf("relay: client_identities[%d].token duplicates another relay token", i)
+		}
+		seen[string(tok)] = true
+		subjects, err := policy.CleanSubjects(ci.Subjects)
+		if err != nil {
+			return nil, fmt.Errorf("relay: client_identities[%d].subjects: %w", i, err)
+		}
+		if len(subjects) == 0 {
+			return nil, fmt.Errorf("relay: client_identities[%d].subjects needs at least one subject", i)
+		}
+		out = append(out, clientIdentity{token: tok, subjects: subjects})
+	}
+	return out, nil
+}
+
 // loadOrInitPolicy loads the admin-managed policy file. A missing file is
 // created as an empty deny-by-default policy so a fresh deployment starts
 // closed. An existing but invalid file fails startup instead of silently
@@ -543,6 +660,7 @@ func (s *Server) statusLoop(ctx context.Context, done chan<- struct{}) {
 		// disappear from the dashboard without waiting for the next
 		// reconnect.
 		s.evictRevoked()
+		s.pushPolicyUpdate()
 		s.mu.Lock()
 		client := s.client
 		s.mu.Unlock()
@@ -563,6 +681,96 @@ func (s *Server) statusLoop(ctx context.Context, done chan<- struct{}) {
 		case <-s.statusKick:
 			push()
 		}
+	}
+}
+
+// policyDigestSent reports the policy digest already pushed to this peer.
+func (p *peer) policyDigestSent() string {
+	if v := p.policySent.Load(); v != nil {
+		return *v
+	}
+	return ""
+}
+
+// sendPolicyTo streams the current policy snapshot to an agent as POLICY
+// chunks. The digest is recorded only after the final chunk is written; a
+// failed push leaves the peer unsynced so the caller closes it.
+func (s *Server) sendPolicyTo(p *peer) error {
+	if !s.policyEnforced || s.policy == nil {
+		return nil
+	}
+	if p == nil || p.role != "agent" || !p.policyCapable {
+		return errors.New("relay: agent does not support egress policy")
+	}
+	data, digest := s.policy.Raw()
+	if len(data) == 0 || len(data) > proto.MaxPolicySize {
+		return fmt.Errorf("relay: policy snapshot size %d is out of range", len(data))
+	}
+	p.policyPushMu.Lock()
+	defer p.policyPushMu.Unlock()
+	if p.policyDigestSent() == digest {
+		return nil
+	}
+	seq := 0
+	for off := 0; off < len(data); {
+		end := off + proto.MaxPolicyChunk
+		if end > len(data) {
+			end = len(data)
+		}
+		chunk := proto.PolicyChunk{
+			Digest: digest, Seq: seq, Last: end == len(data), Data: data[off:end],
+		}
+		if err := p.sendJSON(proto.TPolicy, chunk); err != nil {
+			return err
+		}
+		seq++
+		off = end
+	}
+	d := digest
+	p.policySent.Store(&d)
+	s.log.Info("policy sent to agent", "node", p.nodeID, "digest", digest, "bytes", len(data), "chunks", seq)
+	return nil
+}
+
+// pushPolicyUpdate sends the active policy to every ready agent whose last
+// snapshot digest differs. At most one push runs per peer at a time, and a
+// failed push closes the agent so it cannot serve with a stale or missing
+// policy.
+func (s *Server) pushPolicyUpdate() {
+	if !s.policyEnforced || s.policy == nil {
+		return
+	}
+	digest := s.policy.Digest()
+	s.mu.Lock()
+	var agents []*peer
+	if s.agent != nil && s.agent.ready.Load() {
+		agents = append(agents, s.agent)
+	}
+	for _, sp := range s.standbys {
+		if sp.ready.Load() {
+			agents = append(agents, sp)
+		}
+	}
+	s.mu.Unlock()
+	for _, p := range agents {
+		if !p.policyCapable {
+			s.log.Warn("closing agent without policy support", "node", p.nodeID)
+			p.close()
+			continue
+		}
+		if p.policyDigestSent() == digest {
+			continue
+		}
+		if !p.policyPushActive.CompareAndSwap(false, true) {
+			continue
+		}
+		go func(p *peer) {
+			defer p.policyPushActive.Store(false)
+			if err := s.sendPolicyTo(p); err != nil {
+				s.log.Warn("policy push failed; closing agent", "node", p.nodeID, "err", err)
+				p.close()
+			}
+		}(p)
 	}
 }
 
@@ -841,6 +1049,7 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	if err := proto.Unmarshal(f.Payload, &hello); err != nil {
 		return s.authReject(tc, remote, "", "bad_hello", "malformed HELLO")
 	}
+	policyCapable := proto.HasFeature(hello.Features, proto.FeaturePolicyV1)
 	if hello.Version != int(proto.Version) {
 		return s.authReject(tc, remote, hello.Role, "bad_version", "unsupported protocol version")
 	}
@@ -897,11 +1106,26 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	//  - classic shared token: agents/clients of a single-agent deployment.
 	nodeID := ""
 	verified := false
+	var subjects []string
 	if hello.Role == "client" {
 		if hello.NodeID != "" {
 			return s.authReject(tc, remote, hello.Role, "bad_hello", "clients do not carry a node id")
 		}
-		verified = auth.Verify(s.clientTok, hello.Role, challenge, nonce, proof)
+		if auth.Verify(s.clientTok, hello.Role, challenge, nonce, proof) {
+			verified = true
+			subjects = []string{s.clientSubject}
+		} else {
+			// Per-client identities: try every configured token so a client
+			// only presents a proof, never a subject. Constant-time compare
+			// runs for each token; the table is operator-configured.
+			for _, ci := range s.clientIdentities {
+				if auth.Verify(ci.token, hello.Role, challenge, nonce, proof) {
+					verified = true
+					subjects = append([]string(nil), ci.subjects...)
+					break
+				}
+			}
+		}
 	} else if hello.NodeID != "" {
 		if s.enroll == nil {
 			return s.authReject(tc, remote, hello.Role, "auth_failed", "node enrollment not enabled")
@@ -935,11 +1159,29 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	} else if hello.KeyID != "" {
 		return s.authReject(tc, remote, hello.Role, "bad_hello", "only enrolled agents carry a key id")
 	}
+	if s.policyEnforced && !policyCapable {
+		// An agent that cannot evaluate policy, or a client that would fall
+		// back to a direct connection on a policy denial, lets traffic bypass
+		// egress rules. Reject outdated peers until they are updated. This is
+		// not counted as a credential failure, so they do not lock themselves
+		// out after a few reconnect attempts.
+		code, msg := "agent_update_required", "this relay enforces egress policy; update the agent"
+		if hello.Role == "client" {
+			code, msg = "client_update_required", "this relay enforces egress policy; update the client"
+		}
+		s.audit.Log(audit.Event{Event: "auth.failed", Outcome: "denied", Role: hello.Role, Node: nodeID, Remote: ip, Detail: code + ": " + msg})
+		s.sendAuthError(tc, code, msg)
+		return nil, errRejected
+	}
 	s.authLimiter.Reset(ip)
 
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
-	p := &peer{server: s, role: hello.Role, nodeID: nodeID, keyID: keyID, info: hello.NodeInfo, conn: tc, remote: remote, since: time.Now().UTC()}
+	p := &peer{
+		server: s, role: hello.Role, nodeID: nodeID, keyID: keyID, info: hello.NodeInfo,
+		conn: tc, remote: remote, since: time.Now().UTC(),
+		subjects: subjects, policyCapable: policyCapable,
+	}
 	other, replaced, active := s.register(p)
 	s.kickPresence()
 	s.kickStatus()
@@ -954,7 +1196,7 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 		replaced.close()
 	}
 	s.audit.Log(audit.Event{Event: "auth.success", Outcome: "ok", Role: p.role, Node: p.nodeID, Remote: ip, Detail: queueDetail(active, p, s)})
-	okMsg := proto.AuthOK{Version: int(proto.Version), HeartbeatSeconds: heartbeat}
+	okMsg := proto.AuthOK{Version: int(proto.Version), HeartbeatSeconds: heartbeat, PolicyEnforced: s.policyEnforced}
 	if p.role == "agent" && p.nodeID != "" {
 		s.mu.Lock()
 		okMsg.NodeID = p.nodeID
@@ -971,6 +1213,15 @@ func (s *Server) authenticate(tc *tls.Conn) (*peer, error) {
 	if err := p.sendJSON(proto.TAuthOK, okMsg); err != nil {
 		s.drop(p)
 		return nil, err
+	}
+	if p.role == "agent" && s.policyEnforced {
+		// Push the policy before the agent can become ready or be paired, so
+		// no client ever reaches an agent whose policy has not arrived.
+		if err := s.sendPolicyTo(p); err != nil {
+			s.log.Warn("policy push after auth failed; closing agent", "node", p.nodeID, "err", err)
+			s.drop(p)
+			return nil, err
+		}
 	}
 	p.ready.Store(true)
 	// A ready peer changes what the dashboard can show (active/standby
@@ -1325,15 +1576,55 @@ func (s *Server) handle(p *peer, f proto.Frame) error {
 		}
 		s.handleControl(p, req)
 		return nil
+	case proto.TPolicyDecision:
+		return s.handlePolicyDecision(p, f)
 	case proto.THello, proto.TAuthChallenge, proto.TAuthResponse, proto.TAuthOK, proto.TAuthErr:
 		return errors.New("authentication frame after authentication")
-	case proto.TStatus:
-		return errors.New("STATUS is relay-to-client only")
+	case proto.TStatus, proto.TPolicy:
+		return fmt.Errorf("%s is relay-to-peer only", f.Type)
 	case proto.TSessionInit, proto.TSessionAck, proto.TOpen, proto.TOpenOK, proto.TOpenErr, proto.TData, proto.TClose, proto.TWindowUpdate:
 		return s.forward(p, f)
 	default:
 		return fmt.Errorf("unknown frame type %d", f.Type)
 	}
+}
+
+// handlePolicyDecision records one egress decision reported by the agent. The
+// agent already enforced the decision; the relay adds the audit record and
+// dashboard counters. Destination fields can originate from an untrusted
+// client, so they are logged as data and never used for access control.
+func (s *Server) handlePolicyDecision(p *peer, f proto.Frame) error {
+	if p.role != "agent" {
+		return errors.New("POLICY_DECISION from client")
+	}
+	if f.IsEncrypted() || f.Channel != proto.ChannelControl || len(f.Payload) > proto.MaxPolicyDecisionLen {
+		return errors.New("invalid POLICY_DECISION frame")
+	}
+	var rep proto.PolicyDecision
+	if err := proto.Unmarshal(f.Payload, &rep); err != nil {
+		return err
+	}
+	subjects, err := policy.CleanSubjects(rep.Subjects)
+	if err != nil {
+		return fmt.Errorf("POLICY_DECISION subjects: %w", err)
+	}
+	req := policy.Request{
+		Subjects: subjects,
+		Host:     rep.Host,
+		IP:       rep.IP,
+		Port:     rep.Port,
+		Protocol: rep.Protocol,
+	}
+	dec := policy.Decision{Allow: rep.Allow, RuleID: rep.RuleID, Reason: rep.Reason}
+	if s.audit != nil {
+		s.audit.Log(policy.DecisionEvent(req, dec))
+	}
+	if rep.Allow {
+		s.policyAllows.Add(1)
+	} else {
+		s.policyDenies.Add(1)
+	}
+	return nil
 }
 
 func (s *Server) forward(p *peer, f proto.Frame) error {
@@ -1355,6 +1646,9 @@ func (s *Server) forward(p *peer, f proto.Frame) error {
 		if f.IsEncrypted() || f.Channel != proto.ChannelControl {
 			return fmt.Errorf("invalid %s framing", f.Type)
 		}
+		if len(f.Payload) > proto.MaxControlLen {
+			return fmt.Errorf("%s payload too large", f.Type)
+		}
 	} else {
 		if !f.IsEncrypted() {
 			return fmt.Errorf("unencrypted %s frame", f.Type)
@@ -1375,6 +1669,11 @@ func (s *Server) forward(p *peer, f proto.Frame) error {
 		s.log.Debug("frame dropped while unpaired", "from", p.role, "type", f.Type.String())
 		return nil
 	}
+	if f.Type == proto.TSessionInit {
+		if err := rewriteSessionSubjects(&f, p.subjects); err != nil {
+			return fmt.Errorf("SESSION_INIT: %w", err)
+		}
+	}
 	if err := other.send(f); err != nil {
 		s.log.Debug("forward failed; closing receiver", "role", other.role, "err", err)
 		other.close()
@@ -1385,6 +1684,33 @@ func (s *Server) forward(p *peer, f proto.Frame) error {
 	} else {
 		s.bytesClient.Add(uint64(proto.HeaderLen + len(f.Payload)))
 	}
+	return nil
+}
+
+// rewriteSessionSubjects replaces the subjects in a SESSION_INIT payload with
+// those authenticated at the relay, preserving every other field so newer
+// clients may send fields the agent does not know about yet.
+func rewriteSessionSubjects(f *proto.Frame, subjects []string) error {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(f.Payload, &obj); err != nil || obj == nil {
+		return errors.New("malformed payload")
+	}
+	if subjects == nil {
+		subjects = []string{}
+	}
+	rawSubjects, err := json.Marshal(subjects)
+	if err != nil {
+		return err
+	}
+	obj["subjects"] = rawSubjects
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return err
+	}
+	if len(b) > proto.MaxControlLen {
+		return errors.New("payload too large after adding subjects")
+	}
+	f.Payload = b
 	return nil
 }
 
@@ -1531,6 +1857,22 @@ func (s *Server) snapshot() status.RelayStatus {
 		nodes = append(nodes, offline...)
 	}
 	s.mu.Unlock()
+	var policyStatus *status.PolicyStatus
+	if s.policy != nil {
+		ps := &status.PolicyStatus{
+			Enforced: s.policyEnforced,
+			Digest:   s.policy.Digest(),
+			Rules:    s.policy.RuleCount(),
+			Allows:   s.policyAllows.Load(),
+			Denies:   s.policyDenies.Load(),
+		}
+		if agentStats != nil {
+			ps.AgentDigest = agentStats.PolicyDigest
+			ps.Synced = ps.Enforced && agentStats.PolicyEnforced &&
+				ps.AgentDigest != "" && ps.AgentDigest == ps.Digest
+		}
+		policyStatus = ps
+	}
 	return status.RelayStatus{
 		Version:            version.Version,
 		UptimeSeconds:      int64(time.Since(s.start).Seconds()),
@@ -1544,6 +1886,7 @@ func (s *Server) snapshot() status.RelayStatus {
 		Agent:              agentStats,
 		Nodes:              nodes,
 		WizardBaseURL:      s.wizardBase(),
+		Policy:             policyStatus,
 		GeneratedAt:        time.Now().UTC(),
 	}
 }
