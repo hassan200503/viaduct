@@ -23,6 +23,7 @@ import (
 	t2log "github.com/xjasonlyu/tun2socks/v2/log"
 	"github.com/xjasonlyu/tun2socks/v2/metadata"
 	t2proxy "github.com/xjasonlyu/tun2socks/v2/proxy"
+	t2socks5 "github.com/xjasonlyu/tun2socks/v2/proxy/socks5"
 	"github.com/xjasonlyu/tun2socks/v2/tunnel"
 	"golang.org/x/sys/windows"
 	wgtun "golang.zx2c4.com/wireguard/tun"
@@ -87,12 +88,12 @@ func Run(ctx context.Context, cfg *config.TunConfig, logger *slog.Logger) error 
 
 	t2log.SetLogger(t2log.Must(t2log.NewLeveled(t2log.WarnLevel)))
 
-	t2proxyDialer, err := t2proxy.NewSocks5(proxyAddr, proxyUser, proxyPass)
+	t2proxyDialer, err := t2socks5.New(proxyAddr, proxyUser, proxyPass)
 	if err != nil {
 		return fmt.Errorf("tun: proxy: %w", err)
 	}
 	split := &splitDialer{tcp: binder, udp: t2proxyDialer}
-	tunnel.T().SetDialer(split)
+	tunnel.T().SetProxy(split)
 	tunnel.T().SetUDPTimeout(cfg.UDPTimeout())
 
 	wgtun.WintunTunnelType = wintunPool
@@ -176,7 +177,7 @@ func Run(ctx context.Context, cfg *config.TunConfig, logger *slog.Logger) error 
 // the tunnel avoids routing the front end's own traffic through itself.
 type splitDialer struct {
 	tcp *netif.Binder
-	udp t2proxy.Dialer
+	udp t2proxy.Proxy
 }
 
 func (d *splitDialer) DialContext(ctx context.Context, m *metadata.Metadata) (net.Conn, error) {
