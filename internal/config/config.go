@@ -246,7 +246,15 @@ type AgentConfig struct {
 	// it those connections follow the TUN routes and UDP loops through the
 	// tunnel. Empty keeps the default route.
 	EgressInterface string `json:"egress_interface,omitempty"`
-	LogLevel        string `json:"log_level"`
+	// PublicIPLookup enables the opt-in lookup of this machine's public IP
+	// through an echo service (default https://api.ipify.org) for the
+	// dashboard's advisory node address. Off by default: no third-party
+	// request is made unless the operator enables it.
+	PublicIPLookup bool `json:"public_ip_lookup,omitempty"`
+	// PublicIPLookupURL overrides the echo service URL when PublicIPLookup is
+	// enabled. Empty uses the default service.
+	PublicIPLookupURL string `json:"public_ip_lookup_url,omitempty"`
+	LogLevel          string `json:"log_level"`
 }
 
 // ClientConfig configures the client role.
@@ -273,7 +281,14 @@ type ClientConfig struct {
 	//   direct          - only direct connections
 	// Defaults to tunnel_fallback.
 	ConnectPolicy string `json:"connect_policy,omitempty"`
-	LogLevel      string `json:"log_level"`
+	// PublicIPLookup enables the opt-in lookup of this machine's public IP
+	// through an echo service (default https://api.ipify.org) for the
+	// dashboard's advisory node address. Off by default.
+	PublicIPLookup bool `json:"public_ip_lookup,omitempty"`
+	// PublicIPLookupURL overrides the echo service URL when PublicIPLookup is
+	// enabled. Empty uses the default service.
+	PublicIPLookupURL string `json:"public_ip_lookup_url,omitempty"`
+	LogLevel          string `json:"log_level"`
 }
 
 // Defaults for the TUN front end.
@@ -986,6 +1001,12 @@ func LoadAgent(path string) (*AgentConfig, error) {
 		c.EgressProbe = append([]string(nil), DefaultEgressProbe...)
 	}
 	c.EgressInterface = strings.TrimSpace(c.EgressInterface)
+	c.PublicIPLookupURL = strings.TrimSpace(c.PublicIPLookupURL)
+	if c.PublicIPLookupURL != "" {
+		if err := validateProviderURL("public_ip_lookup_url", c.PublicIPLookupURL, true); err != nil {
+			return nil, err
+		}
+	}
 	c.LogLevel = normalizeLogLevel(c.LogLevel)
 	return &c, nil
 }
@@ -1041,6 +1062,12 @@ func LoadClient(path string) (*ClientConfig, error) {
 	}
 	if c.HTTPProxyListen != "" {
 		if err := validateListen("http_proxy_listen", c.HTTPProxyListen); err != nil {
+			return nil, err
+		}
+	}
+	c.PublicIPLookupURL = strings.TrimSpace(c.PublicIPLookupURL)
+	if c.PublicIPLookupURL != "" {
+		if err := validateProviderURL("public_ip_lookup_url", c.PublicIPLookupURL, true); err != nil {
 			return nil, err
 		}
 	}

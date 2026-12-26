@@ -88,6 +88,7 @@ func New(cfg *config.ClientConfig, logger *slog.Logger) (*Client, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	link.SetPublicIPLookup(cfg.PublicIPLookup, cfg.PublicIPLookupURL)
 	token, err := cfg.TokenBytes()
 	if err != nil {
 		return nil, fmt.Errorf("client: token: %w", err)

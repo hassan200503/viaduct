@@ -120,7 +120,10 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
 
 ## Current roadmap state
 
-- Phase 0 (governance, audit, rate limits, opt-in geo, CI security): done.
+- Phase 0 (governance, audit, rate limits, opt-in geo, opt-in public-IP
+  lookup, flaky-test fix, CI security, baseline metrics in `docs/baseline.md`):
+  done locally on `phase0-baseline` (branched from
+  `feat/adr0011-admin-sessions-audit-api` at `10cbb41`; CI/push pending).
 - Phase 1 (security foundations):
   - per-node E2E keys (ADR 0004): done;
   - enrollment + renewal audit events, listener hardening, optional
@@ -171,5 +174,12 @@ Viaduct GraphQL project (see `docs/product-strategy.md`).
   needed and protect the relay host as owner access.
 - Upgrade the relay and clients before rotating nodes to a new key epoch.
   Agents need `ping_url` to pick up rotations.
+- Next slice: Phase 1 demand validation prep (`docs/validation.md` interview
+  script, competitor friction audit, Daraja/Flutterwave confirmation) and
+  Phase 2 foundation fixes (`internal/wan` and `integration/proxy_test.go`
+  per-chunk delay, byte-based auto-tuned flow control, built-in
+  sensitive-destination deny, signed release workflow, security-path
+  coverage). Rotate any relay role tokens and E2E key that appeared in
+  earlier working transcripts before the next live deployment.
 - Keep deployment-specific files out of git. `secrets/` and `run/` are local
   only.

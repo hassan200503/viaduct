@@ -1,6 +1,6 @@
 # Status
 
-Updated: 2026-12-24. Version: 0.2.0-dev (pre-1.0).
+Updated: 2026-12-26. Version: 0.2.0-dev (pre-1.0).
 
 Viaduct is a self-hosted, end-to-end encrypted access and egress tunnel. It is
 usable now for single users and small labs. It is **not** yet enterprise-ready,
@@ -40,13 +40,39 @@ audited or certified. This page lists what exists and what is still missing.
   API for `audit.read`, a static console with policy, connection test, audit
   and break-glass panels, and audit of every admin action. Non-loopback admin
   listeners require TLS; the admin block requires `audit_log`.
-- Per-IP auth/dashboard/admin failure limiting, opt-in geolocation, dashboard
-  TLS or explicit plain-HTTP opt-in.
+- Per-IP auth/dashboard/admin failure limiting, opt-in geolocation, opt-in
+  public-IP echo lookup (`public_ip_lookup`, off by default), dashboard TLS or
+  explicit plain-HTTP opt-in.
+- Reproducible Phase 0 baseline benchmark (`integration/bench_test.go`,
+  results in [`docs/baseline.md`](docs/baseline.md)).
 - CI: gofmt, vet, build, race tests, govulncheck, cross-compilation, CodeQL,
   Dependabot, Docker clean and impaired end-to-end tests.
 
 ## Verified
 
+- Phase 0 baseline verification on 2026-12-26 (Windows `go1.27.5`, branch
+  `phase0-baseline` branched from `feat/adr0011-admin-sessions-audit-api` at
+  `10cbb41`):
+  - `gofmt -l .`: clean; `go vet ./...`: pass; `go build ./...`: pass;
+    `govulncheck ./...`: no vulnerabilities found.
+  - `go test ./... -count=1 -cover`: all packages pass except
+    `TestAndroidScriptShellSyntax` in `internal/nodewizard` (WSL and Git
+    `bash.exe` are blocked inside the Windows sandbox).
+  - `TestUnenforcedPolicyAllowsLegacyClient`: passed 200/200 runs under
+    `-race` after adding `waitListening` in `internal/relay/relay_test.go`.
+  - `go test -race -count=1 ./internal/link ./internal/config ./internal/agent ./internal/client ./internal/relay`: pass.
+  - Baseline numbers recorded in [`docs/baseline.md`](docs/baseline.md):
+    1-stream throughput is 85.46 Mbps (40 ms), 36.24 Mbps (100 ms),
+    18.18 Mbps (200 ms), 12.23 Mbps (300 ms) and 9.19 Mbps (400 ms);
+    fresh-stream loopback added latency is +2.24 ms p50 / +2.31 ms p95;
+    stripped `windows/amd64` binary is 12.70 MiB.
+  - Note: an initial benchmark run with default `tunnel_fallback` silently
+    switched to `pc_direct` at 200 ms+ RTT (`tunnel is not ready`);
+    `bench_test.go` now pins `ConnectPolicy: "tunnel"` and verifies
+    `BytesDown` delta.
+- Not yet proven on 2026-12-26: GitHub CI run for `10cbb41` /
+  `phase0-baseline`, `TestAndroidScriptShellSyntax` on this host (sandbox
+  blocked), Linux/macOS binary sizes, and loss/jitter matrix.
 - Local verification on 2026-12-24: `gofmt`, `go vet`, `go build` and the
   full `go test ./... -count=1` suite pass on the current tree.
 - CI on `main` runs the race suite, `govulncheck` (no known vulnerabilities on

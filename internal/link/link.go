@@ -247,6 +247,33 @@ func selfInfo() *proto.NodeInfo {
 	return ni
 }
 
+// DefaultPublicIPLookupURL is the IP echo service used when the operator opts
+// in to the advisory public-IP lookup.
+const DefaultPublicIPLookupURL = "https://api.ipify.org"
+
+// publicIPOptions is opt-in: by default Viaduct makes no third-party request
+// to discover this machine's public address.
+var publicIPOptions struct {
+	mu      sync.Mutex
+	enabled bool
+	url     string
+}
+
+// SetPublicIPLookup enables or disables the opt-in public IP echo lookup used
+// for the dashboard's advisory node address. An empty url uses the default
+// service. Changing the setting clears the cached address.
+func SetPublicIPLookup(enabled bool, url string) {
+	publicIPOptions.mu.Lock()
+	defer publicIPOptions.mu.Unlock()
+	if publicIPOptions.enabled != enabled || publicIPOptions.url != url {
+		pubIPCache.mu.Lock()
+		pubIPCache.ip, pubIPCache.at = "", time.Time{}
+		pubIPCache.mu.Unlock()
+	}
+	publicIPOptions.enabled = enabled
+	publicIPOptions.url = url
+}
+
 // pubIPCache remembers the last successfully observed public address so a
 // reconnecting node does not hammer the echo service during network flaps.
 var pubIPCache struct {
@@ -259,15 +286,25 @@ var pubIPCache struct {
 // IP echo service. Every failure is non-fatal: the field is advisory and the
 // relay renders an empty address as "-", so a node behind a blocked egress
 // still registers with everything else it knows about itself. A stale value
-// from a previous successful fetch is preferred over an empty one.
+// from a previous successful fetch is preferred over an empty one. The lookup
+// is off unless the operator opts in, and then uses the configured URL.
 func publicIP() string {
+	publicIPOptions.mu.Lock()
+	enabled, target := publicIPOptions.enabled, publicIPOptions.url
+	publicIPOptions.mu.Unlock()
+	if !enabled {
+		return ""
+	}
+	if target == "" {
+		target = DefaultPublicIPLookupURL
+	}
 	pubIPCache.mu.Lock()
 	defer pubIPCache.mu.Unlock()
 	if pubIPCache.ip != "" && time.Since(pubIPCache.at) < time.Hour {
 		return pubIPCache.ip
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("https://api.ipify.org")
+	resp, err := client.Get(target)
 	if err != nil {
 		return pubIPCache.ip
 	}

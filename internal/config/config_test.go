@@ -802,3 +802,50 @@ func TestLoadRelayClientIdentitiesAndPolicy(t *testing.T) {
 		t.Fatalf("bad client_subject error = %v", err)
 	}
 }
+
+func TestLoadPublicIPLookupValidation(t *testing.T) {
+	dir := t.TempDir()
+	agentJSON := func(extra string) string {
+		return `{"role":"agent","relay":"relay.example.com:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(3) + `","e2e_key":"` + testE2EKey(4) + `"` + extra + `}`
+	}
+	clientJSON := func(extra string) string {
+		return `{"role":"client","relay":"127.0.0.1:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(5) + `","e2e_key":"` + testE2EKey(6) + `"` + extra + `}`
+	}
+
+	ag, err := LoadAgent(writeConfig(t, dir, "agent-default.json", agentJSON("")))
+	if err != nil {
+		t.Fatalf("LoadAgent default: %v", err)
+	}
+	if ag.PublicIPLookup || ag.PublicIPLookupURL != "" {
+		t.Fatalf("agent public IP lookup must default off, got enabled=%v url=%q", ag.PublicIPLookup, ag.PublicIPLookupURL)
+	}
+	cl, err := LoadClient(writeConfig(t, dir, "client-default.json", clientJSON("")))
+	if err != nil {
+		t.Fatalf("LoadClient default: %v", err)
+	}
+	if cl.PublicIPLookup || cl.PublicIPLookupURL != "" {
+		t.Fatalf("client public IP lookup must default off, got enabled=%v url=%q", cl.PublicIPLookup, cl.PublicIPLookupURL)
+	}
+
+	for _, url := range []string{"https://echo.example/ip", "http://127.0.0.1:9000/ip"} {
+		if _, err := LoadAgent(writeConfig(t, dir, "agent-ok.json", agentJSON(`,"public_ip_lookup":true,"public_ip_lookup_url":"`+url+`"`))); err != nil {
+			t.Fatalf("LoadAgent(%s): %v", url, err)
+		}
+		if _, err := LoadClient(writeConfig(t, dir, "client-ok.json", clientJSON(`,"public_ip_lookup":true,"public_ip_lookup_url":"`+url+`"`))); err != nil {
+			t.Fatalf("LoadClient(%s): %v", url, err)
+		}
+	}
+
+	for _, bad := range []string{"http://echo.example/ip", "ftp://echo.example/ip", "https://user:pass@echo.example/ip", "https://echo.example/ip#frag"} {
+		if _, err := LoadAgent(writeConfig(t, dir, "agent-bad.json", agentJSON(`,"public_ip_lookup_url":"`+bad+`"`))); err == nil || !strings.Contains(err.Error(), "public_ip_lookup_url") {
+			t.Fatalf("LoadAgent(%s) error = %v, want public_ip_lookup_url error", bad, err)
+		}
+		if _, err := LoadClient(writeConfig(t, dir, "client-bad.json", clientJSON(`,"public_ip_lookup_url":"`+bad+`"`))); err == nil || !strings.Contains(err.Error(), "public_ip_lookup_url") {
+			t.Fatalf("LoadClient(%s) error = %v, want public_ip_lookup_url error", bad, err)
+		}
+	}
+}
