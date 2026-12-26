@@ -120,10 +120,23 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
 
 ## Current roadmap state
 
-- Phase 0 (governance, audit, rate limits, opt-in geo, opt-in public-IP
-  lookup, flaky-test fix, CI security, baseline metrics in `docs/baseline.md`):
-  done locally on `phase0-baseline` (branched from
-  `feat/adr0011-admin-sessions-audit-api` at `10cbb41`; CI/push pending).
+- Phase 1 (demand validation): kit ready in `docs/validation.md` and
+  `docs/research-log.md`; awaiting maintainer interviews (Gate G1: >=12/20 hit
+  problem in last 6 months and >=8/20 agree to try a build). Do not start Phase 3
+  until G1 passes and the maintainer approves.
+- Phase 2 (foundations): largely complete locally on `phase2-foundations`
+  (branched from `phase0-baseline` at `862527e`; CI/push pending):
+  - per-chunk propagation delay in `internal/wan` and `integration/proxy_test.go`,
+    plus throughput floor in `docker/e2e-test.sh`: done;
+  - byte-based auto-tuned flow control (`internal/flow`, 300 ms 1-stream warm
+    142.77 Mbps, legacy peer fallback, fuzzed): done;
+  - built-in sensitive-destination deny (`internal/policy/sensitive.go`): done;
+  - release workflow (`.github/workflows/release.yml`) and `scripts/install.sh`
+    drafted (untagged / unpublished pending approval): done;
+  - simulated loss matrix recorded in `docs/baseline.md`: done (re-measure on
+    Linux `tc netem` before considering QUIC);
+  - coverage raised: `rbac` 100%, `link` 82.8%, `flow` 80.2%, `policy` 86.4%,
+    `wan` 83.2%; remaining gap: `agent` 51.6% and `client` 44.5% (target 70%).
 - Phase 1 (security foundations):
   - per-node E2E keys (ADR 0004): done;
   - enrollment + renewal audit events, listener hardening, optional
@@ -174,12 +187,11 @@ Viaduct GraphQL project (see `docs/product-strategy.md`).
   needed and protect the relay host as owner access.
 - Upgrade the relay and clients before rotating nodes to a new key epoch.
   Agents need `ping_url` to pick up rotations.
-- Next slice: Phase 1 demand validation prep (`docs/validation.md` interview
-  script, competitor friction audit, Daraja/Flutterwave confirmation) and
-  Phase 2 foundation fixes (`internal/wan` and `integration/proxy_test.go`
-  per-chunk delay, byte-based auto-tuned flow control, built-in
-  sensitive-destination deny, signed release workflow, security-path
-  coverage). Rotate any relay role tokens and E2E key that appeared in
-  earlier working transcripts before the next live deployment.
+- Next slice: run maintainer Phase 1 interviews (`docs/validation.md`), push
+  branches for CI + release dry-run verification (with maintainer approval),
+  raise `internal/agent` and `internal/client` coverage to >=70%, and run a
+  real-kernel `tc netem` loss benchmark before deciding on QUIC. Rotate any
+  relay role tokens and E2E key from earlier working transcripts before the
+  next live deployment.
 - Keep deployment-specific files out of git. `secrets/` and `run/` are local
   only.

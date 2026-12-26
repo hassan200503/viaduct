@@ -48,6 +48,9 @@ func startPolicyEnv(t *testing.T, opts policyEnvOpts) *Env {
 	fmt.Sscanf(portStr, "%d", &originPort)
 
 	set := opts.policyFor(host, originPort)
+	// Integration origin runs on loopback; opt in explicitly so the policy
+	// tests exercise rule evaluation (a separate test checks the default block).
+	set.AllowSensitiveDestinations = true
 	if err := policy.SaveFile(filepath.Join(p.dir, "policy.json"), set); err != nil {
 		t.Fatalf("save policy: %v", err)
 	}

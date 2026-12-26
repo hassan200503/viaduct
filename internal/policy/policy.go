@@ -73,8 +73,12 @@ func (r Rule) enabled() bool { return r.Enabled == nil || *r.Enabled }
 
 // Set is the persisted policy document.
 type Set struct {
-	Version int    `json:"version"`
-	Rules   []Rule `json:"rules"`
+	Version int `json:"version"`
+	// AllowSensitiveDestinations disables the built-in block for loopback,
+	// link-local, cloud metadata, private, unspecified, CGNAT and multicast
+	// destinations (including IPv4-mapped IPv6 equivalents). Off by default.
+	AllowSensitiveDestinations bool   `json:"allow_sensitive_destinations,omitempty"`
+	Rules                      []Rule `json:"rules"`
 }
 
 // Request is one proposed outbound connection.
@@ -344,10 +348,21 @@ func (e *Engine) eval(req Request) (Request, Decision, bool) {
 	}
 
 	var rules []compiledRule
+	allowSensitive := false
 	if e != nil {
 		e.mu.RLock()
 		rules = e.rules
+		allowSensitive = e.set.AllowSensitiveDestinations
 		e.mu.RUnlock()
+	}
+	if !allowSensitive {
+		if reason, blocked := SensitiveDestination(normalized); blocked {
+			return normalized, Decision{
+				Allow:  false,
+				RuleID: BuiltinDenySensitiveRuleID,
+				Reason: "blocked sensitive destination (" + reason + ")",
+			}, true
+		}
 	}
 	allowRule := ""
 	for i := range rules {
@@ -610,7 +625,11 @@ func compile(set *Set) ([]compiledRule, Set, error) {
 		}
 		out = append(out, cr)
 	}
-	clean := Set{Version: set.Version, Rules: append([]Rule(nil), set.Rules...)}
+	clean := Set{
+		Version:                    set.Version,
+		AllowSensitiveDestinations: set.AllowSensitiveDestinations,
+		Rules:                      append([]Rule(nil), set.Rules...),
+	}
 	return out, clean, nil
 }
 

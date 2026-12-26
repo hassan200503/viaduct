@@ -124,6 +124,50 @@ func TestProxyCloseDropsLiveConnections(t *testing.T) {
 	}
 }
 
+func TestProxyAppliesDelayToEveryChunk(t *testing.T) {
+	echo := echoServer(t)
+	const oneWay = 45 * time.Millisecond
+	p, err := New("127.0.0.1:0", echo.Addr().String(), Config{
+		Latency: oneWay,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	conn, err := net.Dial("tcp", p.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Wait past setup time so a setup-only delay would have already elapsed.
+	time.Sleep(120 * time.Millisecond)
+
+	// Send 3 chunks spaced apart and confirm every single round trip incurs
+	// at least ~2 * oneWay (with margin for OS timer granularity).
+	minRTT := 2*oneWay - 15*time.Millisecond
+	for i := 0; i < 3; i++ {
+		msg := []byte("chunk-ping-payload")
+		start := time.Now()
+		if _, err := conn.Write(msg); err != nil {
+			t.Fatalf("chunk %d write: %v", i, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(conn, got); err != nil {
+			t.Fatalf("chunk %d read: %v", i, err)
+		}
+		elapsed := time.Since(start)
+		if !bytes.Equal(got, msg) {
+			t.Fatalf("chunk %d corrupted", i)
+		}
+		if elapsed < minRTT {
+			t.Fatalf("chunk %d arrived too early: %v < %v (expected ~%v)", i, elapsed, minRTT, 2*oneWay)
+		}
+	}
+}
+
 func TestNewRejectsBadConfig(t *testing.T) {
 	if _, err := New("127.0.0.1:0", "127.0.0.1:1", Config{Loss: 1.5}, nil); err == nil {
 		t.Fatal("accepted loss > 1")

@@ -107,6 +107,10 @@ type SessionInit struct {
 	// FlowControl advertises per-channel credit flow control for this
 	// session. Older peers ignore the field and never acknowledge it.
 	FlowControl bool `json:"flow_control,omitempty"`
+	// ByteFlowControl advertises byte-based auto-tuned flow control for this
+	// session. Only active when both SessionInit and SessionAck set it; older
+	// peers keep frame-based credit flow control.
+	ByteFlowControl bool `json:"byte_flow_control,omitempty"`
 	// KeyID requests the per-node end-to-end key id (node id, optionally
 	// node-id@epoch after rotation). Older agents ignore it and use the
 	// shared key; new agents require it to match their configured key_id.
@@ -125,16 +129,20 @@ type SessionAck struct {
 	// FlowControl is true only when the agent also supports credit flow
 	// control and the client offered it in SessionInit.
 	FlowControl bool `json:"flow_control,omitempty"`
+	// ByteFlowControl is true only when both peers support byte-based
+	// auto-tuned flow control.
+	ByteFlowControl bool `json:"byte_flow_control,omitempty"`
 	// KeyID echoes the per-node key the agent accepted. Empty means the
 	// agent uses the shared base key (legacy build).
 	KeyID string `json:"key_id,omitempty"`
 }
 
-// WindowUpdate returns per-channel send credit (in DATA frames) to the peer.
-// It is carried encrypted inside the end-to-end session on the channel it
-// credits.
+// WindowUpdate returns per-channel send credit to the peer. It is carried
+// encrypted inside the end-to-end session on the channel it credits.
+// Legacy frame-based sessions use Frames; byte-flow sessions use Bytes.
 type WindowUpdate struct {
-	Frames int `json:"frames"`
+	Frames int `json:"frames,omitempty"`
+	Bytes  int `json:"bytes,omitempty"`
 }
 
 // OpenRequest asks the agent to dial a TCP or UDP target.
@@ -142,12 +150,18 @@ type OpenRequest struct {
 	Network string `json:"network"`
 	Host    string `json:"host"`
 	Port    int    `json:"port"`
+	// InitialWindow advertises the client's starting receive window in bytes
+	// when byte-based flow control is active. Ignored in legacy mode.
+	InitialWindow int `json:"initial_window,omitempty"`
 }
 
 // OpenReply reports a dial result.
 type OpenReply struct {
 	Code    string `json:"code,omitempty"`
 	Message string `json:"message,omitempty"`
+	// InitialWindow advertises the agent's starting receive window in bytes
+	// when byte-based flow control is active. Ignored in legacy mode.
+	InitialWindow int `json:"initial_window,omitempty"`
 }
 
 // Control is an operator request sent by the client over its authenticated

@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Run tests
+        run: go test -race -count=1 ./...
+
+      - name: Build release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "android arm64"
+          )
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<< "$target"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            name="viaduct_${VERSION}_${goos}_${goarch}"
+            out="dist/${name}${ext}"
+            echo "Building ${out}"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath \
+              -ldflags "-s -w -X github.com/hassan200503/viaduct/internal/version.Version=${VERSION}" \
+              -o "$out" ./cmd/viaduct
+            if [ "$goos" = "windows" ]; then
+              (cd dist && zip -q "${name}.zip" "${name}${ext}" && rm "${name}${ext}")
+            else
+              tar -C dist -czf "dist/${name}.tar.gz" "${name}${ext}"
+              rm "$out"
+            fi
+          done
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+
+      - name: Generate SBOM
+        run: syft dir:. -o spdx-json=dist/viaduct.spdx.json
+
+      - name: Sign checksums with Cosign (keyless)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cosign sign-blob --yes \
+            --output-bundle dist/SHA256SUMS.bundle \
+            dist/SHA256SUMS
+
+      - name: Verify Cosign bundle
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          cosign verify-blob \
+            --bundle dist/SHA256SUMS.bundle \
+            --certificate-identity-regexp "^https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/v" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            dist/SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: viaduct-release
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Viaduct ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --prerelease

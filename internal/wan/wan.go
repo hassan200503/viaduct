@@ -1,9 +1,9 @@
 // Package wan emulates an impaired wide-area link for hardware-free
-// validation. It models a TCP byte stream: propagation delay is applied once
-// per connection (a bandwidth-delay pipe), the bandwidth cap uses a
-// per-direction token bucket, and loss adds a retransmission-shaped delay
-// instead of corrupting bytes. Flows therefore stay byte-exact, like TLS over
-// a lossy TCP link.
+// validation. It models a pipelined TCP byte stream: every forwarded chunk
+// incurs propagation delay (with optional jitter, kept in order), the
+// bandwidth cap uses a per-direction token bucket, and loss adds a
+// retransmission-shaped delay instead of corrupting bytes. Flows therefore
+// stay byte-exact, like TLS over a lossy TCP link.
 package wan
 
 import (
@@ -112,9 +112,6 @@ func (p *Proxy) handle(in net.Conn) {
 		_ = in.Close()
 		return
 	}
-	if d := p.setupDelay(); d > 0 {
-		time.Sleep(d)
-	}
 	p.mu.Lock()
 	if p.closed.Load() {
 		p.mu.Unlock()
@@ -134,6 +131,11 @@ func (p *Proxy) handle(in net.Conn) {
 	<-done
 }
 
+type delayedChunk struct {
+	at   time.Time
+	data []byte
+}
+
 func (p *Proxy) pump(src, dst net.Conn, done chan<- struct{}) {
 	defer func() { done <- struct{}{} }()
 	defer func() {
@@ -144,37 +146,97 @@ func (p *Proxy) pump(src, dst net.Conn, done chan<- struct{}) {
 		delete(p.conns, dst)
 		p.mu.Unlock()
 	}()
-	var bucket tokens
+	p.mu.Lock()
+	cfg := p.cfg
+	p.mu.Unlock()
+
+	// Fast path when no propagation delay is configured.
+	if cfg.Latency == 0 && cfg.Jitter == 0 {
+		var bucket tokens
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				if cfg.Loss > 0 && rand.Float64() < cfg.Loss {
+					time.Sleep(180*time.Millisecond + time.Duration(rand.Float64()*250*float64(time.Millisecond)))
+				}
+				if cfg.Bandwidth > 0 {
+					bucket.take(cfg.Bandwidth, n)
+				}
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				if tc, ok := dst.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+				return
+			}
+		}
+	}
+
+	// Pipelined FIFO delay pipe: each chunk is delivered no earlier than
+	// now+oneWayDelay while keeping order (monotonic release times) and
+	// bounding buffered memory to 1024 × 32 KiB = 32 MiB per direction.
+	q := make(chan delayedChunk, 1024)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		var bucket tokens
+		timer := time.NewTimer(0)
+		if !timer.Stop() {
+			<-timer.C
+		}
+		defer timer.Stop()
+		for ch := range q {
+			if wait := time.Until(ch.at); wait > 0 {
+				timer.Reset(wait)
+				<-timer.C
+			}
+			if cfg.Loss > 0 && rand.Float64() < cfg.Loss {
+				time.Sleep(180*time.Millisecond + time.Duration(rand.Float64()*250*float64(time.Millisecond)))
+			}
+			if cfg.Bandwidth > 0 {
+				bucket.take(cfg.Bandwidth, len(ch.data))
+			}
+			if _, werr := dst.Write(ch.data); werr != nil {
+				for range q {
+				}
+				return
+			}
+		}
+		if tc, ok := dst.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+
+	var lastAt time.Time
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			p.mu.Lock()
-			loss, bandwidth := p.cfg.Loss, p.cfg.Bandwidth
-			p.mu.Unlock()
-			if loss > 0 && rand.Float64() < loss {
-				time.Sleep(180*time.Millisecond + time.Duration(rand.Float64()*250*float64(time.Millisecond)))
+			at := time.Now().Add(p.oneWayDelay(cfg))
+			if at.Before(lastAt) {
+				at = lastAt
 			}
-			if bandwidth > 0 {
-				bucket.take(bandwidth, n)
-			}
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
-			}
+			lastAt = at
+			cp := make([]byte, n)
+			copy(cp, buf[:n])
+			q <- delayedChunk{at: at, data: cp}
 		}
 		if err != nil {
-			if tc, ok := dst.(*net.TCPConn); ok {
-				_ = tc.CloseWrite()
-			}
+			close(q)
+			<-writerDone
 			return
 		}
 	}
 }
 
-func (p *Proxy) setupDelay() time.Duration {
-	d := p.cfg.Latency
-	if p.cfg.Jitter > 0 {
-		d += time.Duration((rand.Float64()*2 - 1) * float64(p.cfg.Jitter))
+func (p *Proxy) oneWayDelay(cfg Config) time.Duration {
+	d := cfg.Latency
+	if cfg.Jitter > 0 {
+		d += time.Duration((rand.Float64()*2 - 1) * float64(cfg.Jitter))
 	}
 	if d < 0 {
 		return 0

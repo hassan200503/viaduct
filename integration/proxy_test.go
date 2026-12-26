@@ -12,9 +12,8 @@ import (
 
 // tcpProxy forwards TCP through a controllable underlay that models a WAN hop:
 //
-//   - latency: propagation delay applied when a connection is established
-//     (a bandwidth-delay product pipe, like a real 40–80 ms RTT link with
-//     buffering), not a sleep on every frame;
+//   - latency: propagation delay applied to every chunk through a pipelined
+//     FIFO queue (a bandwidth-delay product pipe);
 //   - bandwidth: an optional per-direction token bucket so large transfers
 //     take realistically longer than loopback;
 //   - loss: a per-chunk probability that adds TCP retransmission delay while
@@ -63,10 +62,6 @@ func (p *tcpProxy) acceptLoop() {
 			_ = in.Close()
 			continue
 		}
-		// Connection setup crosses the "WAN": add one propagation delay.
-		if d := p.oneWayDelay(); d > 0 {
-			time.Sleep(d)
-		}
 		p.mu.Lock()
 		p.conns[in] = struct{}{}
 		p.conns[out] = struct{}{}
@@ -75,6 +70,11 @@ func (p *tcpProxy) acceptLoop() {
 		go p.pump(in, out)
 		go p.pump(out, in)
 	}
+}
+
+type proxyChunk struct {
+	at   time.Time
+	data []byte
 }
 
 func (p *tcpProxy) pump(src, dst net.Conn) {
@@ -87,31 +87,61 @@ func (p *tcpProxy) pump(src, dst net.Conn) {
 		delete(p.conns, dst)
 		p.mu.Unlock()
 	}()
-	var bucket tokens
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := src.Read(buf)
-		if n > 0 {
-			p.mu.Lock()
-			latency, bandwidth := p.latency, p.bandwidth
-			loss := p.loss
-			p.mu.Unlock()
-			_ = latency
-			if bandwidth > 0 {
-				bucket.take(bandwidth, n)
+	// Always use a pipelined FIFO queue so SetParams changes to latency take
+	// effect on already-open connections (as TestImpairedLinkStaysCorrect does).
+	q := make(chan proxyChunk, 1024)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		var bucket tokens
+		timer := time.NewTimer(0)
+		if !timer.Stop() {
+			<-timer.C
+		}
+		defer timer.Stop()
+		for ch := range q {
+			if wait := time.Until(ch.at); wait > 0 {
+				timer.Reset(wait)
+				<-timer.C
 			}
+			p.mu.Lock()
+			bandwidth, loss := p.bandwidth, p.loss
+			p.mu.Unlock()
 			if loss > 0 && rand.Float64() < loss {
 				// TCP retransmission: data arrives, but late.
 				time.Sleep(180*time.Millisecond + time.Duration(rand.Float64()*250*float64(time.Millisecond)))
 			}
-			if _, werr := dst.Write(buf[:n]); werr != nil {
+			if bandwidth > 0 {
+				bucket.take(bandwidth, len(ch.data))
+			}
+			if _, werr := dst.Write(ch.data); werr != nil {
+				for range q {
+				}
 				return
 			}
 		}
-		if err != nil {
-			if tc, ok := dst.(*net.TCPConn); ok {
-				_ = tc.CloseWrite()
+		if tc, ok := dst.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	var lastAt time.Time
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			d := p.oneWayDelay()
+			at := time.Now().Add(d)
+			if at.Before(lastAt) {
+				at = lastAt
 			}
+			lastAt = at
+			cp := make([]byte, n)
+			copy(cp, buf[:n])
+			q <- proxyChunk{at: at, data: cp}
+		}
+		if err != nil {
+			close(q)
+			<-writerDone
 			return
 		}
 	}

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hassan200503/viaduct/internal/wan"
 )
 
 type delayedChunk struct {
@@ -246,6 +248,52 @@ func TestBaselineBenchmark(t *testing.T) {
 			t.Logf("THROUGHPUT rtt=%s streams=%d bytes=%d elapsed=%.3fs mbps=%.2f mib_per_s=%.2f",
 				rtt, streams, wantBytes, elapsed.Seconds(), mbps, mibps)
 		}
+		if rtt == 300*time.Millisecond {
+			// Measure sustained single-stream throughput (16 MiB, the origin cap)
+			// plus a reused keep-alive request so both cold-open and steady-state
+			// transfer rate are visible.
+			const sustained = 16 << 20
+			before := env.GetStatus(t).BytesDown
+			elapsed := downloadParallel(t, env, 1, sustained)
+			after := env.GetStatus(t).BytesDown
+			if after-before < sustained {
+				t.Fatalf("sustained 300ms bypassed tunnel: delta=%d < want=%d", after-before, sustained)
+			}
+			mbps := float64(sustained*8) / elapsed.Seconds() / 1e6
+			t.Logf("THROUGHPUT_SUSTAINED rtt=300ms streams=1 bytes=%d elapsed=%.3fs mbps=%.2f mib_per_s=%.2f",
+				sustained, elapsed.Seconds(), mbps, float64(sustained)/elapsed.Seconds()/(1<<20))
+
+			// Pure data-plane transfer over a warm stream (two back-to-back 16 MiB
+			// GETs on one keep-alive connection; time the second GET).
+			warmClient := env.HTTPClient(180 * time.Second)
+			defer warmClient.CloseIdleConnections()
+			warmRead := func() time.Duration {
+				start := time.Now()
+				resp, err := warmClient.Get(fmt.Sprintf("%s/bytes?n=%d", env.OriginURL, sustained))
+				if err != nil {
+					t.Fatalf("warm get: %v", err)
+				}
+				n, err := io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || n != sustained {
+					t.Fatalf("warm read: n=%d err=%v", n, err)
+				}
+				return time.Since(start)
+			}
+			_ = warmRead() // ramps auto-tuned window to MaxStreamWindow
+			beforeW := env.GetStatus(t).BytesDown
+			elapsedW := warmRead()
+			afterW := env.GetStatus(t).BytesDown
+			if afterW-beforeW < sustained {
+				t.Fatalf("warm 300ms bypassed tunnel: delta=%d < want=%d", afterW-beforeW, sustained)
+			}
+			mbpsW := float64(sustained*8) / elapsedW.Seconds() / 1e6
+			t.Logf("THROUGHPUT_WARM rtt=300ms streams=1 bytes=%d elapsed=%.3fs mbps=%.2f mib_per_s=%.2f",
+				sustained, elapsedW.Seconds(), mbpsW, float64(sustained)/elapsedW.Seconds()/(1<<20))
+			if mbpsW < 100.0 {
+				t.Fatalf("warm 300ms 1-stream throughput %.2f Mbps is below 100 Mbps target", mbpsW)
+			}
+		}
 		env.Stop()
 	}
 }
@@ -381,6 +429,68 @@ func measureRequestLatency(t *testing.T, c *http.Client, u string, n int) []time
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
+}
+
+// TestLossBenchmark measures TCP-transport tunnel throughput under 0, 1, 5
+// and 10% simulated per-chunk loss using internal/wan at 40 ms end-to-end RTT
+// (10 ms one-way per direction on each leg).
+//
+//	VIADUCT_LOSS_BENCH=1 go test -v -count=1 -timeout 5m -run '^TestLossBenchmark$' ./integration
+func TestLossBenchmark(t *testing.T) {
+	if os.Getenv("VIADUCT_LOSS_BENCH") != "1" {
+		t.Skip("set VIADUCT_LOSS_BENCH=1 to run loss matrix measurements")
+	}
+	origin := startOrigin(t)
+	const payloadBytes = 2 << 20
+	for _, loss := range []float64{0.0, 0.01, 0.05, 0.10} {
+		p := newPKI(t)
+		relayPort := freePort(t)
+		healthPort := freePort(t)
+		relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
+
+		wc, err := wan.New("127.0.0.1:0", relayAddr, wan.Config{Latency: 10 * time.Millisecond, Loss: loss}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wa, err := wan.New("127.0.0.1:0", relayAddr, wan.Config{Latency: 10 * time.Millisecond, Loss: loss}, nil)
+		if err != nil {
+			wc.Close()
+			t.Fatal(err)
+		}
+		statsPort := freePort(t)
+		socksPort := freePort(t)
+		dashPort := freePort(t)
+		clientCfg := p.clientConfig(t, wc.Addr(), socksPort, dashPort)
+		clientCfg.ConnectPolicy = "tunnel"
+		env := &Env{
+			t: t, PK: p,
+			OriginURL: origin.URL, OriginHost: "127.0.0.1",
+			RelayAddr: relayAddr, HealthAddr: fmt.Sprintf("127.0.0.1:%d", healthPort),
+			StatsAddr: fmt.Sprintf("127.0.0.1:%d", statsPort),
+			SOCKSHost: "127.0.0.1", SOCKSPort: socksPort,
+			Dashboard: fmt.Sprintf("http://127.0.0.1:%d", dashPort),
+			relayCfg:  p.relayConfig(t, relayPort, healthPort),
+			agentCfg:  p.agentConfig(t, wa.Addr(), statsPort),
+			clientCfg: clientCfg,
+			relayDone: make(chan struct{}), agentDone: make(chan struct{}), clientDone: make(chan struct{}),
+		}
+		env.startRelay(t)
+		env.startAgent(t)
+		env.startClient(t)
+		env.WaitTunnel(t)
+		before := env.GetStatus(t).BytesDown
+		elapsed := downloadParallel(t, env, 1, payloadBytes)
+		after := env.GetStatus(t).BytesDown
+		if after-before < payloadBytes {
+			t.Fatalf("loss=%.0f%% bypassed tunnel: delta=%d < want=%d", loss*100, after-before, payloadBytes)
+		}
+		mbps := float64(payloadBytes*8) / elapsed.Seconds() / 1e6
+		t.Logf("LOSS rtt=40ms loss=%.0f%% bytes=%d elapsed=%.3fs mbps=%.2f",
+			loss*100, payloadBytes, elapsed.Seconds(), mbps)
+		env.Stop()
+		wc.Close()
+		wa.Close()
+	}
 }
 
 func pctMS(sorted []time.Duration, pct int) float64 {
