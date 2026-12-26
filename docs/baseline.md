@@ -96,8 +96,47 @@ Measured with `go test ./... -count=1 -cover` before the final
 
 ## Not measured here
 
-- Loss/jitter matrix (0%, 1%, 5%, 10% loss) — deferred to Phase 2 after
-  `internal/wan` applies per-chunk delay.
-- Linux CI run and Docker clean/impaired e2e throughput.
+- Real-kernel `tc netem` loss/jitter matrix in Linux CI / Docker.
+- Linux/macOS binary sizes.
 - `TestAndroidScriptShellSyntax` inside the Windows sandbox (both WSL
   `bash.exe` and Git `bash.exe` are blocked by sandbox policy).
+
+## Phase 2 results (2026-12-26, branch `phase2-foundations`)
+
+### Byte-based auto-tuned flow control (`internal/flow`)
+
+Settings: `MinStreamWindow = 32 KiB`, `DefaultInitialStreamWindow = 4 MiB`,
+`MaxStreamWindow = 8 MiB`, `DefaultMaxSessionWindow = 32 MiB` (1,000
+concurrent streams share 32 KiB each = 32 MiB hard cap).
+
+| End-to-end RTT | Before (16x32 KiB) | After (byte-flow) | Gain |
+| --- | --- | --- | --- |
+| 0 ms (loopback) | 630.51 Mbps (1s) / 771.35 Mbps (4s) | 603.91 Mbps (1s) / 638.45 Mbps (4s) | — |
+| 40 ms | 85.46 Mbps (1s) / 342.82 Mbps (4s) | 297.94 Mbps (1s) / 668.34 Mbps (4s) | 3.5x / 1.9x |
+| 100 ms | 36.24 Mbps (1s) / 144.11 Mbps (4s) | 155.07 Mbps (1s) / 564.36 Mbps (4s) | 4.3x / 3.9x |
+| 200 ms | 18.18 Mbps (1s) / 73.00 Mbps (4s) | 79.59 Mbps (1s) / 300.98 Mbps (4s) | 4.4x / 4.1x |
+| 300 ms (8 MiB cold) | 12.23 Mbps (1s) | 54.07 Mbps (1s) | 4.4x |
+| 300 ms (16 MiB cold) | — | 86.37 Mbps (1s) | — |
+| 300 ms (16 MiB warm) | — | **142.77 Mbps (1s)** | **11.7x vs baseline** |
+| 300 ms (4 streams) | 48.93 Mbps | 208.29 Mbps | 4.3x |
+| 400 ms | 9.19 Mbps (1s) / 36.80 Mbps (4s) | 40.92 Mbps (1s) / 159.76 Mbps (4s) | 4.5x / 4.3x |
+
+- Fresh-stream loopback latency (50 samples): added p50 `+2.16 ms`, p95
+  `+3.22 ms`.
+- Heap memory (post-GC): `1.02 MiB` idle (`34` goroutines), `2.66 MiB` after
+  8 MiB download (`41` goroutines).
+- `TestBaselineBenchmark` now asserts warm 300 ms 1-stream >= 100 Mbps.
+- `FuzzWindowUpdates`: 501,480 execs in 3s, 0 failures.
+
+### Simulated loss matrix (`VIADUCT_LOSS_BENCH=1`, `internal/wan`, 40 ms RTT, 2 MiB)
+
+| Loss | Elapsed | Throughput |
+| --- | --- | --- |
+| 0% | 0.124 s | 135.67 Mbps |
+| 1% | 1.404 s | 11.95 Mbps |
+| 5% | 3.663 s | 4.58 Mbps |
+| 10% | 6.205 s | 2.70 Mbps |
+
+Caveat: `internal/wan` models loss with a serial 180–430 ms sleep per lost
+32 KiB chunk rather than real TCP congestion control and SACK. Measure with
+real-kernel `tc netem` on Linux before deciding on QUIC transport.

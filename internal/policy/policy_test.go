@@ -62,7 +62,7 @@ func TestDefaultDenyAndAllowMatch(t *testing.T) {
 
 func TestExplicitDenyWins(t *testing.T) {
 	off := false
-	set := &Set{Version: Version, Rules: []Rule{
+	set := &Set{Version: Version, AllowSensitiveDestinations: true, Rules: []Rule{
 		{ID: "allow-all-internet", Effect: Allow, Subjects: []string{"*"}, Destinations: []Destination{{Hosts: []string{"*"}}}},
 		{ID: "deny-metadata", Effect: Deny, Subjects: []string{"*"}, Destinations: []Destination{
 			{CIDRs: []string{"169.254.169.254/32"}},
@@ -91,12 +91,16 @@ func TestExplicitDenyWins(t *testing.T) {
 }
 
 func TestCIDRAndPortRanges(t *testing.T) {
-	set := &Set{Version: Version, Rules: []Rule{
-		allowRule("private-http", []string{"agent:*"}, Destination{
-			CIDRs: []string{"10.0.0.0/8"},
-			Ports: []string{"8000-8100", "443"},
-		}),
-	}}
+	set := &Set{
+		Version:                    Version,
+		AllowSensitiveDestinations: true,
+		Rules: []Rule{
+			allowRule("private-http", []string{"agent:*"}, Destination{
+				CIDRs: []string{"10.0.0.0/8"},
+				Ports: []string{"8000-8100", "443"},
+			}),
+		},
+	}
 	e, err := New(set, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -374,5 +378,71 @@ func TestCleanSubjects(t *testing.T) {
 	}
 	if _, err := CleanSubjects([]string{"bad\nsubject"}); err == nil {
 		t.Fatal("control character accepted")
+	}
+}
+
+func TestSensitiveDestinationsBlockedByDefault(t *testing.T) {
+	allowAll := &Set{
+		Version: Version,
+		Rules: []Rule{
+			{ID: "allow-all", Effect: Allow, Subjects: []string{"*"}, Destinations: []Destination{{Hosts: []string{"*"}}}},
+		},
+	}
+	e, err := New(allowAll, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	blocked := []struct {
+		name string
+		host string
+		ip   string
+	}{
+		{"ipv4 loopback", "127.0.0.1", ""},
+		{"ipv4 loopback range", "127.255.0.1", ""},
+		{"ipv6 loopback", "::1", ""},
+		{"localhost", "localhost", ""},
+		{"sub localhost", "app.localhost", ""},
+		{"unspecified v4", "0.0.0.0", ""},
+		{"unspecified v6", "::", ""},
+		{"aws imds v4", "169.254.169.254", ""},
+		{"aws imds v6", "fd00:ec2::254", ""},
+		{"gcp metadata host", "metadata.google.internal", ""},
+		{"link local v4", "169.254.1.10", ""},
+		{"link local v6", "fe80::1", ""},
+		{"rfc1918 10", "10.0.0.1", ""},
+		{"rfc1918 172", "172.16.5.4", ""},
+		{"rfc1918 192", "192.168.1.1", ""},
+		{"ipv6 ula", "fd12:3456::1", ""},
+		{"cgnat", "100.64.0.1", ""},
+		{"multicast v4", "224.0.0.1", ""},
+		{"multicast v6", "ff02::1", ""},
+		{"ipv4-mapped loopback", "::ffff:127.0.0.1", ""},
+		{"ipv4-mapped metadata", "::ffff:169.254.169.254", ""},
+		{"ipv4-mapped private", "::ffff:10.0.0.1", ""},
+		{"dns rebind to metadata", "evil.example", "169.254.169.254"},
+		{"dns rebind to loopback", "evil.example", "127.0.0.1"},
+		{"dns rebind to mapped loopback", "evil.example", "::ffff:127.0.0.1"},
+	}
+	for _, tc := range blocked {
+		d := e.Check(Request{Subject: "user:alice", Host: tc.host, IP: tc.ip, Port: 443, Protocol: "tcp"})
+		if d.Allow || d.RuleID != BuiltinDenySensitiveRuleID {
+			t.Errorf("%s: got %+v, want deny by %s", tc.name, d, BuiltinDenySensitiveRuleID)
+		}
+	}
+
+	// Public destination still allowed by rule.
+	if d := e.Check(Request{Subject: "user:alice", Host: "api.example.com", IP: "93.184.216.34", Port: 443, Protocol: "tcp"}); !d.Allow {
+		t.Fatalf("public destination blocked: %+v", d)
+	}
+
+	// Explicit opt-in disables the built-in guard so operator rules decide.
+	allowAll.AllowSensitiveDestinations = true
+	optIn, err := New(allowAll, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := optIn.Check(Request{Subject: "user:alice", Host: "127.0.0.1", Port: 8080, Protocol: "tcp"}); !d.Allow {
+		t.Fatalf("opt-in loopback denied: %+v", d)
 	}
 }

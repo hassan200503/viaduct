@@ -43,13 +43,56 @@ audited or certified. This page lists what exists and what is still missing.
 - Per-IP auth/dashboard/admin failure limiting, opt-in geolocation, opt-in
   public-IP echo lookup (`public_ip_lookup`, off by default), dashboard TLS or
   explicit plain-HTTP opt-in.
-- Reproducible Phase 0 baseline benchmark (`integration/bench_test.go`,
-  results in [`docs/baseline.md`](docs/baseline.md)).
+- Byte-based, auto-tuned, memory-bounded flow control (`internal/flow`):
+  negotiated via `byte_flow_control` on `SESSION_INIT`/`SESSION_ACK` with
+  per-stream `InitialWindow` on `OPEN`/`OPEN_OK` (4 MiB initial, 8 MiB max,
+  32 MiB shared session cap across 1,000 concurrent streams). Falls back
+  cleanly to legacy 16-frame mode with older peers; zero relay change required.
+- Built-in sensitive-destination deny (`internal/policy/sensitive.go`): blocks
+  loopback, unspecified, link-local, cloud metadata (`169.254.169.254`,
+  `fd00:ec2::254`, `metadata.google.internal`), RFC1918 private, IPv6 ULA,
+  CGNAT, multicast, and IPv4-mapped IPv6 equivalents by default before allow
+  rules run. Explicit opt-in via `allow_sensitive_destinations: true` in the
+  policy JSON.
+- Pipelined per-chunk propagation delay in `internal/wan` and
+  `integration/proxy_test.go`, plus configurable throughput floor in
+  `docker/e2e-test.sh` (`MIN_MIBPS`, default `0.50` MiB/s).
+- Release pipeline draft (`.github/workflows/release.yml`, not yet tagged or
+  published) with cross-compiles, `SHA256SUMS`, SPDX SBOM, keyless Cosign
+  blob signing/verification, and `scripts/install.sh`.
+- Phase 1 demand validation kit (`docs/validation.md`) and research/RICE log
+  (`docs/research-log.md`). Flutterwave IP whitelisting confirmed in primary
+  vendor docs; Safaricom Daraja partially confirmed (verify live portal during
+  interviews).
+- Reproducible Phase 0/2 benchmarks (`integration/bench_test.go`, results in
+  [`docs/baseline.md`](docs/baseline.md)).
 - CI: gofmt, vet, build, race tests, govulncheck, cross-compilation, CodeQL,
   Dependabot, Docker clean and impaired end-to-end tests.
 
 ## Verified
 
+- Phase 2 foundations verification on 2026-12-26 (Windows `go1.27.5`, branch
+  `phase2-foundations` branched from `phase0-baseline` at `862527e`):
+  - `gofmt -l .`, `go vet ./...`, `go build ./...`: pass.
+  - `go test -race -count=1 -cover` passed on `internal/flow` (80.2%),
+    `internal/wan` (83.2%), `internal/policy` (86.4%), `internal/rbac` (100.0%),
+    `internal/link` (82.8%), `internal/proto` (68.8%), `internal/agent` (51.6%)
+    and `internal/client` (44.5%).
+  - `FuzzWindowUpdates` (`-fuzztime=3s`): 501,480 execs, 0 failures.
+  - `go test -count=1 -timeout 3m ./integration`: pass (63.507s).
+  - Byte-flow benchmark (`VIADUCT_BENCH=1`, `ConnectPolicy: "tunnel"`,
+    `BytesDown` verified): 300 ms 1-stream warm 16 MiB reached **142.77 Mbps**
+    (11.7x vs 12.23 Mbps baseline; clears 100 Mbps target). 300 ms 8 MiB cold
+    reached 54.07 Mbps; 16 MiB cold 86.37 Mbps; 4 streams 208.29 Mbps.
+    Memory remained `1.02 MiB` idle / `2.66 MiB` after 8 MiB download.
+  - Simulated loss matrix (`VIADUCT_LOSS_BENCH=1`, `internal/wan`, 40 ms RTT,
+    2 MiB): 0% = 135.67 Mbps, 1% = 11.95 Mbps, 5% = 4.58 Mbps, 10% = 2.70 Mbps
+    (caveat: serial per-chunk sleep model, not real TCP SACK/congestion).
+- Not yet proven on 2026-12-26: coverage on `internal/agent` (51.6%) and
+  `internal/client` (44.5%) is still below the 70% target; release workflow
+  and `scripts/install.sh` have not been run against a live tag/clean Linux
+  host; no real-kernel `tc netem` loss benchmark yet; GitHub CI not yet run
+  for `10cbb41` / `phase0-baseline` / `phase2-foundations`.
 - Phase 0 baseline verification on 2026-12-26 (Windows `go1.27.5`, branch
   `phase0-baseline` branched from `feat/adr0011-admin-sessions-audit-api` at
   `10cbb41`):

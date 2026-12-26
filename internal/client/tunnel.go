@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hassan200503/viaduct/internal/auth"
+	"github.com/hassan200503/viaduct/internal/flow"
 	"github.com/hassan200503/viaduct/internal/proto"
 	"github.com/hassan200503/viaduct/internal/secure"
 	"github.com/hassan200503/viaduct/internal/status"
@@ -60,6 +61,8 @@ type tunnel struct {
 
 	writeMu      sync.Mutex
 	flow         atomic.Bool
+	byteFlow     atomic.Bool
+	recvBudget   *flow.SessionBudget
 	session      atomic.Pointer[secure.Session]
 	pending      *secure.Session
 	pendingID    string
@@ -83,13 +86,14 @@ type tunnel struct {
 func newTunnel(parent context.Context, c *Client, conn linkConn, hb time.Duration) *tunnel {
 	ctx, cancel := context.WithCancel(parent)
 	t := &tunnel{
-		ctx:      ctx,
-		cancel:   cancel,
-		c:        c,
-		conn:     conn,
-		hb:       hb,
-		channels: make(map[uint32]*channel),
-		done:     make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+		c:          c,
+		conn:       conn,
+		hb:         hb,
+		recvBudget: flow.NewSessionBudget(flow.DefaultMaxSessionWindow),
+		channels:   make(map[uint32]*channel),
+		done:       make(chan struct{}),
 	}
 	go func() {
 		select {
@@ -299,6 +303,7 @@ func (t *tunnel) onPeerReady(f proto.Frame) error {
 	}
 	t.c.sessionActive.Store(false)
 	t.flow.Store(false)
+	t.byteFlow.Store(false)
 	t.c.notifyDash()
 	t.failAll(errors.New("pairing reset"))
 
@@ -332,7 +337,13 @@ func (t *tunnel) startSessionLocked(keyID string, key []byte) (uint64, error) {
 	t.pendingKeyID = keyID
 	t.ackGen++
 	gen := t.ackGen
-	init := proto.SessionInit{Version: int(proto.Version), SessionID: sid, FlowControl: true, KeyID: keyID}
+	init := proto.SessionInit{
+		Version:         int(proto.Version),
+		SessionID:       sid,
+		FlowControl:     true,
+		ByteFlowControl: true,
+		KeyID:           keyID,
+	}
 	if err := t.conn.Send(proto.Frame{
 		Version: proto.Version, Type: proto.TSessionInit, Payload: proto.Marshal(init),
 	}); err != nil {
@@ -392,8 +403,10 @@ func (t *tunnel) onSessionAck(f proto.Frame) error {
 	t.pendingKeyID = ""
 	t.negotiating = false
 	flowOn := ack.FlowControl
+	byteFlowOn := ack.FlowControl && ack.ByteFlowControl
 	t.writeMu.Unlock()
 	t.flow.Store(flowOn)
+	t.byteFlow.Store(byteFlowOn)
 	t.c.tunnelDownUntil.Store(0)
 	t.c.sessionActive.Store(true)
 	t.c.notifyDash()
@@ -413,6 +426,8 @@ func (t *tunnel) onPeerLost(f proto.Frame) error {
 	t.pendingKeyID = ""
 	t.session.Store(nil)
 	t.writeMu.Unlock()
+	t.flow.Store(false)
+	t.byteFlow.Store(false)
 	t.c.sessionActive.Store(false)
 	t.c.notifyDash()
 	t.failAll(errors.New("agent lost"))
@@ -429,6 +444,19 @@ func (t *tunnel) onOpenOK(ch uint32, pt []byte) error {
 	if c == nil {
 		t.sendUnknownClose(ch)
 		return nil
+	}
+	if c.byteFlow {
+		var reply proto.OpenReply
+		if len(pt) > 0 {
+			if err := proto.Unmarshal(pt, &reply); err != nil {
+				return err
+			}
+		}
+		if err := flow.ValidateInitialWindow(reply.InitialWindow); err != nil {
+			c.signal(err)
+			return err
+		}
+		c.sendWin = flow.NewSendWindow(reply.InitialWindow)
 	}
 	c.signal(nil)
 	c.opened.Store(true)
@@ -483,10 +511,22 @@ func (t *tunnel) onWindowUpdate(ch uint32, pt []byte) error {
 	if err := proto.Unmarshal(pt, &up); err != nil {
 		return err
 	}
-	if up.Frames < 1 || up.Frames > chanQueueDepth {
+	c := t.channel(ch)
+	if t.byteFlow.Load() {
+		if up.Frames != 0 {
+			return errors.New("client: unexpected frame window update in byte-flow mode")
+		}
+		if err := flow.ValidateUpdateBytes(up.Bytes); err != nil {
+			return err
+		}
+		if c == nil || !c.byteFlow {
+			return nil
+		}
+		return c.sendWin.Grant(up.Bytes)
+	}
+	if up.Bytes != 0 || up.Frames < 1 || up.Frames > chanQueueDepth {
 		return errors.New("client: invalid window update")
 	}
-	c := t.channel(ch)
 	if c == nil || !c.flow {
 		return nil
 	}
@@ -558,24 +598,32 @@ func (t *tunnel) openChannel(network, host string, port int, local net.Conn) (*c
 	}
 	c := &channel{
 		id: id, t: t, session: sess, conn: local, result: make(chan error, 1),
-		out:  make(chan writeReq, chanQueueDepth+1),
 		done: make(chan struct{}),
 	}
+	req := proto.OpenRequest{Network: network, Host: host, Port: port}
 	if network == "udp" {
 		c.udp = true
-		c.out = nil
 		c.udpOut = make(chan []byte, chanQueueDepth)
-	} else if t.flow.Load() {
-		c.flow = true
-		c.credit = make(chan struct{}, chanQueueDepth)
-		for i := 0; i < chanQueueDepth; i++ {
-			c.credit <- struct{}{}
+	} else if t.byteFlow.Load() {
+		c.byteFlow = true
+		recvInit := t.recvBudget.InitialWindow(len(t.channels) + 1)
+		c.recvWin = flow.NewRecvWindow(recvInit, t.recvBudget)
+		c.byteOut = flow.NewByteQueue(flow.MaxStreamWindow, t.recvBudget)
+		c.sendWin = flow.NewSendWindow(flow.DefaultInitialStreamWindow)
+		req.InitialWindow = recvInit
+	} else {
+		c.out = make(chan writeReq, chanQueueDepth+1)
+		if t.flow.Load() {
+			c.flow = true
+			c.credit = make(chan struct{}, chanQueueDepth)
+			for i := 0; i < chanQueueDepth; i++ {
+				c.credit <- struct{}{}
+			}
 		}
 	}
 	t.channels[id] = c
 	t.c.activeChans.Add(1)
 	t.chMu.Unlock()
-	req := proto.OpenRequest{Network: network, Host: host, Port: port}
 	err := t.sendEncryptedLocked(sess, proto.TOpen, id, proto.Marshal(req))
 	t.writeMu.Unlock()
 	if err != nil {
@@ -604,6 +652,29 @@ func (t *tunnel) openChannel(network, host string, port int, local net.Conn) (*c
 }
 
 func (t *tunnel) writeLocalLoop(c *channel) {
+	if c.byteFlow {
+		for {
+			item, ok := c.byteOut.Pop(c.done)
+			if !ok {
+				return
+			}
+			if item.CloseWrite {
+				if c.remoteClosed() {
+					c.close()
+				}
+				continue
+			}
+			if err := c.writeLocal(item.Data); err != nil {
+				t.sendClose(c)
+				c.close()
+				return
+			}
+			if grant := c.recvWin.Consumed(len(item.Data), t.activeChannelCount()); grant > 0 {
+				t.sendByteWindowUpdate(c, grant)
+			}
+			t.c.bytesDown.Add(uint64(len(item.Data)))
+		}
+	}
 	for {
 		select {
 		case <-c.done:
@@ -632,34 +703,52 @@ func (t *tunnel) pumpLocal(c *channel) {
 	t.pumpLocalFrom(c, c.conn, nil)
 }
 
+func (t *tunnel) sendLocalChunk(c *channel, b []byte) bool {
+	if c.byteFlow {
+		rem := b
+		for len(rem) > 0 {
+			take, ok := c.sendWin.Acquire(len(rem), c.done)
+			if !ok {
+				return false
+			}
+			if sendErr := t.sendChannelData(c, rem[:take]); sendErr != nil {
+				c.close()
+				return false
+			}
+			t.c.bytesUp.Add(uint64(take))
+			rem = rem[take:]
+		}
+		return true
+	}
+	if !c.waitCredit() {
+		return false
+	}
+	if sendErr := t.sendChannelData(c, b); sendErr != nil {
+		c.close()
+		return false
+	}
+	t.c.bytesUp.Add(uint64(len(b)))
+	return true
+}
+
 func (t *tunnel) pumpLocalFrom(c *channel, r io.Reader, prefix []byte) {
 	for len(prefix) > 0 {
 		n := len(prefix)
 		if n > proto.MaxDataLen {
 			n = proto.MaxDataLen
 		}
-		if !c.waitCredit() {
+		if !t.sendLocalChunk(c, prefix[:n]) {
 			return
 		}
-		if sendErr := t.sendChannelData(c, prefix[:n]); sendErr != nil {
-			c.close()
-			return
-		}
-		t.c.bytesUp.Add(uint64(n))
 		prefix = prefix[n:]
 	}
 	buf := make([]byte, proto.MaxDataLen)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			if !c.waitCredit() {
+			if !t.sendLocalChunk(c, buf[:n]) {
 				return
 			}
-			if sendErr := t.sendChannelData(c, buf[:n]); sendErr != nil {
-				c.close()
-				return
-			}
-			t.c.bytesUp.Add(uint64(n))
 		}
 		if err != nil {
 			t.sendClose(c)
@@ -699,6 +788,19 @@ func (t *tunnel) sendWindowUpdate(c *channel, frames int) {
 	_ = t.sendEncryptedLocked(sess, proto.TWindowUpdate, c.id, proto.Marshal(proto.WindowUpdate{Frames: frames}))
 }
 
+func (t *tunnel) sendByteWindowUpdate(c *channel, bytes int) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	if c.closed.Load() {
+		return
+	}
+	sess := t.session.Load()
+	if sess == nil || sess != c.session {
+		return
+	}
+	_ = t.sendEncryptedLocked(sess, proto.TWindowUpdate, c.id, proto.Marshal(proto.WindowUpdate{Bytes: bytes}))
+}
+
 func (t *tunnel) sendClose(c *channel) {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
@@ -733,6 +835,15 @@ func (t *tunnel) sendPlain(typ proto.Type, payload []byte) error {
 	return t.conn.Send(proto.Frame{Version: proto.Version, Type: typ, Payload: payload})
 }
 
+func (t *tunnel) activeChannelCount() int {
+	t.chMu.Lock()
+	defer t.chMu.Unlock()
+	if len(t.channels) < 1 {
+		return 1
+	}
+	return len(t.channels)
+}
+
 func (t *tunnel) channel(id uint32) *channel {
 	t.chMu.Lock()
 	defer t.chMu.Unlock()
@@ -765,13 +876,17 @@ func (t *tunnel) failAll(err error) {
 // channel is one proxied TCP stream or UDP target. Its mutex guards half-close
 // flags; the socket is used outside the mutex so close can always interrupt I/O.
 type channel struct {
-	id      uint32
-	t       *tunnel
-	session *secure.Session
-	conn    net.Conn
-	udp     bool
-	flow    bool
-	credit  chan struct{}
+	id       uint32
+	t        *tunnel
+	session  *secure.Session
+	conn     net.Conn
+	udp      bool
+	flow     bool
+	byteFlow bool
+	credit   chan struct{}
+	sendWin  *flow.SendWindow
+	recvWin  *flow.RecvWindow
+	byteOut  *flow.ByteQueue
 
 	out    chan writeReq
 	udpOut chan []byte
@@ -793,6 +908,9 @@ type writeReq struct {
 }
 
 func (c *channel) enqueue(req writeReq) bool {
+	if c.byteFlow && c.byteOut != nil {
+		return c.byteOut.Push(flow.QueueItem{Data: req.data, CloseWrite: req.closeWrite})
+	}
 	if c.out == nil || c.done == nil {
 		return false
 	}
@@ -908,6 +1026,9 @@ func (c *channel) removeOnly() {
 func (c *channel) close() {
 	if !c.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if c.byteOut != nil {
+		c.byteOut.Close()
 	}
 	if c.done != nil {
 		close(c.done)

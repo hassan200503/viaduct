@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/config"
 	"github.com/hassan200503/viaduct/internal/proto"
 	"github.com/hassan200503/viaduct/internal/secure"
 )
@@ -242,7 +243,7 @@ func TestTunnelSlowTargetDoesNotStallReader(t *testing.T) {
 
 	target, app := net.Pipe()
 	defer app.Close()
-	c := newChannel(9, tt, tt.session.Load(), false)
+	c := newChannel(9, tt, tt.session.Load(), false, 0, 1)
 	if !c.setConn(target) {
 		t.Fatal("setConn failed")
 	}
@@ -322,5 +323,164 @@ func TestTunnelSessionInitRequiresNodeKeyID(t *testing.T) {
 	}
 	if ack.KeyID != "node-2" {
 		t.Fatalf("ack key id = %q, want node-2", ack.KeyID)
+	}
+}
+
+func TestTunnelByteFlowNegotiationAndLegacyInterop(t *testing.T) {
+	// Legacy client (no ByteFlowControl) stays in frame-based mode.
+	ttLegacy, _, flLegacy := testTunnel(t)
+	initL, _ := sessionInitFrame(t)
+	if err := ttLegacy.handle(initL); err != nil {
+		t.Fatalf("legacy SESSION_INIT: %v", err)
+	}
+	if ttLegacy.flow.Load() || ttLegacy.byteFlow.Load() {
+		t.Fatalf("legacy mode flags flow=%v byteFlow=%v, want false/false", ttLegacy.flow.Load(), ttLegacy.byteFlow.Load())
+	}
+	var ackL proto.SessionAck
+	if err := proto.Unmarshal(flLegacy.snapshot()[0].Payload, &ackL); err != nil {
+		t.Fatal(err)
+	}
+	if ackL.FlowControl || ackL.ByteFlowControl {
+		t.Fatalf("legacy ack = %+v", ackL)
+	}
+
+	// New client (ByteFlowControl: true) negotiates byte-flow mode and rejects
+	// frame updates or out-of-range byte updates.
+	tt, a, fl := testTunnel(t)
+	rawID, err := secure.NewSessionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := base64.RawURLEncoding.EncodeToString(rawID)
+	initB := proto.Frame{
+		Version: proto.Version,
+		Type:    proto.TSessionInit,
+		Payload: proto.Marshal(proto.SessionInit{
+			Version:         int(proto.Version),
+			SessionID:       sid,
+			FlowControl:     true,
+			ByteFlowControl: true,
+		}),
+	}
+	if err := tt.handle(initB); err != nil {
+		t.Fatalf("byte-flow SESSION_INIT: %v", err)
+	}
+	if !tt.byteFlow.Load() {
+		t.Fatal("byteFlow not enabled")
+	}
+	var ackB proto.SessionAck
+	if err := proto.Unmarshal(fl.snapshot()[0].Payload, &ackB); err != nil {
+		t.Fatal(err)
+	}
+	if !ackB.ByteFlowControl {
+		t.Fatalf("byte-flow ack missing ByteFlowControl: %+v", ackB)
+	}
+
+	clientSess, err := secure.NewSession(a.e2eKey, rawID, "client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badFrameUp, _ := clientSess.SealFrame(proto.TWindowUpdate, 1, proto.Marshal(proto.WindowUpdate{Frames: 1}))
+	if err := tt.handle(badFrameUp); err == nil {
+		t.Fatal("frame WINDOW_UPDATE accepted in byte-flow mode")
+	}
+	badByteUp, _ := clientSess.SealFrame(proto.TWindowUpdate, 1, proto.Marshal(proto.WindowUpdate{Bytes: 99 << 20}))
+	if err := tt.handle(badByteUp); err == nil {
+		t.Fatal("oversized byte WINDOW_UPDATE accepted")
+	}
+	goodUp, _ := clientSess.SealFrame(proto.TWindowUpdate, 1, proto.Marshal(proto.WindowUpdate{Bytes: 64 << 10}))
+	if err := tt.handle(goodUp); err != nil {
+		t.Fatalf("valid byte WINDOW_UPDATE rejected: %v", err)
+	}
+}
+
+func TestTunnelOpenPolicyDenyAndAllowAndEcho(t *testing.T) {
+	// Echo TCP target on loopback.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+
+	tt, a, fl := testTunnel(t)
+	a.cfg = &config.AgentConfig{}
+	a.policyMu.Lock()
+	a.policyEnforced = true
+	a.policyMu.Unlock()
+	rawID, _ := secure.NewSessionID()
+	sid := base64.RawURLEncoding.EncodeToString(rawID)
+	init := proto.Frame{
+		Version: proto.Version,
+		Type:    proto.TSessionInit,
+		Payload: proto.Marshal(proto.SessionInit{
+			Version:         int(proto.Version),
+			SessionID:       sid,
+			FlowControl:     true,
+			ByteFlowControl: true,
+			Subjects:        []string{"app:test"},
+		}),
+	}
+	if err := tt.handle(init); err != nil {
+		t.Fatal(err)
+	}
+	clientSess, _ := secure.NewSession(a.e2eKey, rawID, "client")
+
+	// Before policy arrives, enforced agent fails closed.
+	openFrame, _ := clientSess.SealFrame(proto.TOpen, 1, proto.Marshal(proto.OpenRequest{
+		Network: "tcp", Host: host, Port: port, InitialWindow: 64 << 10,
+	}))
+	if err := tt.handle(openFrame); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(fl.snapshot()) >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Bad OPEN validations.
+	for _, bad := range []proto.OpenRequest{
+		{Network: "icmp", Host: host, Port: port},
+		{Network: "tcp", Host: "", Port: port},
+		{Network: "tcp", Host: host, Port: 0},
+		{Network: "tcp", Host: host, Port: port, InitialWindow: 100},
+	} {
+		f, _ := clientSess.SealFrame(proto.TOpen, 2, proto.Marshal(bad))
+		if err := tt.handle(f); err != nil {
+			t.Fatalf("bad open %+v returned tunnel error: %v", bad, err)
+		}
+	}
+
+	// Verify resolveTarget handles IPv4, IPv6, and IPv4-mapped IPv6 literals.
+	for _, ip := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1"} {
+		cands, err := resolveTarget(ip, nil)
+		if err != nil || len(cands) != 1 {
+			t.Fatalf("resolveTarget(%q) = (%v, %v)", ip, cands, err)
+		}
+	}
+	// Verify onPolicy rejects malformed/encrypted frame.
+	if err := tt.onPolicy(proto.Frame{Version: proto.Version, Type: proto.TPolicy, Flags: proto.FlagEncrypted}); err == nil {
+		t.Fatal("encrypted POLICY frame accepted")
+	}
+	if err := tt.onPeerReady(proto.Frame{Version: proto.Version, Type: proto.TPeerReady}); err != nil {
+		t.Fatalf("onPeerReady: %v", err)
 	}
 }

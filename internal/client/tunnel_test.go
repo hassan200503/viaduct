@@ -277,3 +277,104 @@ func TestTunnelSessionUsesRotatedNodeKey(t *testing.T) {
 		t.Fatalf("session does not use the rotated node key: %v", err)
 	}
 }
+
+func TestTunnelByteFlowNegotiationAndWindowUpdates(t *testing.T) {
+	master := bytes.Repeat([]byte{0x42}, secure.KeyLen)
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnel})
+	c.e2eKey = master
+	fl := &fakeLink{}
+	tt := newTunnel(context.Background(), c, fl, 20*time.Second)
+	t.Cleanup(tt.stop)
+
+	ready := proto.Frame{Version: proto.Version, Type: proto.TPeerReady, Payload: proto.Marshal(proto.PeerReady{Role: "agent"})}
+	if err := tt.handle(ready); err != nil {
+		t.Fatalf("PEER_READY: %v", err)
+	}
+	var init proto.SessionInit
+	if err := proto.Unmarshal(fl.snapshot()[0].Payload, &init); err != nil {
+		t.Fatal(err)
+	}
+	if !init.FlowControl || !init.ByteFlowControl {
+		t.Fatalf("SESSION_INIT did not offer byte flow control: %+v", init)
+	}
+	ack := proto.Frame{
+		Version: proto.Version,
+		Type:    proto.TSessionAck,
+		Payload: proto.Marshal(proto.SessionAck{
+			Version:         int(proto.Version),
+			SessionID:       init.SessionID,
+			FlowControl:     true,
+			ByteFlowControl: true,
+		}),
+	}
+	if err := tt.handle(ack); err != nil {
+		t.Fatalf("SESSION_ACK: %v", err)
+	}
+	if !tt.byteFlow.Load() {
+		t.Fatal("client did not enable byteFlow")
+	}
+
+	id, _ := base64.RawURLEncoding.DecodeString(init.SessionID)
+	agentSess, _ := secure.NewSession(master, id, "agent")
+
+	// Reject frame update in byte-flow mode.
+	badFrame, _ := agentSess.SealFrame(proto.TWindowUpdate, 1, proto.Marshal(proto.WindowUpdate{Frames: 1}))
+	if err := tt.handle(badFrame); err == nil {
+		t.Fatal("accepted frame WINDOW_UPDATE in byte-flow mode")
+	}
+	// Reject oversized byte update.
+	badBytes, _ := agentSess.SealFrame(proto.TWindowUpdate, 1, proto.Marshal(proto.WindowUpdate{Bytes: 99 << 20}))
+	if err := tt.handle(badBytes); err == nil {
+		t.Fatal("accepted oversized byte WINDOW_UPDATE")
+	}
+	// Accept valid byte update for unknown/closed channel.
+	goodBytes, _ := agentSess.SealFrame(proto.TWindowUpdate, 99, proto.Marshal(proto.WindowUpdate{Bytes: 64 << 10}))
+	if err := tt.handle(goodBytes); err != nil {
+		t.Fatalf("valid byte WINDOW_UPDATE rejected: %v", err)
+	}
+
+	// PEER_LOST clears byteFlow flag.
+	if err := tt.onPeerLost(proto.Frame{Version: proto.Version, Type: proto.TPeerLost}); err != nil {
+		t.Fatal(err)
+	}
+	if tt.byteFlow.Load() || tt.flow.Load() {
+		t.Fatal("PEER_LOST did not clear flow flags")
+	}
+}
+
+func TestHandleHTTPProxyRejectsMalformedAndEnforcesPolicy(t *testing.T) {
+	c := streamTestClient(&config.ClientConfig{ConnectPolicy: config.ConnectPolicyTunnel})
+	// Invalid request line -> 400.
+	server, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.handleHTTPProxy(server)
+	}()
+	_, _ = clientConn.Write([]byte("BADREQUEST\r\n\r\n"))
+	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 128)
+	n, _ := clientConn.Read(buf)
+	_ = clientConn.Close()
+	<-done
+	if !bytes.Contains(buf[:n], []byte("400")) {
+		t.Fatalf("malformed proxy request reply = %q, want 400", string(buf[:n]))
+	}
+
+	// CONNECT with no tunnel and ConnectPolicy=tunnel -> 502/503.
+	// Note: openStream retries briefly before giving up, so allow up to 6s.
+	server2, clientConn2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		c.handleHTTPProxy(server2)
+	}()
+	_, _ = clientConn2.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+	_ = clientConn2.SetReadDeadline(time.Now().Add(6 * time.Second))
+	n, _ = clientConn2.Read(buf)
+	_ = clientConn2.Close()
+	<-done2
+	if !bytes.Contains(buf[:n], []byte("502")) && !bytes.Contains(buf[:n], []byte("503")) {
+		t.Fatalf("CONNECT without tunnel reply = %q, want 502/503", string(buf[:n]))
+	}
+}

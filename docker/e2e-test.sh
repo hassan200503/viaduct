@@ -67,7 +67,13 @@ curl -fsS --max-time 300 --socks5-hostname "${SOCKS#socks5h://}" "$ORIGIN/bytes?
 end=$(date +%s%N)
 elapsed_ms=$(( (end - start) / 1000000 ))
 mibps=$(awk "BEGIN{printf \"%.2f\", 8 / ($elapsed_ms / 1000.0)}")
-echo "info  8 MiB in ${elapsed_ms} ms (${mibps} MiB/s)"
+min_mibps="${MIN_MIBPS:-0.50}"
+echo "info  8 MiB in ${elapsed_ms} ms (${mibps} MiB/s, floor ${min_mibps} MiB/s)"
+if awk "BEGIN{exit !($mibps < $min_mibps)}"; then
+    fail "throughput ${mibps} MiB/s below floor ${min_mibps} MiB/s"
+else
+    pass "throughput ${mibps} MiB/s meets floor ${min_mibps} MiB/s"
+fi
 
 if [ "$fail" -ne 0 ]; then
     echo "== result: FAILED =="

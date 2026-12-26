@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hassan200503/viaduct/internal/flow"
 	"github.com/hassan200503/viaduct/internal/netif"
 	"github.com/hassan200503/viaduct/internal/policy"
 	"github.com/hassan200503/viaduct/internal/proto"
@@ -43,9 +44,11 @@ type tunnel struct {
 	conn   linkConn
 	hb     time.Duration
 
-	writeMu sync.Mutex
-	flow    atomic.Bool
-	session atomic.Pointer[secure.Session]
+	writeMu    sync.Mutex
+	flow       atomic.Bool
+	byteFlow   atomic.Bool
+	recvBudget *flow.SessionBudget
+	session    atomic.Pointer[secure.Session]
 
 	// subjects are the authenticated policy subjects carried by SESSION_INIT.
 	// Channels copy the list when they open so a later session cannot change
@@ -63,13 +66,14 @@ type tunnel struct {
 func newTunnel(parent context.Context, a *Agent, conn linkConn, hb time.Duration) *tunnel {
 	ctx, cancel := context.WithCancel(parent)
 	t := &tunnel{
-		ctx:      ctx,
-		cancel:   cancel,
-		a:        a,
-		conn:     conn,
-		hb:       hb,
-		channels: make(map[uint32]*channel),
-		done:     make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+		a:          a,
+		conn:       conn,
+		hb:         hb,
+		recvBudget: flow.NewSessionBudget(flow.DefaultMaxSessionWindow),
+		channels:   make(map[uint32]*channel),
+		done:       make(chan struct{}),
 	}
 	go func() {
 		select {
@@ -285,11 +289,19 @@ func (t *tunnel) onSessionInit(f proto.Frame) error {
 	}
 	t.failAll("new session")
 	flowOn := init.FlowControl
+	byteFlowOn := init.FlowControl && init.ByteFlowControl
 	t.flow.Store(flowOn)
+	t.byteFlow.Store(byteFlowOn)
 	t.setSubjects(subjects)
 	t.writeMu.Lock()
 	t.session.Store(sess)
-	ack := proto.SessionAck{Version: int(proto.Version), SessionID: init.SessionID, FlowControl: flowOn, KeyID: keyID}
+	ack := proto.SessionAck{
+		Version:         int(proto.Version),
+		SessionID:       init.SessionID,
+		FlowControl:     flowOn,
+		ByteFlowControl: byteFlowOn,
+		KeyID:           keyID,
+	}
 	err = t.writeJSONLocked(proto.TSessionAck, ack)
 	t.writeMu.Unlock()
 	if err != nil {
@@ -320,6 +332,11 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 	if sess == nil {
 		return t.openError(ch, "no_session", "no active session")
 	}
+	if t.byteFlow.Load() {
+		if err := flow.ValidateInitialWindow(req.InitialWindow); err != nil {
+			return t.openError(ch, "bad_request", err.Error())
+		}
+	}
 	t.chMu.Lock()
 	if _, exists := t.channels[ch]; exists {
 		t.chMu.Unlock()
@@ -329,7 +346,7 @@ func (t *tunnel) onOpen(ch uint32, pt []byte) error {
 		t.chMu.Unlock()
 		return t.openError(ch, "too_many_channels", "channel limit reached")
 	}
-	c := newChannel(ch, t, sess, network == "udp")
+	c := newChannel(ch, t, sess, network == "udp", req.InitialWindow, len(t.channels)+1)
 	t.channels[ch] = c
 	t.a.activeChans.Add(1)
 	t.chMu.Unlock()
@@ -418,7 +435,11 @@ func (t *tunnel) dialChannel(c *channel, host string, port int, network string) 
 	if !c.setConn(conn) {
 		return
 	}
-	if err := t.sendEncrypted(proto.TOpenOK, c.id, proto.Marshal(proto.OpenReply{}), c.session); err != nil {
+	openReply := proto.OpenReply{}
+	if c.byteFlow && c.recvWin != nil {
+		openReply.InitialWindow = c.recvWin.Window()
+	}
+	if err := t.sendEncrypted(proto.TOpenOK, c.id, proto.Marshal(openReply), c.session); err != nil {
 		c.close()
 		return
 	}
@@ -436,6 +457,33 @@ func (t *tunnel) policyError(c *channel, message string) {
 }
 
 func (t *tunnel) writeTarget(c *channel) {
+	if c.byteFlow {
+		for {
+			item, ok := c.byteOut.Pop(c.done)
+			if !ok {
+				return
+			}
+			if item.CloseWrite {
+				if c.udp {
+					c.close()
+					return
+				}
+				if c.markWriteClosed() {
+					c.close()
+				}
+				continue
+			}
+			if err := c.write(item.Data); err != nil {
+				_ = t.sendEncrypted(proto.TClose, c.id, nil, c.session)
+				c.close()
+				return
+			}
+			if grant := c.recvWin.Consumed(len(item.Data), t.activeChannelCount()); grant > 0 {
+				_ = t.sendEncrypted(proto.TWindowUpdate, c.id, proto.Marshal(proto.WindowUpdate{Bytes: grant}), c.session)
+			}
+			t.a.bytesOut.Add(uint64(len(item.Data)))
+		}
+	}
 	for {
 		select {
 		case <-c.done:
@@ -469,14 +517,30 @@ func (t *tunnel) readTarget(c *channel) {
 	for {
 		n, err := c.read(buf)
 		if n > 0 {
-			if !c.waitCredit() {
-				return
+			if c.byteFlow {
+				rem := buf[:n]
+				for len(rem) > 0 {
+					take, ok := c.sendWin.Acquire(len(rem), c.done)
+					if !ok {
+						return
+					}
+					if sendErr := t.sendEncrypted(proto.TData, c.id, rem[:take], c.session); sendErr != nil {
+						c.close()
+						return
+					}
+					t.a.bytesIn.Add(uint64(take))
+					rem = rem[take:]
+				}
+			} else {
+				if !c.waitCredit() {
+					return
+				}
+				if sendErr := t.sendEncrypted(proto.TData, c.id, buf[:n], c.session); sendErr != nil {
+					c.close()
+					return
+				}
+				t.a.bytesIn.Add(uint64(n))
 			}
-			if sendErr := t.sendEncrypted(proto.TData, c.id, buf[:n], c.session); sendErr != nil {
-				c.close()
-				return
-			}
-			t.a.bytesIn.Add(uint64(n))
 		}
 		if err != nil {
 			_ = t.sendEncrypted(proto.TClose, c.id, nil, c.session)
@@ -504,10 +568,22 @@ func (t *tunnel) onWindowUpdate(ch uint32, pt []byte) error {
 	if err := proto.Unmarshal(pt, &up); err != nil {
 		return err
 	}
-	if up.Frames < 1 || up.Frames > chanQueueDepth {
+	c := t.channel(ch)
+	if t.byteFlow.Load() {
+		if up.Frames != 0 {
+			return errors.New("agent: unexpected frame window update in byte-flow mode")
+		}
+		if err := flow.ValidateUpdateBytes(up.Bytes); err != nil {
+			return err
+		}
+		if c == nil || !c.byteFlow {
+			return nil
+		}
+		return c.sendWin.Grant(up.Bytes)
+	}
+	if up.Bytes != 0 || up.Frames < 1 || up.Frames > chanQueueDepth {
 		return errors.New("agent: invalid window update")
 	}
-	c := t.channel(ch)
 	if c == nil || !c.flow {
 		return nil
 	}
@@ -595,6 +671,15 @@ func (t *tunnel) sendPlain(typ proto.Type, payload []byte) error {
 	return t.conn.Send(proto.Frame{Version: proto.Version, Type: typ, Payload: payload})
 }
 
+func (t *tunnel) activeChannelCount() int {
+	t.chMu.Lock()
+	defer t.chMu.Unlock()
+	if len(t.channels) < 1 {
+		return 1
+	}
+	return len(t.channels)
+}
+
 func (t *tunnel) channel(id uint32) *channel {
 	t.chMu.Lock()
 	defer t.chMu.Unlock()
@@ -642,7 +727,11 @@ type channel struct {
 	session  *secure.Session
 	udp      bool
 	flow     bool
+	byteFlow bool
 	credit   chan struct{}
+	sendWin  *flow.SendWindow
+	recvWin  *flow.RecvWindow
+	byteOut  *flow.ByteQueue
 	subjects []string
 
 	out  chan writeReq
@@ -660,16 +749,24 @@ type writeReq struct {
 	closeWrite bool
 }
 
-func newChannel(id uint32, t *tunnel, sess *secure.Session, udp bool) *channel {
+func newChannel(id uint32, t *tunnel, sess *secure.Session, udp bool, peerInitialWindow int, activeStreams int) *channel {
 	c := &channel{
 		id:       id,
 		t:        t,
 		session:  sess,
 		udp:      udp,
 		subjects: t.currentSubjects(),
-		out:      make(chan writeReq, chanQueueDepth+1),
 		done:     make(chan struct{}),
 	}
+	if !udp && t.byteFlow.Load() {
+		c.byteFlow = true
+		c.sendWin = flow.NewSendWindow(peerInitialWindow)
+		recvInit := t.recvBudget.InitialWindow(activeStreams)
+		c.recvWin = flow.NewRecvWindow(recvInit, t.recvBudget)
+		c.byteOut = flow.NewByteQueue(flow.MaxStreamWindow, t.recvBudget)
+		return c
+	}
+	c.out = make(chan writeReq, chanQueueDepth+1)
 	if !udp && t.flow.Load() {
 		c.flow = true
 		c.credit = make(chan struct{}, chanQueueDepth)
@@ -706,6 +803,9 @@ func (c *channel) grant(frames int) {
 }
 
 func (c *channel) enqueue(req writeReq) bool {
+	if c.byteFlow && c.byteOut != nil {
+		return c.byteOut.Push(flow.QueueItem{Data: req.data, CloseWrite: req.closeWrite})
+	}
 	if c.out == nil || c.done == nil {
 		return false
 	}
@@ -794,6 +894,9 @@ func (c *channel) close() {
 	c.closed = true
 	conn := c.conn
 	c.mu.Unlock()
+	if c.byteOut != nil {
+		c.byteOut.Close()
+	}
 	if c.done != nil {
 		close(c.done)
 	}

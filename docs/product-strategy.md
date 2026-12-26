@@ -114,10 +114,14 @@ traffic or metadata."*
   L7 gateways, key-injecting proxies, NetBird Agent Network, Google Agent
   Gateway, Microsoft Foundry egress controls, Neuwerk, OpenWAF Egress and
   managed static-IP gateways such as Proofbound and QuotaGuard.
-- None combines all of: self-hosted operation, a relay that forwards
-  ciphertext only, egress through nodes on networks the customer already
-  owns, policy for unmanaged devices *and* workloads, and offline-verifiable
-  audit, in one small binary that needs no kernel driver or inbound port.
+- **Testable hypothesis (2026-12-26):** Developers running apps on serverless,
+  PaaS, or hosted CI who call IP-allowlisted APIs (such as payment providers
+  and banks) may prefer a single self-hosted binary that combines a fixed
+  outbound IP, per-app destination allowlisting, and hash-chained audit logs
+  over managed static-IP proxies or hand-configured Squid. This claim is
+  **unproven** until Gate G1 passes (see `docs/validation.md`). Earlier
+  wording claiming "none combines all of..." was too broad to prove and has
+  been replaced with this testable hypothesis.
 - One naming risk: an unrelated GraphQL project called Viaduct by Airbnb
   exists on GitHub. Search terms and branding need a clear qualifier
   ("Viaduct access/egress") or a future rename; this is an owner decision.
