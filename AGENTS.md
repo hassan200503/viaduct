@@ -72,13 +72,15 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
 - `internal/policy` — deny-by-default policy engine, subjects/destinations,
   audit of every allow/deny decision.
 - `internal/rbac` — fixed admin roles and permissions.
-- `internal/admin` — optional admin listener: OIDC login with PKCE, sessions,
-  CSRF/Origin checks, policy API, static console, admin audit events.
-- `internal/audit` — append-only hash-chained JSONL audit log with rotation
-  and offline `viaduct audit verify`.
+- `internal/admin` — optional admin listener: OIDC login with PKCE, sessions
+  (in memory or hashed durable store), per-IP failure limits, one-time local
+  break-glass, CSRF/Origin checks, policy and audit read/verify APIs, static
+  console, admin audit events.
+- `internal/audit` — append-only hash-chained JSONL audit log with rotation,
+  bounded filtering/pagination reads and offline `viaduct audit verify`.
 - `internal/config` — strict config parsing and validation for all roles.
 - `cmd/viaduct` — single binary: relay, agent, client, tun, init,
-  node-init, enroll, ca, version, dns.
+  node-init, enroll, ca, audit, admin, version, dns.
 
 ## Security invariants (keep these true)
 
@@ -103,7 +105,12 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
 10. The admin listener requires `audit_log`, OIDC login (PKCE, state, nonce,
     RS256 ID token checks), roles from `role_map`/`default_role`, session
     cookies with CSRF and Origin checks on writes, and TLS for any
-    non-loopback address (ADR 0009). Admin writes are audited.
+    non-loopback address (ADR 0009). Admin writes are audited. Optional
+    `admin.session_store` persists only hashed session IDs with mode 0600 and
+    atomic replacement; `admin.break_glass_file` enables a hashed, one-time,
+    short-lived local owner token (ADR 0011). Admin login and break-glass
+    failures are rate limited per IP. Audit reads and verification require
+    `audit.read`.
 11. Egress policy is enforced per open by the active agent (ADR 0010): the
     relay maps client tokens to authenticated subjects, pushes digest-checked
     snapshots and audits one `policy.decision` per report. Policy denials
@@ -127,12 +134,13 @@ impaired end-to-end tests, and CodeQL. Keep `main` green.
   - hash-chained audit log and offline verify (ADR 0008): done;
   - OIDC login, RBAC, admin API/console with TLS, sessions, CSRF and audit
     of admin actions (ADR 0009): done;
+  - durable hashed sessions, one-time local break-glass, per-IP admin
+    failure limits, audit read/verify API and console panels (ADR 0011): done;
   - data-plane egress policy enforcement with authenticated bearer-token
     subjects, relay-pushed snapshots, agent evaluation, audit of every
     decision, no direct fallback on denial and outdated-peer rejection
     (ADR 0010): done;
-  - remaining admin gaps: local break-glass, durable sessions and an audit
-    read API.
+  - remaining Phase 2 gap: per-user/per-device data-plane credentials.
 - Phase 3: workload identity (CI OIDC/mTLS) and per-device data-plane
   credentials; signed audit checkpoints and decision receipts; static egress
   verification; multi-relay failover; backup and restore.
@@ -156,7 +164,11 @@ Viaduct GraphQL project (see `docs/product-strategy.md`).
   settings; a non-loopback `admin.listen` requires `admin.tls_cert` and
   `admin.tls_key`. Configure `redirect_url` to the public
   `https://<admin-host>/admin/callback` and `role_map` group names to roles
-  (`viewer`, `auditor`, `operator`, `admin`, `owner`).
+  (`viewer`, `auditor`, `operator`, `admin`, `owner`). Optional
+  `admin.session_store` keeps hashed sessions across restarts (0600 state
+  file). Optional `admin.break_glass_file` enables one-time owner tokens from
+  `viaduct admin break-glass -config relay.json`; keep it disabled when not
+  needed and protect the relay host as owner access.
 - Upgrade the relay and clients before rotating nodes to a new key epoch.
   Agents need `ping_url` to pick up rotations.
 - Keep deployment-specific files out of git. `secrets/` and `run/` are local

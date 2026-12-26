@@ -7,12 +7,13 @@ dashboard TLS, explicit plain-HTTP dashboard opt-in, separated
 offline-root/intermediate signer and short-lived renewable node certificates
 (ADR 0005), and automated per-node key rotation with one-epoch overlap
 (ADR 0006). Phase 2 identity and policy is in progress: the deny-by-default
-policy engine, hash-chained audit, and OIDC/RBAC admin API and console
-(ADR 0007, ADR 0008, ADR 0009) are done. Data-plane egress policy enforcement
-is done (ADR 0010). Remaining Phase 2 gaps are per-user/per-device
-data-plane credentials and local break-glass, durable sessions and an audit
-read API. The product direction is recorded in `docs/product-strategy.md`.
-Nothing in this document is a certification claim.
+policy engine, hash-chained audit, OIDC/RBAC admin API and console (ADR 0007,
+ADR 0008, ADR 0009), durable hashed sessions, local break-glass, per-IP admin
+failure limits and the audit read/verify API (ADR 0011) are done. Data-plane
+egress policy enforcement is done (ADR 0010). The remaining Phase 2 gap is
+per-user/per-device data-plane credentials. The product direction is recorded
+in `docs/product-strategy.md`. Nothing in this document is a certification
+claim.
 
 ## 1. Honest baseline
 
@@ -164,15 +165,20 @@ Planned technical changes:
 ### Phase 2: Identity and policy MVP
 
 - OIDC login (Google Workspace, Microsoft Entra, Okta or generic): done
-  (ADR 0009). Local break-glass admin: not done. MFA is delegated to the IdP.
+  (ADR 0009). Local one-time break-glass admin login (CLI-issued hashed token,
+  short TTL, owner session capped at one hour, per-IP failure limit): done
+  (ADR 0011). MFA is delegated to the IdP.
 - RBAC: done (`internal/rbac`). Per-group target allowlists are expressed as
   policy rules; the console edits policy JSON, not per-rule forms yet.
 - Admin API and console with TLS, session cookies, CSRF/Origin checks and
-  audit on every write: done. Sessions are in memory; no durable session
-  store or multi-replica sharing yet.
+  audit on every write: done. Sessions use hashed IDs; an optional atomic
+  0600 `session_store` keeps them across a single-relay restart (ADR 0011).
+  Multi-replica session sharing and a distributed revocation list are not
+  built.
 - Policy engine package with table-driven tests: done (ADR 0007).
   Dry-run connection check API and console form: done (ADR 0010). Audit
-  read/node/role API: not done.
+  read/verify API (`audit.read`) and console audit panel: done (ADR 0011).
+  Node/enrollment/role admin APIs remain open.
 - Data-plane egress policy enforcement: done (ADR 0010). The relay maps
   client tokens to subjects (`client_subject`, `client_identities`) and
   pushes digested snapshots. The active agent resolves targets, evaluates
@@ -181,10 +187,11 @@ Planned technical changes:
   disables direct fallback while fresh relay status says it is on. Outdated
   agents and clients are rejected by an enforcing relay.
 - Exit criteria (partially met): a team of 5 users with 2 roles and 3 target
-  groups can sign in with OIDC and save policy rules through the admin API,
-  and traffic is filtered per connection with audited decisions. Policy
-  subjects on the data path are bearer-token subjects, not per-user OIDC
-  logins or devices; policy editing is still JSON text.
+  groups can sign in with OIDC, save policy rules through the admin API, and
+  inspect recent audit decisions through the `audit.read` API; traffic is
+  filtered per connection with audited decisions. Policy subjects on the data
+  path are bearer-token subjects, not per-user OIDC logins or devices; policy
+  editing is still JSON text; node/enrollment/role APIs are not built.
 
 ### Phase 3: Data plane v2 and resilience
 
@@ -251,11 +258,13 @@ Review gates for this branch: `gofmt`, `go vet`, `go build`, full
 `go test ./...`, targeted race tests, `govulncheck`, and a diff review.
 
 Next phase: workload identity and per-device data-plane credentials, signed
-audit checkpoints, then remaining admin items (local break-glass, durable
-sessions, audit read API). Identity and policy: OIDC, RBAC, admin API,
-deny-by-default policy engine, data-plane enforcement by the active agent and
-audit on every allow/deny decision are in place. Key rotation with overlap
-completed Phase 1.
+audit checkpoints, then remaining Phase 3 reliability and assurance work
+(multi-relay failover, backup/restore, external pentest, SBOM, signed
+releases). Identity and policy: OIDC, RBAC, admin API, deny-by-default policy
+engine, data-plane enforcement by the active agent, durable admin sessions,
+local break-glass, anti-replay/rate-limited admin endpoints, audit
+read/verify and audit on every allow/deny decision are in place. Key rotation
+with overlap completed Phase 1.
 
 ## 6. Risks and decisions that need the owner
 

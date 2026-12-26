@@ -31,14 +31,17 @@ audited or certified. This page lists what exists and what is still missing.
   Relay and client dashboards show policy status.
 - Append-only hash-chained JSONL audit log with offline verification
   (`viaduct audit verify`) and legacy-prefix support (ADR 0008).
-- Optional admin plane (ADR 0009): OIDC authorization code + PKCE login,
-  RS256 ID token verification, RBAC roles (viewer, auditor, operator, admin,
-  owner), server-side sessions, CSRF and Origin checks, policy GET/PUT API,
-  a dry-run policy check API, static console with a connection test form,
-  and audit of every admin action. Non-loopback admin listeners require TLS;
-  the admin block requires `audit_log`.
-- Per-IP auth/dashboard failure limiting, opt-in geolocation, dashboard TLS
-  or explicit plain-HTTP opt-in.
+- Optional admin plane (ADR 0009, ADR 0011): OIDC authorization code + PKCE
+  login, RS256 ID token verification, RBAC roles (viewer, auditor, operator,
+  admin, owner), server-side sessions with hashed IDs, an optional 0600 atomic
+  durable session store, one-time local break-glass owner tokens (hashed file,
+  short TTL, CLI), per-IP login and break-glass failure limits, CSRF and Origin
+  checks, policy GET/PUT API, dry-run policy check API, audit read and verify
+  API for `audit.read`, a static console with policy, connection test, audit
+  and break-glass panels, and audit of every admin action. Non-loopback admin
+  listeners require TLS; the admin block requires `audit_log`.
+- Per-IP auth/dashboard/admin failure limiting, opt-in geolocation, dashboard
+  TLS or explicit plain-HTTP opt-in.
 - CI: gofmt, vet, build, race tests, govulncheck, cross-compilation, CodeQL,
   Dependabot, Docker clean and impaired end-to-end tests.
 
@@ -69,8 +72,13 @@ audited or certified. This page lists what exists and what is still missing.
 - Admin tests use a local fake OIDC provider and cover login/PKCE, token
   signature/issuer/audience/nonce/expiry checks, rejected algorithms, role
   mapping and default role, RBAC deny on policy writes, CSRF and Origin
-  checks, session expiry, strict policy save, and audit events. Config tests
-  cover admin validation and paths.
+  checks, session expiry, strict policy save, audit events, durable session
+  restart survival and store validation, break-glass issue/use/expiry/replay/
+  rate limit, login rate limiting, audit filtering/pagination, rotated-log
+  reads and tamper detection in the verify API. Config tests cover admin
+  validation and paths.
+- Local quality gates on the ADR 0011 tree: `gofmt`, `go vet`, `go build`,
+  `go test ./... -count=1`, targeted race tests and the full CI run.
 
 ## Not yet done
 
@@ -79,9 +87,11 @@ audited or certified. This page lists what exists and what is still missing.
   cannot verify target dials without seeing payloads. Client identity is a
   bearer token mapped to subjects; there is no device attestation or per-user
   login on the data path. Policy is enforced per connection, not per packet.
-- Admin gaps: no local break-glass login, sessions are in memory (a restart
-  signs everyone out), no durable session revocation, no audit read/node/role
-  API, and the console edits policy JSON rather than per-rule forms.
+- Admin gaps: no multi-replica session sharing or distributed revocation (the
+  optional durable store is one local file per relay); no node/enrollment/role
+  admin API yet; the console edits policy JSON rather than per-rule forms;
+  audit read/verify covers the active file and one rotated predecessor, not
+  older archives or signed checkpoints.
 - Phase 3 remaining: multi-relay registration, graceful drain and session
   migration; backup/restore tooling; workload identity (CI OIDC/mTLS); signed
   audit checkpoints and decision receipts; resumable streams.

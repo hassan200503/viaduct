@@ -194,6 +194,9 @@ func TestLoadRelayAdminValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid admin config rejected: %v", err)
 	}
+	if c.Admin.SessionStore != "" {
+		t.Fatalf("empty session_store resolved to %q", c.Admin.SessionStore)
+	}
 	a := c.Admin
 	if a == nil {
 		t.Fatal("admin config is nil")
@@ -206,6 +209,30 @@ func TestLoadRelayAdminValidation(t *testing.T) {
 	}
 	if !filepath.IsAbs(a.PolicyFile) || strings.HasSuffix(a.OIDC.Issuer, "/") {
 		t.Fatalf("policy path %q / issuer %q", a.PolicyFile, a.OIDC.Issuer)
+	}
+
+	// A relative session store resolves against the relay config directory.
+	storeAdmin := strings.Replace(valid, `"policy_file"`, `"session_store":"state/admin-sessions.json","policy_file"`, 1)
+	c, err = LoadRelay(write("sessionstore", storeAdmin, true))
+	if err != nil {
+		t.Fatalf("valid session_store rejected: %v", err)
+	}
+	if want := filepath.Join(dir, "state", "admin-sessions.json"); c.Admin.SessionStore != want {
+		t.Fatalf("session_store = %q, want %q", c.Admin.SessionStore, want)
+	}
+
+	// A relative break-glass file resolves against the relay config directory
+	// and an empty value stays empty (break-glass disabled).
+	bgAdmin := strings.Replace(valid, `"policy_file"`, `"break_glass_file":"state/break-glass.json","policy_file"`, 1)
+	c, err = LoadRelay(write("breakglass", bgAdmin, true))
+	if err != nil {
+		t.Fatalf("valid break_glass_file rejected: %v", err)
+	}
+	if want := filepath.Join(dir, "state", "break-glass.json"); c.Admin.BreakGlassFile != want {
+		t.Fatalf("break_glass_file = %q, want %q", c.Admin.BreakGlassFile, want)
+	}
+	if c.Admin.SessionStore != "" {
+		t.Fatalf("empty session_store resolved to %q", c.Admin.SessionStore)
 	}
 
 	// A non-loopback listener works with TLS, and TLS paths are resolved.

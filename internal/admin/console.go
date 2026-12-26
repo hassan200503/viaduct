@@ -15,6 +15,14 @@ const consoleHTML = `<!doctype html>
 <p id="who"></p>
 <div id="signin" hidden>
   <a class="button" href="/admin/login">Sign in with your identity provider</a>
+  <h2>Local break-glass</h2>
+  <p class="muted">Use a one-time token from <code>viaduct admin break-glass</code>. Each token works once and expires quickly.</p>
+  <label for="break-glass-token">Break-glass token</label>
+  <input id="break-glass-token" type="password" autocomplete="off" spellcheck="false">
+  <div class="row">
+    <button id="break-glass-submit" type="button" class="secondary">Use break-glass token</button>
+  </div>
+  <p id="break-glass-result" role="status"></p>
 </div>
 <div id="editor" hidden>
   <h2>Egress policy</h2>
@@ -41,6 +49,15 @@ const consoleHTML = `<!doctype html>
     <button id="sim-run" type="button">Check</button>
   </div>
   <p id="sim-result" role="status"></p>
+  <h2>Audit log</h2>
+  <p class="muted">Read recent events or verify the retained hash chains. Audit reads are recorded.</p>
+  <div class="row">
+    <label for="audit-limit">Events<input id="audit-limit" type="number" min="1" max="200" value="50"></label>
+    <button id="audit-load" type="button">Load events</button>
+    <button id="audit-verify" type="button" class="secondary">Verify chain</button>
+  </div>
+  <p id="audit-result" role="status"></p>
+  <ul id="audit-list" class="audit-list"></ul>
 </div>
 </main>
 <script src="/admin/assets/app.js" defer></script>
@@ -54,6 +71,9 @@ const consoleJS = `(function () {
   var statusEl = document.getElementById("status");
   var whoEl = document.getElementById("who");
   var signinEl = document.getElementById("signin");
+  var breakGlassTokenEl = document.getElementById("break-glass-token");
+  var breakGlassSubmitEl = document.getElementById("break-glass-submit");
+  var breakGlassResultEl = document.getElementById("break-glass-result");
   var editorEl = document.getElementById("editor");
   var policyEl = document.getElementById("policy");
   var saveEl = document.getElementById("save");
@@ -66,6 +86,11 @@ const consoleJS = `(function () {
   var simProtocolEl = document.getElementById("sim-protocol");
   var simRunEl = document.getElementById("sim-run");
   var simResultEl = document.getElementById("sim-result");
+  var auditLimitEl = document.getElementById("audit-limit");
+  var auditLoadEl = document.getElementById("audit-load");
+  var auditVerifyEl = document.getElementById("audit-verify");
+  var auditResultEl = document.getElementById("audit-result");
+  var auditListEl = document.getElementById("audit-list");
 
   function showLogin() {
     statusEl.textContent = "You need to sign in to manage Viaduct.";
@@ -92,6 +117,7 @@ const consoleJS = `(function () {
       }
       var me = await meRes.json();
       csrf = me.csrf_token;
+      signinEl.hidden = true;
       statusEl.textContent = "Signed in.";
       whoEl.textContent = (me.email || me.name || me.subject) + " - roles: " + me.roles.join(", ");
       var polRes = await getJSON("/admin/api/policies");
@@ -193,6 +219,110 @@ const consoleJS = `(function () {
     }
   });
 
+  auditLoadEl.addEventListener("click", async function () {
+    auditResultEl.textContent = "";
+    while (auditListEl.firstChild) { auditListEl.removeChild(auditListEl.firstChild); }
+    var limit = Number(auditLimitEl.value.trim());
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      auditResultEl.textContent = "Events must be a whole number from 1 to 200.";
+      return;
+    }
+    try {
+      var res = await getJSON("/admin/api/audit?limit=" + limit);
+      if (res.status === 401) { showLogin(); return; }
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) {
+        auditResultEl.textContent = "Audit read failed: " + (data.error || res.status);
+        return;
+      }
+      if (!data.events || !data.events.length) {
+        auditResultEl.textContent = "No audit events.";
+        return;
+      }
+      auditResultEl.textContent = "Showing " + data.events.length + " of " + data.total + " events (newest first).";
+      data.events.forEach(function (ev) {
+        var parts = [];
+        if (ev.time) { parts.push(ev.time); }
+        if (ev.event) { parts.push(ev.event); }
+        if (ev.outcome) { parts.push(ev.outcome); }
+        if (ev.actor) { parts.push("actor=" + ev.actor); }
+        if (ev.role) { parts.push("role=" + ev.role); }
+        if (ev.node) { parts.push("node=" + ev.node); }
+        if (ev.remote) { parts.push("remote=" + ev.remote); }
+        if (ev.detail) { parts.push("detail=" + ev.detail); }
+        var li = document.createElement("li");
+        li.textContent = parts.join(" | ");
+        if (ev.outcome === "denied" || ev.outcome === "failed") { li.className = "audit-bad"; }
+        auditListEl.appendChild(li);
+      });
+    } catch (e) {
+      auditResultEl.textContent = "Audit read failed: network error.";
+    }
+  });
+
+  auditVerifyEl.addEventListener("click", async function () {
+    auditResultEl.textContent = "";
+    while (auditListEl.firstChild) { auditListEl.removeChild(auditListEl.firstChild); }
+    try {
+      var res = await getJSON("/admin/api/audit/verify");
+      if (res.status === 401) { showLogin(); return; }
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) {
+        auditResultEl.textContent = "Verification failed: " + (data.error || res.status);
+        return;
+      }
+      var lines = [data.ok ? "Audit chain OK." : "Audit chain FAILED."];
+      (data.segments || []).forEach(function (seg) {
+        var text = seg.name + ": ";
+        if (!seg.present) {
+          text += seg.error || "not present";
+        } else if (seg.ok) {
+          text += "ok (" + seg.entries + " entries, head " + String(seg.head || "").slice(0, 16) + "...)";
+        } else {
+          text += "FAILED: " + (seg.error || "invalid");
+        }
+        lines.push(text);
+      });
+      auditResultEl.textContent = lines.join(" ");
+      auditResultEl.className = data.ok ? "allow" : "deny";
+      (data.segments || []).forEach(function (seg) {
+        var li = document.createElement("li");
+        li.textContent = seg.name + ": " + (seg.ok ? "ok" : (seg.error || "failed"));
+        auditListEl.appendChild(li);
+      });
+    } catch (e) {
+      auditResultEl.textContent = "Verification failed: network error.";
+    }
+  });
+
+  breakGlassSubmitEl.addEventListener("click", async function () {
+    breakGlassResultEl.textContent = "";
+    var token = breakGlassTokenEl.value.trim();
+    if (!token) {
+      breakGlassResultEl.textContent = "Enter a break-glass token.";
+      return;
+    }
+    try {
+      var res = await fetch("/admin/break-glass", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ token: token })
+      });
+      var data = await res.json().catch(function () { return {}; });
+      breakGlassTokenEl.value = "";
+      if (!res.ok) {
+        breakGlassResultEl.textContent = data.error || "Break-glass sign-in failed.";
+        return;
+      }
+      breakGlassResultEl.textContent = "Break-glass token accepted.";
+      await load();
+    } catch (e) {
+      breakGlassTokenEl.value = "";
+      breakGlassResultEl.textContent = "Break-glass sign-in failed: network error.";
+    }
+  });
+
   logoutEl.addEventListener("click", async function () {
     try {
       await fetch("/admin/logout", {
@@ -264,5 +394,14 @@ textarea {
   tab-size: 2;
 }
 #message { margin-top: 0.75rem; color: #fbbf24; }
+.audit-list {
+  margin: 0.75rem 0 0;
+  padding-left: 1.25rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+.audit-list li { margin-bottom: 0.35rem; }
+.audit-bad { color: #f87171; }
 [hidden] { display: none !important; }
 `

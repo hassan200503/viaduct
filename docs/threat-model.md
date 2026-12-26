@@ -54,9 +54,10 @@ This is a working engineering document, not a certification artifact.
 | T19 | Unrestricted egress from the active node | Data exfiltration / policy breach | Deny-by-default policy enforced by the active agent (ADR 0010): relay maps client tokens to authenticated subjects, pushes digest-checked snapshots, rejects outdated agents and clients, and audits one `policy.decision` per evaluated open. Agent resolves the target once, evaluates every candidate IP and dials the allowed resolved IP. Policy denials return `policy_denied` and never fall back direct; direct fallback is also disabled while fresh relay status says policy is enforced | Enforcement is per connection at the active agent, not per packet. A compromised agent is the enforcement point (T23). Policy covers TCP and UDP open requests, not data inside a stream |
 | T23 | Compromised active agent ignores policy or lies in decision reports | Data exfiltration / false audit evidence | Relay keeps no E2E key and cannot see payloads; agent reports allow/deny with subjects and target before dialing; relay compares the agent digest and shows `synced`; relay rejects agents without `policy-v1`; audit chain detects later edits | A compromised agent can dial any destination and report false allow decisions. The relay cannot verify target dials without breaking the ciphertext-only invariant. Treat the active node as trusted enforcement infrastructure and monitor its health and digest |
 | T24 | Outdated client falls back direct after a policy denial | Policy bypass | Enforcing relays reject clients that do not advertise `policy-v1` (`client_update_required`) and agents without it (`agent_update_required`); new clients treat `policy_denied` as final and suppress direct fallback while fresh relay status says enforced | Operators must upgrade agents and clients before enabling enforcement. A stale or missing relay status leaves the online-first fallback active; an enforcing relay pushes status on every status tick |
-| T20 | Stolen admin session cookie or CSRF bypass | Unauthorized policy change | Server-side random 256-bit session IDs, `HttpOnly`/`SameSite=Lax` cookies (`Secure` with TLS), bounded TTL, per-session CSRF token on writes, same-host `Origin` check, strict JSON only, audit of every write | No session revocation list or device binding; a stolen cookie is valid until TTL or logout; sessions end on relay restart. Use HTTPS and keep admin hosts patched |
-| T21 | Forged or replayed OIDC ID token | Admin impersonation | Authorization code + PKCE, state and nonce checks, RS256-only verification against provider JWKS (RSA >= 2048 bits), `iss`/`aud`/`exp`/`iat`/`nonce` checks, one-time state cookie, back-channel redirects disabled | Trust in the IdP and its JWKS; no local break-glass login, so an IdP outage blocks policy changes. Role mapping errors can over- or under-grant roles; review `role_map` |
-| T22 | Admin login or admin endpoint abused for DoS | Availability loss | Bounded state/pending/session maps, 1 MiB discovery/JWKS limit and 10 s back-channel timeout, 2 MiB policy body limit, admin listener separate from data plane | No per-IP rate limit on `/admin/login` or `/admin/callback` yet; put the listener behind TLS and a network allowlist or proxy rate limit |
+| T20 | Stolen admin session cookie or CSRF bypass | Unauthorized policy change | Server-side random 256-bit session IDs stored/looked up only by SHA-256 hash; `HttpOnly`/`SameSite=Lax` cookies (`Secure` with TLS); bounded TTL; optional atomic 0600 `session_store` holds only hashes, roles, CSRF and expiry; logout must persist deletion; per-session CSRF token on writes; same-host `Origin` check; strict JSON only; audit of every write | No distributed revocation list or device binding; a stolen cookie is valid until TTL or logout. The durable store is one local file per relay, so sessions do not span replicas, and store loss or corruption fails startup. Use HTTPS and keep admin hosts patched |
+| T21 | Forged or replayed OIDC ID token | Admin impersonation | Authorization code + PKCE, state and nonce checks, RS256-only verification against provider JWKS (RSA >= 2048 bits), `iss`/`aud`/`exp`/`iat`/`nonce` checks, one-time state cookie, back-channel redirects disabled, per-IP failure limit (20 per 5 min) | Trust in the IdP and its JWKS. Role mapping errors can over- or under-grant roles; review `role_map`. An IdP outage blocks OIDC logins; break-glass covers that case (T25) |
+| T22 | Admin login or admin endpoint abused for DoS | Availability loss | Bounded state/pending/session maps, 1 MiB discovery/JWKS limit and 10 s back-channel timeout, 2 MiB policy body limit, limited admin audit filters/page size, per-IP login failure limit (20 per 5 min) and break-glass limit (5 per 5 min) with 429 and `Retry-After`, admin listener separate from data plane | Limits are per process and per IP, not global or distributed; a distributed source flood can still consume CPU. Put the listener behind TLS and a network allowlist or proxy rate limit. Each denied or rate-limited attempt still writes an audit line |
+| T25 | Stolen, replayed or brute-forced local break-glass token | Owner-level admin impersonation | `break_glass_file` off by default; CLI writes only SHA-256 hash, 0600 file, 1 min to 1 h TTL (default 15 min); token printed once; POST-only JSON with same-origin check; constant-time hash compare; token file removed before session creation; one-time use; owner session capped at 1 h; per-IP failure limit (5 per 5 min); all attempts audited without the token | Anyone with shell or write access to the relay host can mint or consume a token; host access is owner-equivalent. No MFA beyond file possession. A copied token is usable until expiry or first use. Leave the path unset when unused and do not back up the file |
 | T11 | Local unprivileged user reads config or keys | Credential theft | 0600 files created by `init`; secrets directory gitignored | Depends on host permissions; no OS keychain yet |
 | T12 | Malicious local process on client uses loopback proxy | Traffic through tunnel | Loopback-only bindings | No auth on loopback SOCKS/HTTP/dashboard; OS-level isolation expected |
 | T13 | Relay host outage | Availability loss | Service supervision (systemd/Docker restart), failover to standby nodes, direct fallback when policy is not enforced | Relay host is a single point of failure; no HA relay yet. While fresh relay status says egress policy is enforced, the client fails closed instead of falling back direct |
@@ -81,7 +82,9 @@ This is a working engineering document, not a certification artifact.
 
 - Auth replay/role binding: `internal/auth`, `internal/relay` tests.
 - Session key separation and sequence checks: `internal/secure` tests.
-- Auth and dashboard throttling plus audit content: `internal/relay/enterprise_test.go`.
+- Auth, dashboard and admin throttling plus audit content:
+  `internal/relay/enterprise_test.go`, `internal/admin/admin_test.go`
+  (`TestBreakGlassRateLimitPerIP`, `TestAdminLoginFailuresRateLimitedPerIP`).
 - Audit formatting, rotation, sanitization, permissions: `internal/audit/audit_test.go`.
 - No-secret-in-audit check: `TestDashboardAuditDoesNotLeakToken`.
 - Policy engine: `internal/policy` tests (default deny, explicit deny, CIDR,
@@ -93,7 +96,16 @@ This is a working engineering document, not a certification artifact.
   deny without fallback, forged subject overwrite, no fallback when the
   tunnel is lost).
 - Hash-chained audit and offline verify: `internal/audit` tests and
-  `viaduct audit verify`.
+  `viaduct audit verify`. Bounded audit read/verify API and tamper detection:
+  `TestAuditReadFilteringPaginationAndVerify` and
+  `TestVerifyRetainedDetectsTampering` in `internal/admin`.
+- Durable hashed admin sessions (restart survival, logout persistence,
+  corrupt-store rejection, expiry pruning): `TestDurableSessionsSurviveRestartAndLogout`
+  and `TestDurableSessionStoreValidationAndExpiry`. Break-glass issue,
+  one-time use, expiry, malformed files and rate limit:
+  `TestBreakGlassIssueAndOneTimeLogin`,
+  `TestBreakGlassExpiryMethodsOriginAndDisabled`,
+  `TestBreakGlassRateLimitPerIP`.
 - Intermediate CA chain, trust bundle and short validity: `TestIntermediateCAChain`.
 - Renewal authorization and audit: `TestEnrollShortLivedCertAndRenew`,
   `TestNodeRenewHandler`.

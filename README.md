@@ -73,11 +73,13 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
   that do not advertise `policy-v1`.
 - **Optional admin plane** (`internal/admin`): OIDC login (authorization code
   + PKCE, RS256 ID token verification), RBAC roles (viewer, auditor,
-  operator, admin, owner), server-side sessions, CSRF and Origin checks, a
-  policy GET/PUT API, a dry-run connection test API and a small static
-  console. Non-loopback listeners need TLS, the admin block requires
-  `audit_log`, and admin actions are audited (ADR 0009). It is off unless
-  configured in `relay.json`.
+  operator, admin, owner), hashed server-side sessions (optional atomic
+  durable store), one-time local break-glass owner login, per-IP failure
+  limits, CSRF and Origin checks, a policy GET/PUT API, a dry-run connection
+  test API, audit read/verify API and a small static console. Non-loopback
+  listeners need TLS, the admin block requires `audit_log`, and admin actions
+  are audited (ADR 0009, ADR 0011). It is off unless configured in
+  `relay.json`.
 - **Windows TUN front end** (`viaduct tun`, elevated): sends UDP (WebRTC,
   QUIC, games) through the tunnel while TCP takes the physical adapter
   directly. It is Windows-only, IPv4-only and split, not a full VPN.
@@ -119,8 +121,11 @@ signed Wintun DLL; see `THIRD_PARTY_NOTICES.md`.
 - **Tamper-evident audit log:** append-only JSONL (0600, 8 MiB rotation) for
   auth, enrollment, renewal, rotation, failover, dashboard failures and every
   policy decision. Lines form a SHA-256 hash chain that
-  `viaduct audit verify FILE` checks offline (ADR 0002, ADR 0008).
-- Per-IP failure limiting for auth and dashboard tokens (ADR 0003).
+  `viaduct audit verify FILE` checks offline (ADR 0002, ADR 0008). The admin
+  API can read/verify the active log and its one rotated predecessor for
+  roles with `audit.read`.
+- Per-IP failure limiting for auth, dashboard, admin login and break-glass
+  attempts (ADR 0003, ADR 0011).
 - Relay dashboard with bearer token, strict CSP and optional TLS; plain HTTP on
   a non-loopback address needs explicit `dashboard_allow_plain_http: true`.
 - Geolocation lookup is off by default (`geo_lookup`).
@@ -306,7 +311,7 @@ What is proven and what is not is listed in [`STATUS.md`](STATUS.md).
 
 ```text
 cmd/viaduct/           one binary: relay, agent, client, init, node-init,
-                       enroll, ca, tun, version, dns
+                       enroll, ca, audit, admin, tun, version, dns
 cmd/viaduct-origin/    deterministic HTTP origin for verification
 cmd/viaduct-wan/       userspace WAN impairment proxy (test-only)
 cmd/viaduct-shelf/     utility commands
@@ -317,7 +322,7 @@ internal/relay/        pairing, node queue, failover, enrollment server
 internal/enroll/       wizard links, node credentials, renewal, rotation
 internal/policy/       deny-by-default policy engine and decision audit
 internal/rbac/         fixed admin roles and permissions
-internal/admin/        OIDC login, sessions, CSRF, policy API and console
+internal/admin/        OIDC login, sessions, break-glass, audit and policy APIs, console
 internal/nodewizard/   one-click wizard page and installers
 internal/link/         mTLS link and challenge-response auth
 internal/proto/        channel framing (fuzzed)
@@ -348,8 +353,11 @@ docs/                  architecture, threat model, ADRs, enterprise plan,
   one client slot and one client config per relay pairing. Policy subjects
   come from bearer tokens (`client_token` or `client_identities`), not from an
   end-user IdP login or device attestation. Policy is enforced per connection
-  by the active agent. Admin sessions live in memory and end on restart; there
-  is no local break-glass login.
+  by the active agent. Admin sessions stay in memory unless
+  `admin.session_store` is set; durable sessions are local to one relay.
+  Break-glass is a one-time local owner token minted on the relay host, not a
+  replacement for OIDC. Node, enrollment and role admin APIs are not wired
+  yet.
 - **Single relay, one active node.** Standby nodes provide availability, not
   bandwidth aggregation. The relay host is a single point of failure.
 - **No resumable streams.** A relay or agent restart drops in-flight streams;
