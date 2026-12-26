@@ -118,8 +118,9 @@ The systemd unit runs the relay as unprivileged user `viaduct`, reads
 `/etc/viaduct` as read-only, and keeps `/var/lib/viaduct` writable through
 `StateDirectory=viaduct` and `ReadWritePaths=/var/lib/viaduct` under
 `ProtectSystem=strict`. The relay writes `audit.jsonl`, `policy.json`,
-`tokens.json`, `presence.json` and other state there. Do not remove those
-writable-path settings: the relay cannot start or save policy without them.
+`tokens.json`, `presence.json`, any admin `session_store` and the temporary
+`break_glass_file` there. Do not remove those writable-path settings: the
+relay cannot start or save policy without them.
 `CAP_NET_BIND_SERVICE` is present in the unit for ports below 1024 and is not
 needed for the default port 7443.
 
@@ -139,6 +140,8 @@ provider and set its redirect URI to `https://<admin-host>/admin/callback`.
   "listen": "127.0.0.1:48500",
   "policy_file": "/var/lib/viaduct/policy.json",
   "session_ttl_seconds": 28800,
+  "session_store": "/var/lib/viaduct/admin-sessions.json",
+  "break_glass_file": "/var/lib/viaduct/break-glass.json",
   "oidc": {
     "issuer": "https://idp.example.com/realms/viaduct",
     "client_id": "viaduct-admin",
@@ -161,18 +164,74 @@ provider and set its redirect URI to `https://<admin-host>/admin/callback`.
   An admin block alone enables data-plane policy enforcement with
   `admin.policy_file`. See section 3.2 before you upgrade an existing admin
   deployment.
+- `session_store` is optional. When set, admin sessions survive a relay
+  restart in an atomic 0600 file that holds only hashed session IDs (never
+  the raw cookie tokens), roles, CSRF tokens and expiry. Keep it on local
+  state storage writable by the relay service user and include it in backups.
+  Startup fails on a corrupt or invalid store; remove the file to sign every
+  admin out. Without `session_store`, sessions stay in memory. The store is
+  per relay, not shared across replicas.
+- `break_glass_file` is optional. When set, it enables a one-time local
+  emergency owner login. Leave it unset if you do not need that path.
 - Open `https://<admin-host>/admin/`, sign in, edit the policy JSON and press
   Save. `PUT /admin/api/policies` validates, saves atomically and pushes the
   new snapshot to agents. Every write needs the session cookie, `X-CSRF-Token`
   from `/admin/api/me`, and a same-host `Origin`. The console also has a
   dry-run connection test (`POST /admin/api/policies/check`).
+- The console audit panel calls `GET /admin/api/audit` and
+  `GET /admin/api/audit/verify` (role permission `audit.read`). Query
+  parameters: `event`, `outcome`, `actor`, `node`, `since`, `until` (RFC 3339),
+  `order` (`desc` default or `asc`), `limit` (1 to 1000, default 100) and
+  `offset`. The API reads the active `audit.jsonl` and its one rotated
+  predecessor `audit.jsonl.1`. Older segments must be archived and checked
+  offline with `viaduct audit verify`.
 - Admin actions are audited as `admin.login`, `admin.logout`,
-  `admin.policy_updated`, `admin.access_denied`, `admin.csrf_failed` and
-  `admin.origin_denied`. Verify the log with `viaduct audit verify`.
-- Limits: sessions are in memory and end on restart; there is no local
-  break-glass login, no audit read/node/role admin API, and no per-IP login
-  rate limit on the admin listener. Restrict the listener by network or
-  reverse-proxy policy.
+  `admin.policy_updated`, `admin.access_denied`, `admin.csrf_failed`,
+  `admin.origin_denied`, `admin.break_glass`, `admin.audit_read` and
+  `admin.audit_verify`. Verify the log offline with `viaduct audit verify`.
+- Login failures on `/admin/login` and `/admin/callback` are limited per IP
+  to 20 per 5 minutes; break-glass failures are limited to 5 per 5 minutes.
+  Both return HTTP 429 with `Retry-After`. The limits are per process and per
+  IP; keep the listener behind TLS, a network allowlist or proxy rate limits
+  as well.
+- Limits: there is no node/enrollment/role admin API yet, the console edits
+  policy JSON rather than per-rule forms, and the session store is not shared
+  across relays.
+
+#### Break-glass procedure
+
+Use break-glass only when the identity provider is unavailable and an owner
+must change policy or inspect the console. Anyone with shell access to the
+relay host is already owner-equivalent; protect that access accordingly.
+
+1. Keep `break_glass_file` unset unless you need this path. When enabled, use
+   a path writable by the relay service user (for example
+   `/var/lib/viaduct/break-glass.json`). The relay rejects a file with broad
+   permissions on Unix.
+2. On the relay host, as a user that can read `relay.json` and write the
+   break-glass path:
+
+   ```sh
+   viaduct admin break-glass -config /etc/viaduct/relay.json
+   # Optional: -ttl 5m (allowed range 1m to 1h; default 15m)
+   ```
+
+   The command writes only the SHA-256 hash of the token, sets its expiry and
+   prints the token once. Do not paste it into logs, chat or tickets.
+3. Open the admin console, find **Local break-glass** on the sign-in panel,
+   paste the token and submit. Or send `POST /admin/break-glass` with
+   `Content-Type: application/json` and body `{"token":"..."}` from the same
+   origin.
+4. The server compares the hash, removes the token file before creating the
+   session, and logs `admin.break_glass` with actor `local:break-glass` and
+   role `owner`. The session expires after the smaller of the admin session
+   TTL and one hour. The token cannot be reused.
+5. To cancel an unused token, delete the break-glass file and check the audit
+   log. A wrong token does not consume the file, so a mistyped paste does not
+   force a new token; repeated failures are rate limited per IP.
+6. After the incident, sign out, leave `break_glass_file` unset or delete the
+   file, and review `admin.break_glass`, `admin.login`, `admin.policy_updated`
+   and `admin.audit_read` events. Do not back up or copy the break-glass file.
 
 ### 3.2 Data-plane egress policy
 

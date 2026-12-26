@@ -96,6 +96,7 @@ func New(cfg *config.AgentConfig, logger *slog.Logger) (*Agent, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	link.SetPublicIPLookup(cfg.PublicIPLookup, cfg.PublicIPLookupURL)
 	token, err := cfg.TokenBytes()
 	if err != nil {
 		return nil, fmt.Errorf("agent: token: %w", err)

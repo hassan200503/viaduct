@@ -135,8 +135,17 @@ type AdminConfig struct {
 	// created empty on first start when missing.
 	PolicyFile string `json:"policy_file"`
 	// SessionTTLSeconds bounds an admin session. Default 8h, max 7 days.
-	SessionTTLSeconds int        `json:"session_ttl_seconds,omitempty"`
-	OIDC              OIDCConfig `json:"oidc"`
+	SessionTTLSeconds int `json:"session_ttl_seconds,omitempty"`
+	// SessionStore is an optional path for durable admin sessions. Session
+	// IDs are stored only as hashes. Relative paths resolve against the
+	// config file directory. Empty keeps sessions in memory.
+	SessionStore string `json:"session_store,omitempty"`
+	// BreakGlassFile is an optional path for a one-time local emergency login
+	// token. `viaduct admin break-glass` writes its hash to this file. Empty
+	// disables local break-glass access. Relative paths resolve against the
+	// config file directory.
+	BreakGlassFile string     `json:"break_glass_file,omitempty"`
+	OIDC           OIDCConfig `json:"oidc"`
 }
 
 // OIDCConfig configures the OpenID Connect provider used for admin login.
@@ -237,7 +246,15 @@ type AgentConfig struct {
 	// it those connections follow the TUN routes and UDP loops through the
 	// tunnel. Empty keeps the default route.
 	EgressInterface string `json:"egress_interface,omitempty"`
-	LogLevel        string `json:"log_level"`
+	// PublicIPLookup enables the opt-in lookup of this machine's public IP
+	// through an echo service (default https://api.ipify.org) for the
+	// dashboard's advisory node address. Off by default: no third-party
+	// request is made unless the operator enables it.
+	PublicIPLookup bool `json:"public_ip_lookup,omitempty"`
+	// PublicIPLookupURL overrides the echo service URL when PublicIPLookup is
+	// enabled. Empty uses the default service.
+	PublicIPLookupURL string `json:"public_ip_lookup_url,omitempty"`
+	LogLevel          string `json:"log_level"`
 }
 
 // ClientConfig configures the client role.
@@ -264,7 +281,14 @@ type ClientConfig struct {
 	//   direct          - only direct connections
 	// Defaults to tunnel_fallback.
 	ConnectPolicy string `json:"connect_policy,omitempty"`
-	LogLevel      string `json:"log_level"`
+	// PublicIPLookup enables the opt-in lookup of this machine's public IP
+	// through an echo service (default https://api.ipify.org) for the
+	// dashboard's advisory node address. Off by default.
+	PublicIPLookup bool `json:"public_ip_lookup,omitempty"`
+	// PublicIPLookupURL overrides the echo service URL when PublicIPLookup is
+	// enabled. Empty uses the default service.
+	PublicIPLookupURL string `json:"public_ip_lookup_url,omitempty"`
+	LogLevel          string `json:"log_level"`
 }
 
 // Defaults for the TUN front end.
@@ -698,6 +722,12 @@ func validateAdmin(configPath string, rc *RelayConfig) error {
 	} else if a.SessionTTLSeconds < 60 || a.SessionTTLSeconds > 7*24*60*60 {
 		return errors.New("config: admin.session_ttl_seconds must be between 60 and 604800")
 	}
+	if strings.TrimSpace(a.SessionStore) != "" {
+		a.SessionStore = resolve(a.SessionStore)
+	}
+	if strings.TrimSpace(a.BreakGlassFile) != "" {
+		a.BreakGlassFile = resolve(a.BreakGlassFile)
+	}
 	o := &a.OIDC
 	if err := validateProviderURL("admin.oidc.issuer", o.Issuer, true); err != nil {
 		return err
@@ -971,6 +1001,12 @@ func LoadAgent(path string) (*AgentConfig, error) {
 		c.EgressProbe = append([]string(nil), DefaultEgressProbe...)
 	}
 	c.EgressInterface = strings.TrimSpace(c.EgressInterface)
+	c.PublicIPLookupURL = strings.TrimSpace(c.PublicIPLookupURL)
+	if c.PublicIPLookupURL != "" {
+		if err := validateProviderURL("public_ip_lookup_url", c.PublicIPLookupURL, true); err != nil {
+			return nil, err
+		}
+	}
 	c.LogLevel = normalizeLogLevel(c.LogLevel)
 	return &c, nil
 }
@@ -1026,6 +1062,12 @@ func LoadClient(path string) (*ClientConfig, error) {
 	}
 	if c.HTTPProxyListen != "" {
 		if err := validateListen("http_proxy_listen", c.HTTPProxyListen); err != nil {
+			return nil, err
+		}
+	}
+	c.PublicIPLookupURL = strings.TrimSpace(c.PublicIPLookupURL)
+	if c.PublicIPLookupURL != "" {
+		if err := validateProviderURL("public_ip_lookup_url", c.PublicIPLookupURL, true); err != nil {
 			return nil, err
 		}
 	}

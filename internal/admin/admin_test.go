@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -840,16 +841,507 @@ func TestPolicyCheckSimulation(t *testing.T) {
 	}
 }
 
+func TestDurableSessionsSurviveRestartAndLogout(t *testing.T) {
+	e := newTestEnv(t, func(c *config.AdminConfig) {
+		c.SessionStore = filepath.Join(filepath.Dir(c.PolicyFile), "admin-sessions.json")
+	})
+	csrf := e.loginAdmin("alice@example.com", "viaduct-admins")
+
+	tsURL, err := url.Parse(e.ts.URL + "/admin/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawCookie string
+	for _, c := range e.client.Jar.Cookies(tsURL) {
+		if c.Name == sessionCookieName {
+			rawCookie = c.Value
+		}
+	}
+	if rawCookie == "" {
+		t.Fatal("login did not set a session cookie")
+	}
+	data, err := os.ReadFile(e.cfg.SessionStore)
+	if err != nil {
+		t.Fatalf("read session store: %v", err)
+	}
+	if strings.Contains(string(data), rawCookie) {
+		t.Fatal("session store contains the raw bearer cookie token")
+	}
+	if !strings.Contains(string(data), sessionKey(rawCookie)) {
+		t.Fatal("session store does not contain the hashed session id")
+	}
+	if info, err := os.Stat(e.cfg.SessionStore); err == nil && runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("session store mode = %o, want 600", info.Mode().Perm())
+	}
+
+	// A fresh server with empty memory must accept the persisted session.
+	swapAdmin := func() {
+		t.Helper()
+		srv, err := New(e.cfg, e.engine, e.auditLog, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("restart admin.New: %v", err)
+		}
+		e.ts.Config.Handler = srv
+	}
+	swapAdmin()
+	resp, body := e.req(http.MethodGet, "/admin/api/me", "", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"email":"alice@example.com"`) {
+		t.Fatalf("me after restart = %d %s", resp.StatusCode, body)
+	}
+
+	// Logout must remove the durable record, so another restart stays logged out.
+	resp, body = e.req(http.MethodPost, "/admin/logout", "", map[string]string{
+		"X-CSRF-Token": csrf, "Origin": e.ts.URL,
+	})
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout = %d %s", resp.StatusCode, body)
+	}
+	swapAdmin()
+	if resp, _ := e.req(http.MethodGet, "/admin/api/me", "", nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("me after logout and restart = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestDurableSessionStoreValidationAndExpiry(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	if err := policy.SaveFile(policyPath, &policy.Set{Version: policy.Version, Rules: []policy.Rule{}}); err != nil {
+		t.Fatal(err)
+	}
+	al, err := audit.Open(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer al.Close()
+	engine, err := policy.LoadFile(policyPath, al)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.AdminConfig{
+		Listen: "127.0.0.1:0", PolicyFile: policyPath, SessionTTLSeconds: 60,
+		SessionStore: filepath.Join(dir, "sessions.json"),
+		OIDC: config.OIDCConfig{
+			Issuer: "https://idp.example.com", ClientID: "viaduct",
+			RedirectURL: "https://admin.example.com/admin/callback",
+		},
+	}
+	writeStore := func(sf sessionStoreFile) {
+		t.Helper()
+		b, err := json.Marshal(sf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg.SessionStore, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Corrupt JSON, wrong version and unknown roles fail closed.
+	if err := os.WriteFile(cfg.SessionStore, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(cfg, engine, al, logger); err == nil {
+		t.Fatal("corrupt session store was accepted")
+	}
+	writeStore(sessionStoreFile{Version: 99})
+	if _, err := New(cfg, engine, al, logger); err == nil {
+		t.Fatal("unsupported session store version was accepted")
+	}
+	writeStore(sessionStoreFile{Version: sessionStoreVersion, Sessions: []*session{{
+		ID: sessionKey("raw"), Principal: Principal{Subject: "sub", Roles: []string{"superuser"}},
+		CSRF: "csrf", Expires: time.Now().Add(time.Hour),
+	}}})
+	if _, err := New(cfg, engine, al, logger); err == nil {
+		t.Fatal("session with an unknown role was accepted")
+	}
+
+	// Expired sessions are dropped on load and the pruned file is rewritten.
+	writeStore(sessionStoreFile{Version: sessionStoreVersion, Sessions: []*session{
+		{ID: sessionKey("expired"), Principal: Principal{Subject: "old", Roles: []string{rbac.RoleViewer}}, CSRF: "c1", Expires: time.Now().Add(-time.Minute)},
+		{ID: sessionKey("live"), Principal: Principal{Subject: "new", Roles: []string{rbac.RoleViewer}}, CSRF: "c2", Expires: time.Now().Add(time.Hour)},
+	}})
+	srv, err := New(cfg, engine, al, logger)
+	if err != nil {
+		t.Fatalf("load mixed store: %v", err)
+	}
+	if len(srv.sessions) != 1 {
+		t.Fatalf("loaded sessions = %d, want 1", len(srv.sessions))
+	}
+	pruned, err := os.ReadFile(cfg.SessionStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(pruned), sessionKey("expired")) || !strings.Contains(string(pruned), sessionKey("live")) {
+		t.Fatalf("pruned store = %s", pruned)
+	}
+}
+
+func TestAuditReadFilteringPaginationAndVerify(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.loginAdmin("alice@example.com", "viaduct-admins")
+
+	resp, body := e.req(http.MethodGet, "/admin/api/audit?limit=2", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET audit = %d %s", resp.StatusCode, body)
+	}
+	var page auditReadResponse
+	if err := json.Unmarshal([]byte(body), &page); err != nil {
+		t.Fatalf("decode audit page: %v (%s)", err, body)
+	}
+	if page.Total < 1 || len(page.Events) > 2 || page.Limit != 2 || page.Order != "desc" {
+		t.Fatalf("audit page = %+v", page)
+	}
+	if page.Events[0].Hash == "" || page.Events[0].Seq == 0 || page.Events[0].Event == "" {
+		t.Fatalf("audit events lack chain fields: %+v", page.Events[0])
+	}
+	if strings.Contains(body, e.auditPath) {
+		t.Fatalf("audit response leaked the log path: %s", body)
+	}
+
+	resp, body = e.req(http.MethodGet, "/admin/api/audit?event=admin.login&outcome=ok&limit=10", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("filtered audit = %d %s", resp.StatusCode, body)
+	}
+	var filtered auditReadResponse
+	if err := json.Unmarshal([]byte(body), &filtered); err != nil {
+		t.Fatal(err)
+	}
+	if filtered.Total < 1 {
+		t.Fatalf("filtered audit total = %d", filtered.Total)
+	}
+	for _, ev := range filtered.Events {
+		if ev.Event != "admin.login" || ev.Outcome != "ok" {
+			t.Fatalf("filter returned unexpected event: %+v", ev)
+		}
+	}
+
+	resp, body = e.req(http.MethodGet, "/admin/api/audit?order=asc&limit=1000", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ascending audit = %d %s", resp.StatusCode, body)
+	}
+	var all auditReadResponse
+	if err := json.Unmarshal([]byte(body), &all); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(all.Events); i++ {
+		if all.Events[i].Time.Before(all.Events[i-1].Time) {
+			t.Fatalf("ascending order broken at %d: %s before %s", i, all.Events[i].Time, all.Events[i-1].Time)
+		}
+	}
+	if !e.hasAudit("admin.audit_read", "ok") {
+		t.Fatal("audit read was not self-audited")
+	}
+
+	resp, body = e.req(http.MethodGet, "/admin/api/audit/verify", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("verify audit = %d %s", resp.StatusCode, body)
+	}
+	var verify auditVerifyResponse
+	if err := json.Unmarshal([]byte(body), &verify); err != nil {
+		t.Fatal(err)
+	}
+	if !verify.OK || len(verify.Segments) == 0 {
+		t.Fatalf("verify response = %+v", verify)
+	}
+	cur := verify.Segments[0]
+	if cur.Name != "current" || !cur.Present || !cur.OK || cur.Entries < 1 || cur.Head == "" {
+		t.Fatalf("current segment = %+v", cur)
+	}
+	if strings.Contains(body, e.auditPath) {
+		t.Fatalf("verify response leaked the log path: %s", body)
+	}
+	if !e.hasAudit("admin.audit_verify", "ok") {
+		t.Fatal("audit verification was not self-audited")
+	}
+
+	badQueries := []string{
+		"?limit=0", "?limit=1001", "?limit=abc", "?offset=-1", "?order=random",
+		"?since=nope", "?since=2026-12-24T10:00:00Z&until=2026-12-24T09:00:00Z",
+		"?event=" + strings.Repeat("a", 257),
+	}
+	for _, q := range badQueries {
+		if resp, body := e.req(http.MethodGet, "/admin/api/audit"+q, "", nil); resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET audit %s = %d %s, want 400", q, resp.StatusCode, body)
+		}
+	}
+	if resp, _ := e.req(http.MethodPost, "/admin/api/audit", "{}", map[string]string{"Content-Type": "application/json"}); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST audit = %d, want 405", resp.StatusCode)
+	}
+	if resp, _ := e.req(http.MethodPost, "/admin/api/audit/verify", "{}", map[string]string{"Content-Type": "application/json"}); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST audit verify = %d, want 405", resp.StatusCode)
+	}
+
+	// Viewer is denied both endpoints; auditor can read and verify.
+	viewer := newTestEnv(t, nil)
+	viewer.loginAdmin("viewer@example.com", "viaduct-viewers")
+	for _, p := range []string{"/admin/api/audit", "/admin/api/audit/verify"} {
+		if resp, _ := viewer.req(http.MethodGet, p, "", nil); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("viewer GET %s = %d, want 403", p, resp.StatusCode)
+		}
+	}
+	if !viewer.hasAudit("admin.access_denied", "denied") {
+		t.Fatal("viewer audit denial was not audited")
+	}
+	auditor := newTestEnv(t, nil)
+	auditor.loginAdmin("auditor@example.com", "viaduct-auditors")
+	if resp, body := auditor.req(http.MethodGet, "/admin/api/audit", "", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("auditor GET audit = %d %s", resp.StatusCode, body)
+	}
+	if resp, body := auditor.req(http.MethodGet, "/admin/api/audit/verify", "", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("auditor GET audit verify = %d %s", resp.StatusCode, body)
+	}
+	anon := newTestEnv(t, nil)
+	if resp, _ := anon.req(http.MethodGet, "/admin/api/audit", "", nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous audit = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestVerifyRetainedDetectsTampering(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	al, err := audit.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	al.Log(audit.Event{Event: "auth.success", Outcome: "ok", Node: "node-1"})
+	al.Log(audit.Event{Event: "auth.failed", Outcome: "denied", Node: "node-1"})
+	_ = al.Close()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(raw), `"auth.success"`, `"auth.failed"`, 1)
+	if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep := verifyRetained(path)
+	if rep.OK || len(rep.Segments) != 1 || !rep.Segments[0].Present || rep.Segments[0].OK || rep.Segments[0].Error == "" {
+		t.Fatalf("tampered verification = %+v", rep)
+	}
+	if missing := verifyRetained(filepath.Join(t.TempDir(), "absent.jsonl")); missing.OK || len(missing.Segments) != 1 || missing.Segments[0].OK {
+		t.Fatalf("missing verification = %+v", missing)
+	}
+}
+
+func TestBreakGlassIssueAndOneTimeLogin(t *testing.T) {
+	var bgPath string
+	e := newTestEnv(t, func(c *config.AdminConfig) {
+		bgPath = filepath.Join(t.TempDir(), "state", "break-glass.json")
+		c.BreakGlassFile = bgPath
+	})
+	if _, _, err := IssueBreakGlass(bgPath, 30*time.Second); err == nil {
+		t.Fatal("break-glass with a TTL under one minute was accepted")
+	}
+	if _, _, err := IssueBreakGlass(bgPath, 2*time.Hour); err == nil {
+		t.Fatal("break-glass with a TTL over one hour was accepted")
+	}
+	if _, _, err := IssueBreakGlass("", time.Minute); err == nil {
+		t.Fatal("break-glass with an empty path was accepted")
+	}
+
+	token, expires, err := IssueBreakGlass(bgPath, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("IssueBreakGlass: %v", err)
+	}
+	if token == "" || !expires.After(time.Now()) || expires.After(time.Now().Add(16*time.Minute)) {
+		t.Fatalf("token/expiry invalid: expires=%v", expires)
+	}
+	data, err := os.ReadFile(bgPath)
+	if err != nil {
+		t.Fatalf("read break-glass file: %v", err)
+	}
+	if strings.Contains(string(data), token) || !strings.Contains(string(data), sessionKey(token)) {
+		t.Fatalf("break-glass file must store only the token hash: %s", data)
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(bgPath); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("break-glass file mode = %v err=%v, want 600", info, err)
+		}
+	}
+
+	// A wrong token must not consume the issued one.
+	resp, body := e.req(http.MethodPost, "/admin/break-glass", `{"token":"wrong-token"}`, map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token = %d %s, want 401", resp.StatusCode, body)
+	}
+	if _, err := os.Stat(bgPath); err != nil {
+		t.Fatalf("wrong token consumed the issued file: %v", err)
+	}
+
+	resp, body = e.req(http.MethodPost, "/admin/break-glass", `{"token":"`+token+`"}`, map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"role":"owner"`) {
+		t.Fatalf("valid break-glass = %d %s", resp.StatusCode, body)
+	}
+	if _, err := os.Stat(bgPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("consumed break-glass file still exists: %v", err)
+	}
+	resp, body = e.req(http.MethodGet, "/admin/api/me", "", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"subject":"local:break-glass"`) || !strings.Contains(body, `"owner"`) {
+		t.Fatalf("me after break-glass = %d %s", resp.StatusCode, body)
+	}
+	resp, body = e.req(http.MethodGet, "/admin/api/audit?limit=1", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("audit read as break-glass owner = %d %s", resp.StatusCode, body)
+	}
+
+	// Replaying the same token fails because the file was consumed.
+	resp, body = e.req(http.MethodPost, "/admin/break-glass", `{"token":"`+token+`"}`, map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed token = %d %s, want 401", resp.StatusCode, body)
+	}
+	if !e.hasAudit("admin.break_glass", "ok") || !e.hasAudit("admin.break_glass", "denied") {
+		t.Fatal("break-glass success and denial were not audited")
+	}
+	if strings.Contains(string(data), token) {
+		t.Fatal("break-glass file contains the raw token")
+	}
+}
+
+func TestBreakGlassExpiryMethodsOriginAndDisabled(t *testing.T) {
+	// Disabled when no file is configured.
+	off := newTestEnv(t, nil)
+	resp, body := off.req(http.MethodPost, "/admin/break-glass", `{"token":"x"}`, map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("disabled break-glass = %d %s, want 401", resp.StatusCode, body)
+	}
+	if resp, _ := off.req(http.MethodGet, "/admin/break-glass", "", nil); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET break-glass = %d, want 405", resp.StatusCode)
+	}
+	if resp, _ := off.req(http.MethodPost, "/admin/break-glass", `{"token":"x"}`, map[string]string{"Content-Type": "text/plain"}); resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain break-glass = %d, want 415", resp.StatusCode)
+	}
+	if resp, _ := off.req(http.MethodPost, "/admin/break-glass", `{"token":"x"}`, map[string]string{
+		"Content-Type": "application/json", "Origin": "https://evil.example",
+	}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin break-glass = %d, want 403", resp.StatusCode)
+	}
+	if resp, _ := off.req(http.MethodPost, "/admin/break-glass", `{"token":"x"}`, map[string]string{"Content-Type": "application/json"}); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET break-glass = %d, want 401", resp.StatusCode)
+	}
+
+	var bgPath string
+	e := newTestEnv(t, func(c *config.AdminConfig) {
+		bgPath = filepath.Join(t.TempDir(), "break-glass.json")
+		c.BreakGlassFile = bgPath
+	})
+	token, _, err := IssueBreakGlass(bgPath, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	resp, body = e.req(http.MethodPost, "/admin/break-glass", `{"token":"`+token+`"}`, map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired break-glass = %d %s, want 401", resp.StatusCode, body)
+	}
+	if _, err := os.Stat(bgPath); err != nil {
+		t.Fatalf("expired token attempt removed the file: %v", err)
+	}
+
+	// Malformed or unapproved files fail closed.
+	good := breakGlassFile{
+		Version: breakGlassVersion, TokenHash: sessionKey(token), Role: rbac.RoleOwner,
+		CreatedAt: time.Now(), Expires: time.Now().Add(time.Minute),
+	}
+	bad := []breakGlassFile{
+		{Version: 2, TokenHash: good.TokenHash, Role: good.Role, CreatedAt: good.CreatedAt, Expires: good.Expires},
+		{Version: breakGlassVersion, TokenHash: "short", Role: good.Role, CreatedAt: good.CreatedAt, Expires: good.Expires},
+		{Version: breakGlassVersion, TokenHash: good.TokenHash, Role: rbac.RoleAdmin, CreatedAt: good.CreatedAt, Expires: good.Expires},
+		{Version: breakGlassVersion, TokenHash: good.TokenHash, Role: good.Role, CreatedAt: good.CreatedAt, Expires: good.CreatedAt.Add(2 * time.Hour)},
+		{Version: breakGlassVersion, TokenHash: good.TokenHash, Role: good.Role, CreatedAt: good.CreatedAt},
+	}
+	for i, bf := range bad {
+		if err := writeBreakGlass(bgPath, bf); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readBreakGlass(bgPath); err == nil {
+			t.Fatalf("bad break-glass file %d was accepted", i)
+		}
+	}
+	if err := os.WriteFile(bgPath, []byte(`{"version":1,"token_hash":"`+good.TokenHash+`","role":"owner","created_at":"2026-01-01T00:00:00Z","expires":"2026-01-01T01:00:00Z","extra":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBreakGlass(bgPath); err == nil {
+		t.Fatal("break-glass file with unknown fields was accepted")
+	}
+}
+
+func TestBreakGlassRateLimitPerIP(t *testing.T) {
+	var bgPath string
+	e := newTestEnv(t, func(c *config.AdminConfig) {
+		bgPath = filepath.Join(t.TempDir(), "break-glass.json")
+		c.BreakGlassFile = bgPath
+	})
+	base := time.Now()
+	e.srv.breakGlassLimit = newFailureLimiter(2, time.Minute)
+	e.srv.breakGlassLimit.now = func() time.Time { return base }
+	e.srv.now = func() time.Time { return base }
+	token, _, err := IssueBreakGlass(bgPath, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// IssueBreakGlass wrote the real expiry; pin a token valid at base.
+	bf, err := readBreakGlass(bgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bf.Expires = base.Add(time.Hour)
+	if err := writeBreakGlass(bgPath, *bf); err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{"Content-Type": "application/json"}
+	for i := 0; i < 2; i++ {
+		if resp, _ := e.req(http.MethodPost, "/admin/break-glass", `{"token":"wrong"}`, headers); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong token %d = %d, want 401", i, resp.StatusCode)
+		}
+	}
+	resp, body := e.req(http.MethodPost, "/admin/break-glass", `{"token":"`+token+`"}`, headers)
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("rate-limited valid token = %d %s, want 429 with Retry-After", resp.StatusCode, body)
+	}
+	if _, err := os.Stat(bgPath); err != nil {
+		t.Fatalf("rate-limited attempt consumed the token file: %v", err)
+	}
+	base = base.Add(2 * time.Minute)
+	resp, body = e.req(http.MethodPost, "/admin/break-glass", `{"token":"`+token+`"}`, headers)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid token after limit expiry = %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestAdminLoginFailuresRateLimitedPerIP(t *testing.T) {
+	e := newTestEnv(t, nil)
+	base := time.Now()
+	e.srv.loginLimiter = newFailureLimiter(2, time.Minute)
+	e.srv.loginLimiter.now = func() time.Time { return base }
+	for i := 0; i < 2; i++ {
+		if resp, _ := e.req(http.MethodGet, "/admin/callback?state=bad", "", nil); resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("bad callback %d = %d, want 400", i, resp.StatusCode)
+		}
+	}
+	resp, body := e.req(http.MethodGet, "/admin/login", "", nil)
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("rate-limited login = %d %s, want 429 with Retry-After", resp.StatusCode, body)
+	}
+	if !e.hasAudit("admin.login", "denied") {
+		t.Fatal("rate-limited login was not audited")
+	}
+	base = base.Add(2 * time.Minute)
+	resp, _ = e.req(http.MethodGet, "/admin/login", "", nil)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("login after limit expiry = %d, want 302", resp.StatusCode)
+	}
+}
+
 func TestConsoleSimulationUI(t *testing.T) {
 	e := newTestEnv(t, nil)
 	_, html := e.req(http.MethodGet, "/admin/", "", nil)
-	for _, want := range []string{"Test a connection", `id="sim-subjects"`, `id="sim-run"`, `id="sim-result"`} {
+	for _, want := range []string{"Test a connection", `id="sim-subjects"`, `id="sim-run"`, `id="sim-result"`, "Audit log", `id="audit-load"`, `id="audit-verify"`, `id="audit-list"`, "Local break-glass", `id="break-glass-token"`, `id="break-glass-submit"`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("console HTML missing %q", want)
 		}
 	}
 	_, js := e.req(http.MethodGet, "/admin/assets/app.js", "", nil)
-	for _, want := range []string{"/admin/api/policies/check", "simRunEl.addEventListener", "simResultEl.textContent", "X-CSRF-Token"} {
+	for _, want := range []string{"/admin/api/policies/check", "simRunEl.addEventListener", "simResultEl.textContent", "X-CSRF-Token", "/admin/api/audit", "/admin/api/audit/verify", "auditListEl.appendChild", "/admin/break-glass", "breakGlassTokenEl.value = \"\""} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("console JS missing %q", want)
 		}

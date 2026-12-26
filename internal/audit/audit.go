@@ -256,6 +256,126 @@ func (l *Logger) rotate() {
 	l.head = GenesisHash
 }
 
+// Path returns the configured log path, or an empty string for a nil logger.
+func (l *Logger) Path() string {
+	if l == nil {
+		return ""
+	}
+	return l.path
+}
+
+// Filter selects audit events. Empty fields match all values. Since and Until
+// are inclusive bounds when non-zero.
+type Filter struct {
+	Event   string
+	Outcome string
+	Actor   string
+	Node    string
+	Since   time.Time
+	Until   time.Time
+}
+
+// Page is one bounded slice of matching audit events, newest first or oldest
+// first. Total is the number of matches before offset and limit.
+type Page struct {
+	Events []Event `json:"events"`
+	Total  int     `json:"total"`
+	Offset int     `json:"offset"`
+	Limit  int     `json:"limit"`
+}
+
+// Read scans the active log and its rotated predecessor, applies filter, and
+// returns one bounded page. Invalid JSON fails instead of silently skipping a
+// damaged record. A missing log returns an empty page; the chain is not
+// verified by Read (use Verify for that).
+func Read(path string, filter Filter, offset, limit int, newestFirst bool) (Page, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	page := Page{Events: []Event{}, Offset: offset, Limit: limit}
+	if strings.TrimSpace(path) == "" {
+		return page, errors.New("audit: path is required")
+	}
+	var matches []Event
+	// Previous segment first, active last: this is oldest-to-newest. Scan
+	// only the one rotated file and the active file; older history is not
+	// silently read from arbitrary paths.
+	for _, file := range []string{path + ".1", path} {
+		if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return page, fmt.Errorf("audit: stat %s: %w", file, err)
+		}
+		f, err := os.Open(file)
+		if err != nil {
+			return page, fmt.Errorf("audit: open %s: %w", file, err)
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		lineNo := 0
+		for sc.Scan() {
+			lineNo++
+			raw := sc.Bytes()
+			if len(strings.TrimSpace(string(raw))) == 0 {
+				continue
+			}
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				_ = f.Close()
+				return page, fmt.Errorf("audit: %s line %d is not valid JSON", filepath.Base(file), lineNo)
+			}
+			if filter.Event != "" && ev.Event != filter.Event {
+				continue
+			}
+			if filter.Outcome != "" && ev.Outcome != filter.Outcome {
+				continue
+			}
+			if filter.Actor != "" && ev.Actor != filter.Actor {
+				continue
+			}
+			if filter.Node != "" && ev.Node != filter.Node {
+				continue
+			}
+			if !filter.Since.IsZero() && ev.Time.Before(filter.Since) {
+				continue
+			}
+			if !filter.Until.IsZero() && ev.Time.After(filter.Until) {
+				continue
+			}
+			matches = append(matches, ev)
+		}
+		serr := sc.Err()
+		cerr := f.Close()
+		if serr != nil {
+			return page, fmt.Errorf("audit: scan %s: %w", filepath.Base(file), serr)
+		}
+		if cerr != nil {
+			return page, fmt.Errorf("audit: close %s: %w", filepath.Base(file), cerr)
+		}
+	}
+	page.Total = len(matches)
+	if offset >= len(matches) {
+		return page, nil
+	}
+	if newestFirst {
+		for i, j := 0, len(matches)-1; i < j; i, j = i+1, j-1 {
+			matches[i], matches[j] = matches[j], matches[i]
+		}
+	}
+	end := offset + limit
+	if end > len(matches) {
+		end = len(matches)
+	}
+	page.Events = matches[offset:end]
+	return page, nil
+}
+
 // Close flushes and closes the log file.
 func (l *Logger) Close() error {
 	if l == nil {

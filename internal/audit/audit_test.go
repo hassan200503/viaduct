@@ -190,6 +190,49 @@ func TestLogHashChainAndVerify(t *testing.T) {
 	}
 }
 
+func TestReadFiltersPagesAndReadsRotatedLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	l.Log(Event{Time: base, Event: "auth.success", Outcome: "ok", Actor: "alice", Node: "node-1"})
+	l.Log(Event{Time: base.Add(time.Minute), Event: "policy.decision", Outcome: "deny", Actor: "alice", Node: "node-1"})
+	l.mu.Lock()
+	l.rotate()
+	l.mu.Unlock()
+	l.Log(Event{Time: base.Add(2 * time.Minute), Event: "policy.decision", Outcome: "allow", Actor: "bob", Node: "node-2"})
+	_ = l.Close()
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Fatalf("expected rotated predecessor: %v", err)
+	}
+
+	page, err := Read(path, Filter{}, 0, 2, true)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if page.Total != 3 || len(page.Events) != 2 || page.Events[0].Outcome != "allow" || page.Events[1].Outcome != "deny" {
+		t.Fatalf("newest page = %+v", page)
+	}
+	page, err = Read(path, Filter{}, 2, 2, true)
+	if err != nil || len(page.Events) != 1 || page.Events[0].Outcome != "ok" {
+		t.Fatalf("last page = %+v err=%v", page, err)
+	}
+	page, err = Read(path, Filter{Event: "policy.decision", Actor: "alice"}, 0, 10, false)
+	if err != nil || page.Total != 1 || page.Events[0].Outcome != "deny" {
+		t.Fatalf("filtered page = %+v err=%v", page, err)
+	}
+	page, err = Read(path, Filter{Since: base.Add(time.Minute), Until: base.Add(time.Minute)}, 0, 10, true)
+	if err != nil || page.Total != 1 || page.Events[0].Outcome != "deny" {
+		t.Fatalf("time bound page = %+v err=%v", page, err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing.jsonl")
+	if page, err = Read(missing, Filter{}, 0, 0, true); err != nil || page.Total != 0 || len(page.Events) != 0 || page.Limit != 100 {
+		t.Fatalf("missing log page = %+v err=%v", page, err)
+	}
+}
+
 func TestVerifyDetectsTampering(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")

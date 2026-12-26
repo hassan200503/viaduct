@@ -50,12 +50,25 @@ Do not open a public issue for a security problem.
   claims to fixed roles, and denies login when no role maps and no default
   role is set.
 - Admin sessions use random 256-bit IDs in `HttpOnly`, `SameSite=Lax`,
-  `Path=/admin` cookies (`Secure` with TLS) with a bounded TTL. Writes require
-  a per-session CSRF token in `X-CSRF-Token`, a same-host `Origin` when that
-  header is present, and `application/json`. Non-loopback admin listeners
-  require TLS; the admin block requires `audit_log`, and any configured
-  data-plane policy requires `audit_log`. Admin actions are audited without
-  logging tokens, secrets or codes.
+  `Path=/admin` cookies (`Secure` with TLS) with a bounded TTL. Session lookup
+  and the optional durable store key sessions by the SHA-256 hash of the
+  cookie token, never the raw token. The store is an atomic 0600 file of
+  bounded size; startup fails closed on corrupt or unexpected records. Writes
+  require a per-session CSRF token in `X-CSRF-Token`, a same-host `Origin`
+  when that header is present, and `application/json`. Non-loopback admin
+  listeners require TLS; the admin block requires `audit_log`, and any
+  configured data-plane policy requires `audit_log`. Admin actions are
+  audited without logging tokens, secrets or codes.
+- Admin login failures (OIDC discovery and callback) are limited per remote
+  IP (20 per 5 minutes) and break-glass attempts are limited separately (5
+  per 5 minutes), returning 429 with `Retry-After`. Rate-limited attempts are
+  audited. The optional local break-glass path (`admin.break_glass_file`,
+  ADR 0011) mints a hashed one-time owner token with a 1 minute to 1 hour TTL
+  through `viaduct admin break-glass`. The token file is 0600, is removed
+  before the session is created, and grants at most a one-hour owner session.
+- The audit read/verify API (`GET /admin/api/audit`,
+  `GET /admin/api/audit/verify`) requires `audit.read`, returns only bounded
+  event data without filesystem paths, and audits each read or verification.
 - Data-plane egress policy (ADR 0010) is deny-by-default and enforced per open
   by the active agent. The relay maps client tokens to authenticated subjects,
   pushes digest-checked policy snapshots to agents, and rejects agents and
@@ -80,10 +93,17 @@ Do not open a public issue for a security problem.
   policy subjects come from client bearer tokens (`client_subject` and
   `client_identities`), not from a per-user login. Enforcement happens at the
   active agent, so a compromised agent can bypass policy or lie in its report.
-- Local break-glass admin access, durable or multi-replica admin sessions,
-  SCIM/group sync, or an audit read/node/role admin API. Admin sessions are in
-  memory and end on relay restart; MFA is delegated to the identity provider.
-  There is no per-IP rate limit on `/admin/login` or `/admin/callback` yet.
+- Multi-replica admin sessions, distributed session revocation or a
+  revocation list, SCIM/group sync, and node/enrollment/role admin APIs. The
+  optional durable session store is one file per relay; a stolen session
+  cookie remains valid until its TTL or logout. MFA is delegated to the
+  identity provider. Break-glass is a local owner-equivalent path, not MFA:
+  anyone who can read or write the relay host state or config can issue or
+  use a token while the file is valid.
+- Audit read/verify API coverage of older rotated history. It reads the
+  active log and its one `.1` predecessor; archive older files externally.
+  Hash chains still do not detect truncation of the whole log until signed
+  checkpoints exist.
 - Dashboard TLS is optional through `dashboard_tls_cert` / `dashboard_tls_key`.
   Plain HTTP is allowed only on loopback or with an explicit
   `dashboard_allow_plain_http: true` setting.
@@ -104,11 +124,14 @@ Do not open a public issue for a security problem.
    log store, and review `auth.failed`, `auth.rate_limited`,
    `dashboard.auth_failed`, `enroll.cert_renewed`, `enroll.renew_denied`,
    `node.*`, `admin.login`, `admin.logout`, `admin.policy_updated`,
-   `admin.access_denied`, `admin.csrf_failed`, `admin.origin_denied` and
+   `admin.access_denied`, `admin.csrf_failed`, `admin.origin_denied`,
+   `admin.break_glass`, `admin.audit_read`, `admin.audit_verify` and
    `policy.decision` events. Policy events cover evaluated opens; a target
    DNS failure or a not-yet-synced agent can fail before a decision event.
 4. Back up `/var/lib/viaduct` (including `policy.json`, `audit.jsonl`,
-   `tokens.json`, `presence.json`) and `/etc/viaduct`. Keep `policy.json`
+   `tokens.json`, `presence.json` and any `session_store` file) and
+   `/etc/viaduct`. Do not back up or copy `break_glass_file`; mint a fresh
+   token when needed and delete unused ones. Keep `policy.json`
    deny-by-default: a missing file is recreated empty on startup.
 5. Keep the systemd unit state path writable. Under `ProtectSystem=strict`,
    the relay needs `StateDirectory=viaduct` / `ReadWritePaths=/var/lib/viaduct`

@@ -194,6 +194,9 @@ func TestLoadRelayAdminValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid admin config rejected: %v", err)
 	}
+	if c.Admin.SessionStore != "" {
+		t.Fatalf("empty session_store resolved to %q", c.Admin.SessionStore)
+	}
 	a := c.Admin
 	if a == nil {
 		t.Fatal("admin config is nil")
@@ -206,6 +209,30 @@ func TestLoadRelayAdminValidation(t *testing.T) {
 	}
 	if !filepath.IsAbs(a.PolicyFile) || strings.HasSuffix(a.OIDC.Issuer, "/") {
 		t.Fatalf("policy path %q / issuer %q", a.PolicyFile, a.OIDC.Issuer)
+	}
+
+	// A relative session store resolves against the relay config directory.
+	storeAdmin := strings.Replace(valid, `"policy_file"`, `"session_store":"state/admin-sessions.json","policy_file"`, 1)
+	c, err = LoadRelay(write("sessionstore", storeAdmin, true))
+	if err != nil {
+		t.Fatalf("valid session_store rejected: %v", err)
+	}
+	if want := filepath.Join(dir, "state", "admin-sessions.json"); c.Admin.SessionStore != want {
+		t.Fatalf("session_store = %q, want %q", c.Admin.SessionStore, want)
+	}
+
+	// A relative break-glass file resolves against the relay config directory
+	// and an empty value stays empty (break-glass disabled).
+	bgAdmin := strings.Replace(valid, `"policy_file"`, `"break_glass_file":"state/break-glass.json","policy_file"`, 1)
+	c, err = LoadRelay(write("breakglass", bgAdmin, true))
+	if err != nil {
+		t.Fatalf("valid break_glass_file rejected: %v", err)
+	}
+	if want := filepath.Join(dir, "state", "break-glass.json"); c.Admin.BreakGlassFile != want {
+		t.Fatalf("break_glass_file = %q, want %q", c.Admin.BreakGlassFile, want)
+	}
+	if c.Admin.SessionStore != "" {
+		t.Fatalf("empty session_store resolved to %q", c.Admin.SessionStore)
 	}
 
 	// A non-loopback listener works with TLS, and TLS paths are resolved.
@@ -773,5 +800,52 @@ func TestLoadRelayClientIdentitiesAndPolicy(t *testing.T) {
 	}
 	if _, err := LoadRelay(writeConfig(t, dir, "badsub.json", base(`"client_subject":"bad\nsubject","audit_log":"audit.jsonl","policy":{"file":"policy.json"}`))); err == nil || !strings.Contains(err.Error(), "client_subject") {
 		t.Fatalf("bad client_subject error = %v", err)
+	}
+}
+
+func TestLoadPublicIPLookupValidation(t *testing.T) {
+	dir := t.TempDir()
+	agentJSON := func(extra string) string {
+		return `{"role":"agent","relay":"relay.example.com:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(3) + `","e2e_key":"` + testE2EKey(4) + `"` + extra + `}`
+	}
+	clientJSON := func(extra string) string {
+		return `{"role":"client","relay":"127.0.0.1:7443",` +
+			`"tls":{"ca":"ca.pem","cert":"cert.pem","key":"key.pem"},` +
+			`"token":"` + testToken(5) + `","e2e_key":"` + testE2EKey(6) + `"` + extra + `}`
+	}
+
+	ag, err := LoadAgent(writeConfig(t, dir, "agent-default.json", agentJSON("")))
+	if err != nil {
+		t.Fatalf("LoadAgent default: %v", err)
+	}
+	if ag.PublicIPLookup || ag.PublicIPLookupURL != "" {
+		t.Fatalf("agent public IP lookup must default off, got enabled=%v url=%q", ag.PublicIPLookup, ag.PublicIPLookupURL)
+	}
+	cl, err := LoadClient(writeConfig(t, dir, "client-default.json", clientJSON("")))
+	if err != nil {
+		t.Fatalf("LoadClient default: %v", err)
+	}
+	if cl.PublicIPLookup || cl.PublicIPLookupURL != "" {
+		t.Fatalf("client public IP lookup must default off, got enabled=%v url=%q", cl.PublicIPLookup, cl.PublicIPLookupURL)
+	}
+
+	for _, url := range []string{"https://echo.example/ip", "http://127.0.0.1:9000/ip"} {
+		if _, err := LoadAgent(writeConfig(t, dir, "agent-ok.json", agentJSON(`,"public_ip_lookup":true,"public_ip_lookup_url":"`+url+`"`))); err != nil {
+			t.Fatalf("LoadAgent(%s): %v", url, err)
+		}
+		if _, err := LoadClient(writeConfig(t, dir, "client-ok.json", clientJSON(`,"public_ip_lookup":true,"public_ip_lookup_url":"`+url+`"`))); err != nil {
+			t.Fatalf("LoadClient(%s): %v", url, err)
+		}
+	}
+
+	for _, bad := range []string{"http://echo.example/ip", "ftp://echo.example/ip", "https://user:pass@echo.example/ip", "https://echo.example/ip#frag"} {
+		if _, err := LoadAgent(writeConfig(t, dir, "agent-bad.json", agentJSON(`,"public_ip_lookup_url":"`+bad+`"`))); err == nil || !strings.Contains(err.Error(), "public_ip_lookup_url") {
+			t.Fatalf("LoadAgent(%s) error = %v, want public_ip_lookup_url error", bad, err)
+		}
+		if _, err := LoadClient(writeConfig(t, dir, "client-bad.json", clientJSON(`,"public_ip_lookup_url":"`+bad+`"`))); err == nil || !strings.Contains(err.Error(), "public_ip_lookup_url") {
+			t.Fatalf("LoadClient(%s) error = %v, want public_ip_lookup_url error", bad, err)
+		}
 	}
 }

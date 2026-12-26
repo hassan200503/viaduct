@@ -35,6 +35,25 @@ func discardLogger() *slog.Logger {
 
 // --- helpers -----------------------------------------------------------------
 
+// waitListening blocks until addr accepts a TCP connection. Run binds its
+// listeners in a background goroutine, so a test that dials right after
+// start can otherwise hit "connection refused" before the bind happens.
+func waitListening(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("listener %s never accepted a connection: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -159,6 +178,8 @@ func startRelayWithAt(t *testing.T, dir string, withEnroll bool, mutate func(*co
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(ctx) }()
+	waitListening(t, cfg.Listen)
+	waitListening(t, cfg.HealthListen)
 
 	f := &fixture{
 		srv:       srv,

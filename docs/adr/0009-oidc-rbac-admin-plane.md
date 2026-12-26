@@ -1,6 +1,7 @@
 # ADR 0009: OIDC, RBAC and the admin management plane
 
-- Status: Accepted
+- Status: Accepted; durable sessions, local break-glass, admin rate limiting
+  and the audit read/verify API were added by ADR 0011
 - Date: 2026-12-23
 
 ## Context
@@ -93,6 +94,10 @@ review (CSRF, session handling, TLS, cookie flags).
   secrets and authorization codes never enter the audit log.
 
 ## Not included
+
+The gaps below were the state at acceptance. ADR 0011 closes local
+break-glass, durable sessions and the audit read/verify API, and adds per-IP
+admin failure limits. The remaining gaps are noted there.
 
 - No local break-glass account. If the IdP is down, policy changes wait.
 - No durable sessions, session revocation list or multi-replica session

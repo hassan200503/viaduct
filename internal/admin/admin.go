@@ -6,8 +6,10 @@ package admin
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +19,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,11 +50,28 @@ type Principal struct {
 	Roles   []string `json:"roles"`
 }
 
+// session is stored under the SHA-256 hash of its random cookie token, never
+// the raw token. That keeps the in-memory map and an optional on-disk session
+// store from holding a directly usable bearer credential.
 type session struct {
-	ID string
+	ID string `json:"id_hash"`
 	Principal
-	CSRF    string
-	Expires time.Time
+	CSRF    string    `json:"csrf"`
+	Expires time.Time `json:"expires"`
+}
+
+const sessionStoreVersion = 1
+
+var errSessionLimit = errors.New("admin: session limit reached")
+
+type sessionStoreFile struct {
+	Version  int        `json:"version"`
+	Sessions []*session `json:"sessions"`
+}
+
+func sessionKey(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 type pendingLogin struct {
@@ -74,7 +96,10 @@ type Server struct {
 	sessions map[string]*session
 	pending  map[string]*pendingLogin
 
-	policyMu sync.Mutex
+	policyMu        sync.Mutex
+	breakGlassMu    sync.Mutex
+	loginLimiter    *failureLimiter
+	breakGlassLimit *failureLimiter
 }
 
 // New prepares the admin server. The policy engine and audit log are shared
@@ -97,18 +122,147 @@ func New(cfg *config.AdminConfig, engine *policy.Engine, auditLog *audit.Logger,
 	if ttl <= 0 {
 		ttl = 8 * time.Hour
 	}
-	return &Server{
-		cfg:      cfg,
-		engine:   engine,
-		audit:    auditLog,
-		log:      logger,
-		oidc:     newOIDCProvider(cfg.OIDC),
-		ttl:      ttl,
-		secure:   cfg.TLSCert != "",
-		now:      time.Now,
-		sessions: make(map[string]*session),
-		pending:  make(map[string]*pendingLogin),
-	}, nil
+	s := &Server{
+		cfg:             cfg,
+		engine:          engine,
+		audit:           auditLog,
+		log:             logger,
+		oidc:            newOIDCProvider(cfg.OIDC),
+		ttl:             ttl,
+		secure:          cfg.TLSCert != "",
+		now:             time.Now,
+		sessions:        make(map[string]*session),
+		pending:         make(map[string]*pendingLogin),
+		loginLimiter:    newFailureLimiter(20, 5*time.Minute),
+		breakGlassLimit: newFailureLimiter(5, 5*time.Minute),
+	}
+	if err := validateBreakGlassStartup(s.cfg.BreakGlassFile); err != nil {
+		return nil, err
+	}
+	if err := s.loadSessions(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// loadSessions loads durable admin sessions when admin.session_store is set.
+// Invalid or truncated stores fail startup instead of silently changing who
+// is signed in. Expired entries are dropped and the pruned store is written
+// back so an idle deployment does not retain dead sessions on disk.
+func (s *Server) loadSessions() error {
+	store := strings.TrimSpace(s.cfg.SessionStore)
+	if store == "" {
+		return nil
+	}
+	data, err := os.ReadFile(store)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("admin: read session store: %w", err)
+	}
+	var sf sessionStoreFile
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&sf); err != nil {
+		return fmt.Errorf("admin: decode session store: %w", err)
+	}
+	if err := ensureJSONEOF(dec); err != nil {
+		return fmt.Errorf("admin: decode session store: %w", err)
+	}
+	if sf.Version != sessionStoreVersion {
+		return fmt.Errorf("admin: unsupported session store version %d", sf.Version)
+	}
+	if len(sf.Sessions) > maxSessionCount {
+		return fmt.Errorf("admin: session store has %d sessions, max %d", len(sf.Sessions), maxSessionCount)
+	}
+	now := s.now()
+	pruned := false
+	for _, sess := range sf.Sessions {
+		if sess == nil || len(sess.ID) != 64 || sess.Subject == "" || sess.CSRF == "" || len(sess.Roles) == 0 {
+			return errors.New("admin: session store has an invalid session")
+		}
+		if _, err := hex.DecodeString(sess.ID); err != nil {
+			return errors.New("admin: session store has an invalid session id hash")
+		}
+		for _, role := range sess.Roles {
+			if !rbac.ValidRole(role) {
+				return fmt.Errorf("admin: session store has unknown role %q", role)
+			}
+		}
+		if !sess.Expires.After(now) {
+			pruned = true
+			continue
+		}
+		if _, dup := s.sessions[sess.ID]; dup {
+			return errors.New("admin: session store has a duplicate session")
+		}
+		s.sessions[sess.ID] = sess
+	}
+	if pruned {
+		s.mu.Lock()
+		err := s.saveSessionsLocked()
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// saveSessionsLocked atomically replaces the durable session store. Callers
+// must hold s.mu. The file is 0600 and its directory 0700 because it holds
+// active session hashes, CSRF tokens and roles.
+func (s *Server) saveSessionsLocked() error {
+	store := strings.TrimSpace(s.cfg.SessionStore)
+	if store == "" {
+		return nil
+	}
+	dir := filepath.Dir(store)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("admin: create session store directory: %w", err)
+	}
+	sf := sessionStoreFile{Version: sessionStoreVersion, Sessions: make([]*session, 0, len(s.sessions))}
+	for _, sess := range s.sessions {
+		cp := *sess
+		cp.Roles = append([]string(nil), sess.Roles...)
+		sf.Sessions = append(sf.Sessions, &cp)
+	}
+	data, err := json.Marshal(sf)
+	if err != nil {
+		return fmt.Errorf("admin: encode session store: %w", err)
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(dir, ".admin-sessions-*.tmp")
+	if err != nil {
+		return fmt.Errorf("admin: create session store temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("admin: chmod session store: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("admin: write session store: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("admin: sync session store: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("admin: close session store: %w", err)
+	}
+	if err := os.Rename(tmpName, store); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("admin: replace session store: %w", err)
+	}
+	return nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -147,12 +301,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleCallback(w, r)
 	case "/admin/logout":
 		s.handleLogout(w, r)
+	case "/admin/break-glass":
+		s.handleBreakGlass(w, r)
 	case "/admin/api/me":
 		s.handleMe(w, r)
 	case "/admin/api/policies":
 		s.handlePolicies(w, r)
 	case "/admin/api/policies/check":
 		s.handlePolicyCheck(w, r)
+	case "/admin/api/audit":
+		s.handleAudit(w, r)
+	case "/admin/api/audit/verify":
+		s.handleAuditVerify(w, r)
 	default:
 		s.writeError(w, http.StatusNotFound, "not found")
 	}
@@ -276,17 +436,25 @@ func (s *Server) clearCookie(w http.ResponseWriter, name string, httpOnly bool) 
 	s.setCookie(w, name, "", -1, httpOnly)
 }
 
-func (s *Server) newSession(p Principal) (*session, error) {
-	id, err := randomToken(32)
+func (s *Server) newSession(p Principal) (*session, string, error) {
+	return s.newSessionWithTTL(p, s.ttl)
+}
+
+func (s *Server) newSessionWithTTL(p Principal, ttl time.Duration) (*session, string, error) {
+	rawID, err := randomToken(32)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	csrf, err := randomToken(32)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	if ttl <= 0 {
+		ttl = s.ttl
 	}
 	now := s.now()
-	sess := &session{ID: id, Principal: p, CSRF: csrf, Expires: now.Add(s.ttl)}
+	id := sessionKey(rawID)
+	sess := &session{ID: id, Principal: p, CSRF: csrf, Expires: now.Add(ttl)}
 	s.mu.Lock()
 	for k, old := range s.sessions {
 		if !old.Expires.After(now) {
@@ -295,13 +463,18 @@ func (s *Server) newSession(p Principal) (*session, error) {
 	}
 	if len(s.sessions) >= maxSessionCount {
 		s.mu.Unlock()
-		return nil, errors.New("admin: session limit reached")
+		return nil, "", errSessionLimit
 	}
 	s.sessions[id] = sess
+	if err := s.saveSessionsLocked(); err != nil {
+		delete(s.sessions, id)
+		s.mu.Unlock()
+		return nil, "", err
+	}
 	s.mu.Unlock()
 	cp := *sess
 	cp.Principal.Roles = append([]string(nil), p.Roles...)
-	return &cp, nil
+	return &cp, rawID, nil
 }
 
 func (s *Server) sessionFrom(r *http.Request) *session {
@@ -310,10 +483,14 @@ func (s *Server) sessionFrom(r *http.Request) *session {
 		return nil
 	}
 	now := s.now()
+	key := sessionKey(c.Value)
 	s.mu.Lock()
-	sess := s.sessions[c.Value]
+	sess := s.sessions[key]
 	if sess != nil && !sess.Expires.After(now) {
-		delete(s.sessions, c.Value)
+		delete(s.sessions, key)
+		if err := s.saveSessionsLocked(); err != nil {
+			s.log.Error("admin: persist expired session cleanup failed", "err", err)
+		}
 		sess = nil
 	}
 	s.mu.Unlock()
@@ -328,6 +505,13 @@ func (s *Server) sessionFrom(r *http.Request) *session {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	remote := remoteHost(r)
+	if wait := s.loginLimiter.retryAfter(remote); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))
+		s.auditEvent("admin.login", "denied", "", "", remote, "rate limited")
+		s.writeError(w, http.StatusTooManyRequests, "too many sign-in attempts")
 		return
 	}
 	state, err := randomToken(24)
@@ -347,8 +531,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	authURL, err := s.oidc.authCodeURL(r.Context(), state, nonce, verifier)
 	if err != nil {
+		s.loginLimiter.fail(remote)
 		s.log.Warn("admin login: identity provider discovery failed", "err", err)
-		s.auditEvent("admin.login", "denied", "", "", remoteHost(r), "oidc discovery failed")
+		s.auditEvent("admin.login", "denied", "", "", remote, "oidc discovery failed")
 		s.writeError(w, http.StatusBadGateway, "identity provider is unavailable")
 		return
 	}
@@ -374,16 +559,24 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	remote := remoteHost(r)
+	if wait := s.loginLimiter.retryAfter(remote); wait > 0 {
+		s.auditEvent("admin.login", "denied", "", "", remote, "rate limited")
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))
+		s.writeError(w, http.StatusTooManyRequests, "too many sign-in attempts")
+		return
+	}
 	q := r.URL.Query()
 	state := q.Get("state")
 	s.clearCookie(w, stateCookieName, true)
 	if q.Get("error") != "" {
+		s.loginLimiter.fail(remote)
 		s.auditEvent("admin.login", "denied", "", "", remote, "provider returned an error")
 		s.writeError(w, http.StatusForbidden, "login was cancelled or denied")
 		return
 	}
 	cookie, err := r.Cookie(stateCookieName)
 	if err != nil || state == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {
+		s.loginLimiter.fail(remote)
 		s.auditEvent("admin.login", "denied", "", "", remote, "invalid login state")
 		s.writeError(w, http.StatusBadRequest, "login state is invalid or expired")
 		return
@@ -394,18 +587,21 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	delete(s.pending, state)
 	s.mu.Unlock()
 	if pending == nil || !pending.Expires.After(now) {
+		s.loginLimiter.fail(remote)
 		s.auditEvent("admin.login", "denied", "", "", remote, "expired or unknown login state")
 		s.writeError(w, http.StatusBadRequest, "login state is invalid or expired")
 		return
 	}
 	code := q.Get("code")
 	if code == "" {
+		s.loginLimiter.fail(remote)
 		s.auditEvent("admin.login", "denied", "", "", remote, "missing authorization code")
 		s.writeError(w, http.StatusBadRequest, "missing authorization code")
 		return
 	}
 	id, err := s.oidc.exchangeAndVerify(r.Context(), code, pending.Verifier, pending.Nonce)
 	if err != nil {
+		s.loginLimiter.fail(remote)
 		if errors.Is(err, errNoRole) {
 			s.auditEvent("admin.login", "denied", "", "", remote, "no mapped role")
 			s.writeError(w, http.StatusForbidden, "no Viaduct role is assigned to this identity")
@@ -416,16 +612,22 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnauthorized, "sign-in failed")
 		return
 	}
-	sess, err := s.newSession(Principal{
+	_, rawID, err := s.newSession(Principal{
 		Subject: id.Subject, Email: id.Email, Name: id.Name, Roles: id.Roles,
 	})
 	if err != nil {
 		s.log.Error("admin login: session creation failed", "err", err)
-		s.auditEvent("admin.login", "denied", actorOf(id), "", remote, "session limit reached")
-		s.writeError(w, http.StatusTooManyRequests, "too many active sessions")
+		if errors.Is(err, errSessionLimit) {
+			s.auditEvent("admin.login", "denied", actorOf(id), "", remote, "session limit reached")
+			s.writeError(w, http.StatusTooManyRequests, "too many active sessions")
+			return
+		}
+		s.auditEvent("admin.login", "denied", actorOf(id), "", remote, "session store write failed")
+		s.writeError(w, http.StatusInternalServerError, "could not create session")
 		return
 	}
-	s.setCookie(w, sessionCookieName, sess.ID, int(s.ttl.Seconds()), true)
+	s.setCookie(w, sessionCookieName, rawID, int(s.ttl.Seconds()), true)
+	s.loginLimiter.reset(remote)
 	s.auditEvent("admin.login", "ok", actorOf(id), strings.Join(id.Roles, ","), remote, "roles="+strings.Join(id.Roles, ","))
 	http.Redirect(w, r, pending.Next, http.StatusFound)
 }
@@ -452,6 +654,18 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	delete(s.sessions, sess.ID)
+	if err := s.saveSessionsLocked(); err != nil {
+		// Keep the in-memory and on-disk state consistent: if the durable
+		// store cannot be updated, the session is not treated as ended.
+		restore := *sess
+		restore.Principal.Roles = append([]string(nil), sess.Roles...)
+		s.sessions[sess.ID] = &restore
+		s.mu.Unlock()
+		s.log.Error("admin logout: persist session removal failed", "err", err)
+		s.auditEvent("admin.logout", "denied", actorOfSession(sess), strings.Join(sess.Roles, ","), remoteHost(r), "session store write failed")
+		s.writeError(w, http.StatusInternalServerError, "could not end session")
+		return
+	}
 	s.mu.Unlock()
 	s.clearCookie(w, sessionCookieName, true)
 	s.auditEvent("admin.logout", "ok", actorOfSession(sess), strings.Join(sess.Roles, ","), remoteHost(r), "")
@@ -641,6 +855,224 @@ func (s *Server) handlePolicyCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	decision := s.engine.Check(req)
 	s.writeJSON(w, http.StatusOK, policyCheckResponse{DryRun: true, Decision: decision})
+}
+
+type auditReadResponse struct {
+	Events     []audit.Event `json:"events"`
+	Total      int           `json:"total"`
+	Offset     int           `json:"offset"`
+	Limit      int           `json:"limit"`
+	Order      string        `json:"order"`
+	NextOffset *int          `json:"next_offset,omitempty"`
+}
+
+func parseAuditQuery(r *http.Request) (audit.Filter, int, int, bool, error) {
+	q := r.URL.Query()
+	var f audit.Filter
+	fields := []struct {
+		name string
+		dst  *string
+	}{
+		{"event", &f.Event}, {"outcome", &f.Outcome},
+		{"actor", &f.Actor}, {"node", &f.Node},
+	}
+	for _, field := range fields {
+		v := q.Get(field.name)
+		if len(v) > 256 {
+			return f, 0, 0, true, fmt.Errorf("%s is too long", field.name)
+		}
+		*field.dst = v
+	}
+	parseTime := func(name string) (time.Time, error) {
+		raw := strings.TrimSpace(q.Get(name))
+		if raw == "" {
+			return time.Time{}, nil
+		}
+		t, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%s must be an RFC3339 timestamp", name)
+		}
+		return t.UTC(), nil
+	}
+	var err error
+	if f.Since, err = parseTime("since"); err != nil {
+		return f, 0, 0, true, err
+	}
+	if f.Until, err = parseTime("until"); err != nil {
+		return f, 0, 0, true, err
+	}
+	if !f.Since.IsZero() && !f.Until.IsZero() && f.Since.After(f.Until) {
+		return f, 0, 0, true, errors.New("since must be before or equal to until")
+	}
+	limit, offset := 100, 0
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > 1000 {
+			return f, 0, 0, true, errors.New("limit must be a whole number from 1 to 1000")
+		}
+	}
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		offset, err = strconv.Atoi(raw)
+		if err != nil || offset < 0 {
+			return f, 0, 0, true, errors.New("offset must be a whole number of 0 or more")
+		}
+	}
+	order := strings.TrimSpace(q.Get("order"))
+	newestFirst := true
+	switch order {
+	case "", "desc":
+		order = "desc"
+	case "asc":
+		newestFirst = false
+	default:
+		return f, 0, 0, true, errors.New("order must be asc or desc")
+	}
+	return f, offset, limit, newestFirst, nil
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	sess := s.sessionFrom(r)
+	if sess == nil {
+		s.writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	remote := remoteHost(r)
+	actor := actorOfSession(sess)
+	roles := strings.Join(sess.Roles, ",")
+	if !rbac.HasPermission(sess.Roles, rbac.PermAuditRead) {
+		s.auditEvent("admin.access_denied", "denied", actor, roles, remote, "perm="+rbac.PermAuditRead+" path=/admin/api/audit")
+		s.writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	filter, offset, limit, newestFirst, err := parseAuditQuery(r)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	path := s.audit.Path()
+	if path == "" {
+		s.writeError(w, http.StatusServiceUnavailable, "audit log is not configured")
+		return
+	}
+	page, err := audit.Read(path, filter, offset, limit, newestFirst)
+	if err != nil {
+		s.log.Error("admin audit read failed", "err", err)
+		s.auditEvent("admin.audit_read", "failed", actor, roles, remote, "could not read audit log")
+		s.writeError(w, http.StatusInternalServerError, "could not read audit log")
+		return
+	}
+	order := "desc"
+	if !newestFirst {
+		order = "asc"
+	}
+	resp := auditReadResponse{
+		Events: page.Events, Total: page.Total, Offset: page.Offset, Limit: page.Limit, Order: order,
+	}
+	if next := page.Offset + len(page.Events); next < page.Total {
+		resp.NextOffset = &next
+	}
+	s.auditEvent("admin.audit_read", "ok", actor, roles, remote,
+		fmt.Sprintf("returned=%d total=%d offset=%d limit=%d", len(page.Events), page.Total, page.Offset, page.Limit))
+	s.writeJSON(w, http.StatusOK, resp)
+}
+
+type auditVerifySegment struct {
+	Name    string `json:"name"`
+	Present bool   `json:"present"`
+	OK      bool   `json:"ok"`
+	Entries int    `json:"entries,omitempty"`
+	Legacy  int    `json:"legacy,omitempty"`
+	Head    string `json:"head,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+type auditVerifyResponse struct {
+	OK       bool                 `json:"ok"`
+	Segments []auditVerifySegment `json:"segments"`
+}
+
+// verifyRetained verifies the active log and, when it exists, the rotated
+// predecessor. Each rotated file begins a new self-contained hash chain.
+func verifyRetained(path string) auditVerifyResponse {
+	resp := auditVerifyResponse{OK: true, Segments: []auditVerifySegment{}}
+	for _, seg := range []struct {
+		name string
+		path string
+	}{
+		{"current", path},
+		{"previous", path + ".1"},
+	} {
+		out := auditVerifySegment{Name: seg.name}
+		if _, err := os.Stat(seg.path); errors.Is(err, os.ErrNotExist) {
+			if seg.name == "current" {
+				out.Error = "audit log is not present"
+				resp.OK = false
+				resp.Segments = append(resp.Segments, out)
+			}
+			continue
+		} else if err != nil {
+			out.Error = "could not read audit log metadata"
+			resp.OK = false
+			resp.Segments = append(resp.Segments, out)
+			continue
+		}
+		out.Present = true
+		rep, err := audit.Verify(seg.path)
+		if err != nil {
+			out.Error = err.Error()
+			resp.OK = false
+		} else {
+			out.OK = true
+			out.Entries = rep.Entries
+			out.Legacy = rep.Legacy
+			out.Head = rep.Head
+		}
+		resp.Segments = append(resp.Segments, out)
+	}
+	if len(resp.Segments) == 0 {
+		resp.OK = false
+	}
+	return resp
+}
+
+func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	sess := s.sessionFrom(r)
+	if sess == nil {
+		s.writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	remote := remoteHost(r)
+	actor := actorOfSession(sess)
+	roles := strings.Join(sess.Roles, ",")
+	if !rbac.HasPermission(sess.Roles, rbac.PermAuditRead) {
+		s.auditEvent("admin.access_denied", "denied", actor, roles, remote, "perm="+rbac.PermAuditRead+" path=/admin/api/audit/verify")
+		s.writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	path := s.audit.Path()
+	if path == "" {
+		s.writeError(w, http.StatusServiceUnavailable, "audit log is not configured")
+		return
+	}
+	resp := verifyRetained(path)
+	detail := "verification failed"
+	if resp.OK {
+		entries := 0
+		for _, seg := range resp.Segments {
+			entries += seg.Entries
+		}
+		detail = fmt.Sprintf("segments=%d entries=%d", len(resp.Segments), entries)
+	}
+	s.auditEvent("admin.audit_verify", map[bool]string{true: "ok", false: "failed"}[resp.OK], actor, roles, remote, detail)
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 func ensureJSONEOF(dec *json.Decoder) error {
