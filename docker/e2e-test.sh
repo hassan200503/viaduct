@@ -62,6 +62,9 @@ if printf '%s' "$dash" | grep -q '"connected":true'; then pass "dashboard report
 if printf '%s' "$dash" | grep -q '"history"'; then pass "dashboard exposes throughput history"; else fail "dashboard history missing"; fi
 
 echo "== throughput sample =="
+# Sanity floor only; byte-exact checks above prove correctness. Clean
+# topology uses 0.50 MiB/s; the impaired overlay sets 0.10 MiB/s because
+# 1% loss at 45ms one-way caps samples near 0.2 MiB/s.
 start=$(date +%s%N)
 curl -fsS --max-time 300 --socks5-hostname "${SOCKS#socks5h://}" "$ORIGIN/bytes?n=8388608" -o /dev/null
 end=$(date +%s%N)
