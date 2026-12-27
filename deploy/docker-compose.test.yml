@@ -100,6 +100,9 @@ services:
       DASHBOARD_URL: http://client:8787
       SOCKS_ADDR: socks5h://client:1080
       ORIGIN_URL: http://origin:9000
+      # Throughput sanity floor for the 8 MiB sample in docker/e2e-test.sh.
+      # The impaired overlay lowers this; see docker-compose.impaired.yml.
+      MIN_MIBPS: "${MIN_MIBPS:-0.50}"
     depends_on:
       client:
         condition: service_healthy

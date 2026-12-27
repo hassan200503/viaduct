@@ -56,7 +56,9 @@ audited or certified. This page lists what exists and what is still missing.
   policy JSON.
 - Pipelined per-chunk propagation delay in `internal/wan` and
   `integration/proxy_test.go`, plus configurable throughput floor in
-  `docker/e2e-test.sh` (`MIN_MIBPS`, default `0.50` MiB/s).
+  `docker/e2e-test.sh` (`MIN_MIBPS`, default `0.50` MiB/s clean; the impaired
+  overlay sets `0.10` MiB/s because the 45ms/1% link samples near
+  0.2 MiB/s).
 - Release pipeline draft (`.github/workflows/release.yml`, not yet tagged or
   published) with cross-compiles, `SHA256SUMS`, SPDX SBOM, keyless Cosign
   blob signing/verification, and `scripts/install.sh`.
